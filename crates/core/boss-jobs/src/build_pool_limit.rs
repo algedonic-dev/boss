@@ -29,8 +29,8 @@
 //!
 //! NOT HERE. A session's close takes its record with it: the next robot
 //! then meets the limit and records it on the session that followed.
-//! Nothing here reads or writes the network, and nothing calls it while
-//! both runner rows are off.
+//! Nothing here reads or writes the network: the caller does
+//! ([`crate::build_pool_run`]).
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;

@@ -1113,39 +1113,88 @@ fn retired_through(slug: &str) -> String {
 /// automation ([`crate::car_release::may_release_as`]), so the car is
 /// left for a person rather than half retired.
 pub fn carried_home(car: &Value, carrier: &Value) -> Result<crate::car_retire::Retirement, String> {
-    let carrier_id = str_at(carrier, "/id");
-    let c8 = short(carrier);
+    let proof = fold_proof(car, carrier)?;
     let md = review_md(car);
-    let resumed = (retiring_from(md) == Some(carrier_id))
-        .then(|| md.get(UNFOLDED).cloned())
-        .flatten();
-    let (evidence, heads) = match (folded_into(car), resumed) {
-        (Some(into), _) if into == carrier_id => {
-            (as_read(md, FOLD_EVIDENCE), as_read(md, FOLD_HEADS))
-        }
-        (_, Some(u)) => (
-            u.get("evidence").cloned().unwrap_or(Value::Null),
-            u.get("heads").cloned().unwrap_or(Value::Null),
-        ),
-        _ => {
-            return Err(format!(
-                "car {} is not folded into carrier car {c8}, and no retirement through it was \
-                 stopped part-way — nothing to carry home",
-                short(car)
-            ));
-        }
-    };
     for key in [crate::car::OPERATOR_STOP, crate::car::RELEASER] {
         if md.get(key).is_some() {
             return Err(format!(
                 "car {} carries {key} on its review step, which no automation lifts — it is a \
-                 person's to retire: `boss car retire {} --carried-by {}`",
+                 person's to retire: Close on the car's own page, or `boss car retire {} \
+                 --carried-by {}`",
                 short(car),
                 target(car),
                 target(carrier)
             ));
         }
     }
+    landed_with(car, carrier, proof)
+}
+
+/// PURE: [`carried_home`] without the person's brake: the retirement
+/// `carrier`'s landing owes `car`, for the door the person the brake names
+/// closes it through (`POST /api/jobs/{id}/retire-twin`, backlog 36845335).
+/// Who may ask is that door's to judge
+/// ([`crate::car_release::may_retire_as`]), never this reading's.
+pub fn landed_carriage(
+    car: &Value,
+    carrier: &Value,
+) -> Result<crate::car_retire::Retirement, String> {
+    landed_with(car, carrier, fold_proof(car, carrier)?)
+}
+
+/// PURE: the carrier an open car's work rides in: the fold standing on it,
+/// or the one a retirement stopped part-way had ended
+/// ([`stopped_retirement`]).
+pub fn twin_carrier(car: &Value) -> Option<String> {
+    if !is_open(car) {
+        return None;
+    }
+    folded_into(car).or_else(|| stopped_retirement(car))
+}
+
+/// PURE: does `train`, a packet read by id, record a pr-train that
+/// ARRIVED: closed through its `arrived` terminal, the moment no
+/// merge-lost arm can still unland what rode it (design d812f1b7)?
+/// Anything else (in transit, cancelled, not a train) is `false`: no
+/// evidence is not a pass.
+pub fn train_arrived(train: &Value) -> bool {
+    str_at(train, "/kind") == "pr-train"
+        && str_at(train, "/status") == "closed"
+        && str_at(train, "/metadata/outcome") == "arrived"
+}
+
+/// The evidence and the heads `car`'s fold into `carrier` recorded.
+fn fold_proof(car: &Value, carrier: &Value) -> Result<(Value, Value), String> {
+    let carrier_id = str_at(carrier, "/id");
+    let md = review_md(car);
+    let resumed = (retiring_from(md) == Some(carrier_id))
+        .then(|| md.get(UNFOLDED).cloned())
+        .flatten();
+    match (folded_into(car), resumed) {
+        (Some(into), _) if into == carrier_id => {
+            Ok((as_read(md, FOLD_EVIDENCE), as_read(md, FOLD_HEADS)))
+        }
+        (_, Some(u)) => Ok((
+            u.get("evidence").cloned().unwrap_or(Value::Null),
+            u.get("heads").cloned().unwrap_or(Value::Null),
+        )),
+        _ => Err(format!(
+            "car {} is not folded into carrier car {}, and no retirement through it was \
+             stopped part-way — nothing to carry home",
+            short(car),
+            short(carrier)
+        )),
+    }
+}
+
+/// The retirement, once `carrier` landed exactly the head `car`'s fold
+/// proved its commits on.
+fn landed_with(
+    car: &Value,
+    carrier: &Value,
+    (evidence, heads): (Value, Value),
+) -> Result<crate::car_retire::Retirement, String> {
+    let c8 = short(carrier);
     if str_at(carrier, "/metadata/merged") != "true" {
         return Err(format!(
             "carrier car {c8} has not landed (no merged marker) — car {} waits folded",
@@ -2189,7 +2238,42 @@ mod tests {
             c["steps"][0]["metadata"][key] = value;
             let why = carried_home(&c, &landed(H1)).unwrap_err();
             assert!(why.contains(key), "{key}: {why}");
+            // The landing is the same fact either way: the door the named
+            // person closes it through reads it past the brake, and only a
+            // real landing (backlog 36845335).
+            assert_eq!(
+                landed_carriage(&c, &landed(H1)),
+                carried_home(&proved_fold(), &landed(H1))
+            );
+            assert!(landed_carriage(&c, &carrier()).is_err(), "not landed");
+            assert!(landed_carriage(&c, &landed(H2)).is_err(), "another head");
         }
+    }
+
+    /// The carrier an open car's work rides in is read off its standing
+    /// fold or off the retirement that stopped after ending it, the shape
+    /// car 4ca585bc stood in (backlog 36845335). A person's undo, a car
+    /// never folded and a closed car name none.
+    #[test]
+    fn a_folded_or_half_retired_open_car_names_its_carrier() {
+        let c = proved_fold();
+        assert_eq!(twin_carrier(&c).as_deref(), Some(CARRIER));
+        let stopped = merged(
+            c.clone(),
+            &retire_unfold(&c, crate::car_retire::LANDED_TWIN_SLUG).unwrap(),
+        );
+        assert_eq!(twin_carrier(&stopped).as_deref(), Some(CARRIER));
+
+        let mut undone = c.clone();
+        let body = unfold_body(&c, "emp-david", "t", "no longer paired").unwrap();
+        for (k, v) in body.as_object().unwrap() {
+            undone["steps"][0]["metadata"][k] = v.clone();
+        }
+        assert_eq!(twin_carrier(&undone), None, "a person's undo");
+        assert_eq!(twin_carrier(&car()), None, "never folded");
+        let mut closed = c;
+        closed["status"] = json!("closed");
+        assert_eq!(twin_carrier(&closed), None, "closed");
     }
 
     /// `c` as a retirement through `landed-twin` leaves it when it stops

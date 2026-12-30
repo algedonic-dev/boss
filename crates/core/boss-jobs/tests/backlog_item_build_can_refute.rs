@@ -83,8 +83,22 @@ fn admin_header() -> String {
 }
 
 fn app() -> axum::Router {
+    app_with_build_contract(None)
+}
+
+fn app_with_build_contract(build_contract: Option<&str>) -> axum::Router {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
-    for spec in seedable_platform_workflows() {
+    for mut spec in seedable_platform_workflows() {
+        if spec.kind == "backlog-item"
+            && let Some(contract) = build_contract
+        {
+            let build = spec
+                .steps
+                .iter_mut()
+                .find(|step| step.title == "build")
+                .unwrap();
+            build.metadata_defaults["completion_contract"] = serde_json::json!(contract);
+        }
         kinds.seed(spec).expect("seed platform kind");
     }
     let jobs = Arc::new(InMemoryJobs::new());
@@ -347,24 +361,22 @@ async fn a_refuting_build_reaches_the_terminal_its_disposition_names() {
     }
 }
 
-/// THE REGRESSION THIS MUST NOT CAUSE. A build that actually built
-/// carries no disposition, and still closes the item as `completed`.
-/// `closed`'s build disjunct states the three refutations NEGATIVELY
-/// for exactly this: boss-expr resolves a missing identifier to
-/// Absent (7b756357), false against every literal, so `NOT (false OR
-/// false OR false)` is true and an ordinary build lands there.
+/// A pinned version carrying the older shed-only contract keeps its
+/// completion semantics until it is explicitly repinned.
 #[tokio::test]
-async fn a_build_that_built_still_closes_the_item_as_completed() {
-    let app = app();
+async fn a_build_pinned_to_the_old_contract_keeps_its_close_route() {
+    let app = app_with_build_contract(Some(boss_jobs::item_awaits_its_car::NAME));
     let (job_id, after) = routed_to_build(&app).await;
 
     complete(&app, &job_id, &after, "build", serde_json::json!({})).await;
     let after = read(&app, &job_id).await;
 
+    // Pending, not skipped, since design 236e5c94: each also reads
+    // `rebuild`, behind the one step that waits on a key of the packet.
     for slug in ["stale", "duplicate", "declined"] {
         assert_eq!(
             status_of(&after, slug),
-            "skipped",
+            "pending",
             "a build that built withdraws nothing — `{slug}` is `{}`",
             status_of(&after, slug)
         );

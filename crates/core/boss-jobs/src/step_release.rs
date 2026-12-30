@@ -24,6 +24,7 @@
 //! releasing another agent's step is the ordinary case of that: the
 //! agent the step must not bounce back to is the one that HELD it.
 
+use boss_core::job::{Step, StepStatus};
 use serde_json::Value;
 
 /// Where a hand-release's evidence lands on the freed step —
@@ -304,6 +305,232 @@ impl ClaimReturn {
             (crate::agent_runs::EDGE_KEY.to_string(), Value::Null),
             (self.record_key.clone(), self.record.clone()),
         ])
+    }
+}
+
+/// Where a review's return says why (`jobs.return_stranded_review`).
+pub const RETURNED_TO_STATION: &str = "returned_to_station";
+
+/// The lapse every such return records beside it (design efb0e44d D3).
+pub const LAPSED: &str = "lapsed";
+
+/// A review going back to its station, `ready` and nobody's: the other
+/// body `return-claim` takes (review a966ff88 F1 of car bed7275c).
+///
+/// NOT A [`ClaimReturn`], WHICH TAKES THE RUN EDGE OFF. On a held car's
+/// review that edge names the reviewer whose verdict the release door
+/// reads, so this one keeps it. It takes the nomination off instead: the
+/// step is offered to every eligible seat, and a claim's end needs no
+/// record of its own once no nomination stands behind it.
+///
+/// ONE COMMIT, over the step the writer judged. It was a judged merge and
+/// then a status PUT judged on nothing, so a step another seat took or a
+/// hand named between them lost its new holder.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewReturn {
+    /// The step as the writer read it, every fact stated.
+    pub judged: ReviewJudged,
+    /// The record under [`RETURNED_TO_STATION`].
+    pub returned_to_station: Value,
+    /// The record under [`LAPSED`].
+    pub lapsed: Value,
+}
+
+/// EVERY FACT OF THE STEP A REVIEW'S RETURN IS JUDGED ON, as one read of it
+/// gave them: the one list, which the writer sends
+/// (`jobs.return_stranded_review`) and the door reads again off the row its
+/// write is fenced to (review a3ecf73f F2 of car bed7275c). The writer used
+/// to send whichever keys it chose beside the body, and the door compared
+/// those, so a fact left out was never found to have moved.
+///
+/// So each is a named field, none has a default, and no other is taken. One
+/// the step did not carry is sent as `null`; one left out is refused by its
+/// name before the step is read. A fact the return comes to rest on is
+/// added here, and both sides then carry it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewJudged {
+    /// `active`, a claim, or `ready`, a nomination nobody took.
+    pub status: StepStatus,
+    /// Who held it or was named to it, as stored.
+    pub holder: String,
+    /// The nomination, and when it was made.
+    pub nomination_requested: Value,
+    /// The run whose close and verdict were read.
+    pub agent_run: Value,
+    /// The mark a verdict published on that run since leaves on the step,
+    /// the run's own id unchanged ([`crate::detached_verdict::MARK`]).
+    pub verdict_marked: Value,
+    /// The head it is held at, which a repair's green moves.
+    pub hold_sha: Value,
+    /// Whether it is held at all: a release lifts it.
+    pub hold: Value,
+    /// Whom its release is reserved to, whom no fresh review answers
+    /// ([`crate::car_release::review_reserved`]).
+    pub releaser: Value,
+    pub operator_stop: Value,
+    /// The last return's note. It alone tells a claim from the same
+    /// holder's next one after a bare assignment, which keeps the run edge
+    /// and records no nomination.
+    pub returned_to_station: Value,
+    /// The acquisition it held of a pool ([`crate::flow_resources`]), which
+    /// the return frees.
+    pub resource_claim_id: Value,
+}
+
+impl ReviewJudged {
+    /// The facts of a step in `status`, held by `holder`, carrying
+    /// `metadata`. A key stored as `null` reads as one it does not carry.
+    pub fn read(status: StepStatus, holder: Option<&str>, metadata: &Value) -> Self {
+        let fact = |key: &str| metadata.get(key).cloned().unwrap_or(Value::Null);
+        Self {
+            status,
+            holder: holder.unwrap_or_default().to_string(),
+            nomination_requested: fact(crate::human_only::NOMINATION_KEY),
+            agent_run: fact(crate::agent_runs::EDGE_KEY),
+            verdict_marked: fact(crate::detached_verdict::MARK),
+            hold_sha: fact(crate::car::HOLD_SHA),
+            hold: fact("hold"),
+            releaser: fact(crate::car::RELEASER),
+            operator_stop: fact(crate::car::OPERATOR_STOP),
+            returned_to_station: fact(RETURNED_TO_STATION),
+            resource_claim_id: crate::flow_resources::held_claim_id(metadata).into(),
+        }
+    }
+
+    /// The facts `step` no longer reads as judged, by name.
+    fn moved_on(&self, step: &Step) -> Vec<String> {
+        let now = Self::read(step.status, step.assignee_id.as_deref(), &step.metadata);
+        let (judged, now) = (serde_json::json!(self), serde_json::json!(now));
+        judged
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(fact, read)| now.get(*fact) != Some(*read))
+            .map(|(fact, _)| fact.clone())
+            .collect()
+    }
+}
+
+/// The body of `return-claim`. An API that knows only the first refuses
+/// the second whole (422), so nothing of it lands there.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(untagged)]
+pub enum StepReturn {
+    Claim(ClaimReturn),
+    Review(Box<ReviewReturn>),
+}
+
+/// Read as a [`ClaimReturn`] when it names any field of one, else as a
+/// [`ReviewReturn`], so a refusal names the field that is missing or
+/// wrong. Untagged, serde answers only that no variant matched.
+impl<'de> serde::Deserialize<'de> for StepReturn {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        fn read<T: serde::de::DeserializeOwned, E: serde::de::Error>(raw: &str) -> Result<T, E> {
+            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(raw))
+                .map_err(E::custom)
+        }
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let fields: serde_json::Map<String, Value> = read(raw.get())?;
+        if ["run", "record_key", "record"]
+            .iter()
+            .any(|field| fields.contains_key(*field))
+        {
+            read(raw.get()).map(Self::Claim)
+        } else {
+            read(raw.get()).map(Self::Review)
+        }
+    }
+}
+
+impl StepReturn {
+    /// Why the body is no return at all, or `None`.
+    pub fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Claim(claim) => (!claim.valid()).then_some("invalid claim return"),
+            Self::Review(review) => {
+                let records = [&review.returned_to_station, &review.lapsed];
+                if !matches!(review.judged.status, StepStatus::Active | StepStatus::Ready) {
+                    Some("a review goes back from `judged.status` active or ready")
+                } else if review.judged.holder.trim().is_empty() {
+                    Some("`judged.holder` names nobody, so there is nothing to return")
+                } else if !records.iter().all(|record| record.is_object()) {
+                    Some("`returned_to_station` and `lapsed` are each a record")
+                } else if records.iter().map(|r| r.to_string().len()).sum::<usize>()
+                    > MAX_RETURN_BYTES
+                {
+                    Some("`returned_to_station` and `lapsed` are larger than a step may carry")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Whether it may be asked of `step` at all: a review's return, only of
+    /// a car's review step, the one the claim door keeps the car's latest
+    /// editor off ([`crate::eligibility::is_car_review`]).
+    pub fn may_be_asked_of(&self, workflow: Option<&str>, step: &Step) -> bool {
+        match self {
+            Self::Claim(_) => true,
+            Self::Review(_) => {
+                workflow.is_some_and(|kind| crate::eligibility::is_car_review(kind, step))
+            }
+        }
+    }
+
+    /// Judge the step as the write's own read of it stands.
+    pub fn judge<'a>(&self, step: &'a Step) -> ReturnJudged<'a> {
+        match self {
+            Self::Claim(claim) => claim.judge(step.status == StepStatus::Active, &step.metadata),
+            Self::Review(review) if review.judged.moved_on(step).is_empty() => ReturnJudged::Held,
+            Self::Review(_) => ReturnJudged::Moved,
+        }
+    }
+
+    /// The step-metadata keys the return writes; `null` takes one off.
+    pub fn metadata(&self) -> serde_json::Map<String, Value> {
+        match self {
+            Self::Claim(claim) => claim.metadata(),
+            Self::Review(review) => serde_json::Map::from_iter([
+                (
+                    RETURNED_TO_STATION.to_string(),
+                    review.returned_to_station.clone(),
+                ),
+                (LAPSED.to_string(), review.lapsed.clone()),
+                (crate::human_only::NOMINATION_KEY.to_string(), Value::Null),
+            ]),
+        }
+    }
+
+    /// The nominee the step goes back to; a review goes to nobody.
+    pub fn assignee_id(&self) -> Option<&str> {
+        match self {
+            Self::Claim(claim) => claim.assignee_id.as_deref(),
+            Self::Review(_) => None,
+        }
+    }
+
+    /// The acquisition it frees.
+    pub fn resource_claim_id(&self) -> Option<&str> {
+        match self {
+            Self::Claim(claim) => claim.resource_claim_id.as_deref(),
+            Self::Review(review) => review.judged.resource_claim_id.as_str(),
+        }
+    }
+
+    /// What `step` is not, when [`ReturnJudged::Moved`].
+    pub fn moved(&self, step: &Step) -> String {
+        match self {
+            Self::Claim(claim) => {
+                format!("the step is not the claim run {} held", claim.run)
+            }
+            Self::Review(review) => format!(
+                "the step no longer reads as this return judged it: {}",
+                review.judged.moved_on(step).join(", ")
+            ),
+        }
     }
 }
 

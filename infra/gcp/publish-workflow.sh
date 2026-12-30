@@ -56,6 +56,7 @@
 # THE SEQUENCE, each step checked rather than assumed
 # ---------------------------------------------------------------------
 #   1. the kind's file exists in the tree               else exit 3
+#      or a tenant's row rides on the owner's signed packet  else exit 3 / 9
 #   1'. its bytes are read ONCE into this run's own copy, and every
 #      step below reads that copy, re-hashed before each use (review R1
 #      of car 214ae147)              else exit 78; moved later, exit 75
@@ -267,8 +268,52 @@ if declare -F machine_token_header >/dev/null; then
     machine_token_header PW_MT_HDR "$BOSS_JOBS_URL" || PW_MT_HDR=""
 fi
 
+SIGNED_WHY=""
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+read_job() { # <id> <out>: 0 with the job written, else SIGNED_WHY set
+    local code
+    code=$(curl -q -sS -m 20 -o "$2" -w '%{http_code}' -H "x-boss-user: $BOSS_USER" \
+        ${PW_MT_HDR:+-H "$PW_MT_HDR"} "$BOSS_JOBS_URL/api/jobs/$1" 2>"$TMP/job-curl.err")
+    # A 200 with no body is no document (jq-1.6 passes silence; d96e38ab).
+    if [ "$code" != "200" ] || ! jq_doc_file "$2" || ! jq -e 'type == "object"' "$2" >/dev/null 2>&1; then
+        SIGNED_WHY="packet ${1:0:8} could not be read from $BOSS_JOBS_URL (HTTP ${code:-000}: $(head -c 200 "$TMP/job-curl.err" | tr '\n' ' ')), and a signature that cannot be read is not one"
+        return 1
+    fi
+    jq '(if has("data") and (.data | type) == "object" then .data else . end)' "$2" > "$2.job" && mv "$2.job" "$2"
+}
+
 # --- 1. the tree authors the kind -----------------------------------------
+# OR A TENANT DOES, AND ITS OWNER'S PACKET CARRIES THE ROW (backlog
+# 6c9e0a57). publish-tenant.sh sends every row unsigned, so a tenant
+# protocol that is rightly passkey-protected was refused 409 with no road
+# left: reopen-a-period, signed by David on 2026-12-30 and refused after.
+# This checkout is the platform's and holds no tenant file, so the bytes
+# come from the publish-a-protocol packet, as a pool's do (publish-pool.sh,
+# f399458f): `boss workflow request` files it with the row's own text.
+# Nothing here is trusted: 1a' below publishes carried bytes ONLY when
+# that packet's approve step signs exactly them.
+CARRIED=""
+TENANT_ROWS_REL="seeds/workflows.toml"
+carried_row() {
+    local req="$TMP/request.json" pkt="$TMP/packet.json" packet
+    [[ ${OPS_REQUEST_ID:-} =~ $UUID_RE ]] || return 0
+    read_job "$OPS_REQUEST_ID" "$req" || return 0
+    packet=$(jq -r '.metadata.for_protocol_publish // empty | strings' "$req")
+    [[ $packet =~ $UUID_RE ]] || return 0
+    read_job "$packet" "$pkt" || return 0
+    jq_doc_file "$pkt" || return 0
+    jq -e --arg path "$TENANT_ROWS_REL" '.metadata
+        | .spec_path == $path and (.row_toml | type == "string" and length > 0)' "$pkt" >/dev/null 2>&1 || return 0
+    jq -j '.metadata.row_toml' "$pkt" > "$TMP/carried.toml" || return 0
+    CARRIED="$packet"
+    KIND_FILE="$TMP/carried.toml"
+    KIND_FILE_REL="$TENANT_ROWS_REL"
+}
+if [ ! -f "$KIND_FILE" ] && [ "$MODE" = "" ]; then
+    carried_row
+fi
 if [ ! -f "$KIND_FILE" ]; then
+    [ -z "$SIGNED_WHY" ] || say "no packet could be read for a tenant's row either: $SIGNED_WHY"
     refuse 3 "the tree has no $KIND_FILE_REL (checkout $REPO), so there is nothing to publish for '$KIND'. A NEW kind is admitted by the seed (insert-if-missing) once its file lands; this verb republishes kinds the tree already authors."
 fi
 
@@ -289,7 +334,7 @@ fi
 # the kind's own file is then read through any link, once, by cat.
 HOLDS_REL="infra/platform/workflow-holds"
 SNAP="$(cd "$TMP" && pwd -P)/tree"
-SPEC="$SNAP/$KIND_FILE_REL"
+SPEC="$SNAP/$BUNDLE_REL/$KIND.toml"
 if ! mkdir -p "$SNAP/infra/platform" \
     || ! cp -RH "$REPO/$BUNDLE_REL" "$SNAP/$BUNDLE_REL" 2>"$TMP/snap.err" \
     || [ -L "$SNAP/$BUNDLE_REL" ] || [ ! -d "$SNAP/$BUNDLE_REL" ] \
@@ -382,18 +427,6 @@ say "spec: $KIND_FILE_REL read once into this run's copy, sha256 $SPEC_SHA — t
 # this publish (and SIGNED_PACKET / _BY / _AT / _SHA / _LIVE), else to
 # why not, in words. It reads; it writes nothing.
 SIGNED_WHY=""; SIGNED_PACKET=""; SIGNED_BY=""; SIGNED_AT=""; SIGNED_SHA=""; SIGNED_LIVE=""
-UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-read_job() { # <id> <out>: 0 with the job written, else SIGNED_WHY set
-    local code
-    code=$(curl -q -sS -m 20 -o "$2" -w '%{http_code}' -H "x-boss-user: $BOSS_USER" \
-        ${PW_MT_HDR:+-H "$PW_MT_HDR"} "$BOSS_JOBS_URL/api/jobs/$1" 2>"$TMP/job-curl.err")
-    # A 200 with no body is no document (jq-1.6 passes silence; d96e38ab).
-    if [ "$code" != "200" ] || ! jq_doc_file "$2" || ! jq -e 'type == "object"' "$2" >/dev/null 2>&1; then
-        SIGNED_WHY="packet ${1:0:8} could not be read from $BOSS_JOBS_URL (HTTP ${code:-000}: $(head -c 200 "$TMP/job-curl.err" | tr '\n' ' ')), and a signature that cannot be read is not one"
-        return 1
-    fi
-    jq '(if has("data") and (.data | type) == "object" then .data else . end)' "$2" > "$2.job" && mv "$2.job" "$2"
-}
 signed_publish() {
     local req="$TMP/request.json" pkt="$TMP/packet.json" approve verb_file approvers shape verdict
     if ! [[ ${OPS_REQUEST_ID:-} =~ $UUID_RE ]]; then
@@ -494,6 +527,13 @@ if [ "$MODE" = "" ] && [ -n "$SIGNED_PACKET" ] && [ -z "$SIGNED_WHY" ]; then
     say "the publish carries publish-a-protocol $SIGNED_PACKET to the server, signed by $SIGNED_BY over $KIND_FILE_REL sha256 ${SIGNED_SHA:0:12}"
 fi
 
+if [ -n "$CARRIED" ]; then
+    if [ -z "$SIGNED_PACKET" ] || [ -n "$SIGNED_WHY" ]; then
+        refuse 9 "'$KIND' is a tenant's protocol whose row rides on publish-a-protocol ${CARRIED:0:8}, and carried bytes are published only when its owner signed exactly them: ${SIGNED_WHY:-the packet was not judged} — nothing compared, nothing published (packet ${OPS_REQUEST_ID:-none})."
+    fi
+    say "the row is the tenant's, carried by publish-a-protocol $CARRIED and signed by $SIGNED_BY"
+fi
+
 # --- git, as the checkout's owner -------------------------------------------
 # The one definition of that bound, infra/lib/git-owner.sh (backlog 5ff118da).
 # shellcheck source=infra/lib/git-owner.sh
@@ -583,6 +623,9 @@ esac
 LIVE_VERSION=$(jq -r '.version' "$TMP/live.json")
 # A held kind's signature names the live version its diff was rendered
 # against; live having moved since is no approval to publish over it.
+if [ -n "$CARRIED" ] && [ "$SIGNED_LIVE" != "$LIVE_VERSION" ]; then
+    refuse 9 "publish-a-protocol ${CARRIED:0:8} signed a diff against live v$SIGNED_LIVE, and live $KIND is v$LIVE_VERSION now: what was signed is not what this publish would overwrite — nothing published (packet ${OPS_REQUEST_ID:-none})."
+fi
 if [ -n "$HELD_SOURCE" ] && [ "$MODE" = "" ] && [ "$SIGNED_LIVE" != "$LIVE_VERSION" ]; then
     refuse 9 "$HELD_SAYS. publish-a-protocol ${SIGNED_PACKET:0:8} signed a diff against live v$SIGNED_LIVE, and live is v$LIVE_VERSION now: what was signed is not what this publish would overwrite — nothing published (packet ${OPS_REQUEST_ID:-none}). The next landed edit files a fresh packet; until then read the live row."
 fi
@@ -610,7 +653,11 @@ case "$cmp_rc" in
         # it: live is a row the tree once said.
         matched=""
         walked=0
-        if ! as_owner "git -C '$REPO' rev-parse --git-dir" >/dev/null 2>"$TMP/git.err"; then
+        if [ -n "$CARRIED" ]; then
+            # This tree never said a tenant's row. Its owner signed the
+            # difference from exactly this live version, which is more.
+            say "live $KIND v$LIVE_VERSION is the version the owner signed the difference against"
+        elif ! as_owner "git -C '$REPO' rev-parse --git-dir" >/dev/null 2>"$TMP/git.err"; then
             say "cannot read $REPO as a git checkout (as '$OWNER'): $(tr '\n' ' ' <"$TMP/git.err")"
             say "so whether the tree ever said the live row cannot be judged; treating it as never said"
         else
@@ -632,7 +679,9 @@ PATHS
 $(as_owner "git -C '$REPO' log --format=%H -n '$HISTORY_LIMIT' -- infra/platform" 2>/dev/null)
 SHAS
         fi
-        if [ -n "$matched" ]; then
+        if [ -n "$CARRIED" ]; then
+            :
+        elif [ -n "$matched" ]; then
             say "the tree moved ahead: live $KIND v$LIVE_VERSION is the row at $matched (found after $walked commit(s)) — live lags the tree, and the publish brings it forward"
         elif [ "$MODE" = "--force-tree" ]; then
             say "FORCED: live $KIND v$LIVE_VERSION matches no revision of infra/platform in $walked commit(s) walked — an edit the tree never said — and the request said --force-tree, so the tree's row is published over the drift named above"

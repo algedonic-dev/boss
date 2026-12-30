@@ -21,6 +21,14 @@
 # rule — under `delivered`. That opens `reported`, which no rule ever
 # writes: a summary the machine invents is not the agent's.
 #
+# AN OVERTAKEN STEP DELIVERED NOTHING (backlog 04b65791). A car that
+# closes completes its open repair's `rerail` step as `overtaken`
+# (rerail-a-car-is-overtaken-when-its-car-closes), on behalf of the builder
+# holding it, whose run was then recorded as delivered. `by_result` reads
+# the completing step's own result: overtaken ends the run `refused`, the
+# agent-run ending for work that was no longer there to do, and the
+# evidence lands under `overtaken`.
+#
 # NO `when`, DELIBERATELY. The predicate that matters is "this step
 # carries an `agent_run`", and the expr binder resolves FLAT top-level
 # identifiers only — an absent one is a PredicateFailed retry storm,
@@ -54,7 +62,7 @@ ran its step at all. Measured 2026-09-19 on the first live analyst run
 true to go, and ~94 more such runs are queued behind the page march,
 each needing a hand at the end — the act the protocol exists to remove.
 """
-version = 3
+version = 4
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 on_event = "step.done.*"
 [[rule.do]]
@@ -64,4 +72,4 @@ handler = "jobs.complete_linked_step"
 # work. Only the reviewer profile's pre-boarding review records that
 # verdict on its run. Landed reviews, tenant reviewers and analysts
 # record completion on their executing packet and retain ordinary delivery.
-args = { link = "\"agent_run\"", link_from = "\"step\"", steps = "\"building\"", evidence_key = "\"delivered\"", done_metadata = '"{\"result\": \"delivered\"}"', target_when = '"metadata.profile != \"reviewer\" OR metadata.step != \"review\" OR ((metadata.review.verdict = \"release\" OR metadata.review.verdict = \"changes\") AND metadata.review.car = metadata.packet AND metadata.review.reviewed_sha > \"\" AND metadata.review.at > \"\")"' }
+args = { link = "\"agent_run\"", link_from = "\"step\"", steps = "\"building\"", evidence_key = "\"delivered\"", done_metadata = '"{\"result\": \"delivered\"}"', by_result = '"{\"overtaken\": {\"evidence_key\": \"overtaken\", \"done_metadata\": {\"result\": \"refused\"}}}"', target_when = '"metadata.profile != \"reviewer\" OR metadata.step != \"review\" OR ((metadata.review.verdict = \"release\" OR metadata.review.verdict = \"changes\") AND metadata.review.car = metadata.packet AND metadata.review.reviewed_sha > \"\" AND metadata.review.at > \"\")"' }

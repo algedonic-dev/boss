@@ -197,12 +197,18 @@ async fn station_doors_refuse(stations: &dyn StationRegistry) {
     assert_eq!((live.version, live.admits_with), (1, None));
     assert_eq!(stations.get_active(ROOT).await.unwrap().version, 1);
 
+    // A draft may not change a live row's protocol at all (2e49ef93), so
+    // the draft door is asked of a station's first version.
+    let first = StationSpec {
+        name: format!("{DOCK}-first"),
+        ..declaring
+    };
     stations
-        .create_draft(declaring, &author(), now())
+        .create_draft(first.clone(), &author(), now())
         .await
         .unwrap();
-    station_refusal(stations.publish(DOCK, &author(), now()).await);
-    assert_eq!(stations.get_active(DOCK).await.unwrap().version, 1);
+    station_refusal(stations.publish(&first.name, &author(), now()).await);
+    assert!(stations.get_active(&first.name).await.is_err());
 }
 
 async fn undeclared_tree(stations: &dyn StationRegistry) {
@@ -420,7 +426,7 @@ async fn the_seed_holds_the_default_back_until_the_bundles_marshal_a_car_is_live
             .remove(0)
     };
     let shipped = load("workflows/marshal-a-car.toml");
-    let staged = load("station-protocols/default-station-admission.toml");
+    let staged = load("workflows/default-station-admission.toml");
     let marshal = without_the_duties(&shipped, &staged);
     let mut admission = boss_jobs::seed_loader::load_stations(bundled("stations/admission.toml"))
         .unwrap()
@@ -540,9 +546,15 @@ async fn a_station_and_the_default_cannot_both_go_live_against_each_others_old_v
             .unwrap();
         let workflows = PgWorkflows::guarded(db.pool.clone(), Arc::new(OneAdmin));
         let stations = PgStations::new(db.pool.clone());
-        undeclared_tree(&stations).await;
         let row = station(DOCK, Some(ROOT), Some(PROTOCOL), 2);
-        if !declared_door {
+        if declared_door {
+            undeclared_tree(&stations).await;
+        } else {
+            // A draft declares a protocol only as a first version.
+            stations
+                .publish_declared(station(ROOT, None, None, 1), &author(), now())
+                .await
+                .unwrap();
             stations
                 .create_draft(row.clone(), &author(), now())
                 .await
@@ -574,10 +586,11 @@ async fn a_station_and_the_default_cannot_both_go_live_against_each_others_old_v
         };
         let release = async {
             one_waits(&db, "event_outbox", "RowExclusiveLock").await;
-            let mode = match (default_first, declared_door) {
-                (false, _) => "ShareLock",
-                (true, true) => "ShareRowExclusiveLock",
-                (true, false) => "RowExclusiveLock",
+            // Both station doors wait for the one lock (backlog 2e49ef93).
+            let mode = if default_first {
+                "ShareRowExclusiveLock"
+            } else {
+                "ShareLock"
             };
             one_waits(&db, "stations", mode).await;
             barrier.rollback().await.unwrap();

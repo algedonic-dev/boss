@@ -387,6 +387,105 @@ fn a_train_stands_where_its_active_step_is_and_what_it_carries_rides_it() {
     assert_eq!(by_name(&out, "track").count, Some(1), "the merged train");
 }
 
+/// A GATE-RUN STANDS AT THE GATES UNTIL IT CLOSES. Its verdict ends its
+/// bay, and a move to another host ends its place in the line, a moment
+/// before the packet closes; the station its next step stands at must not
+/// take it in between, or its close is an exit from marshalling, a route
+/// nobody declared. The bays and the line are derived here by the yard's
+/// own reading of the runs, never set by hand.
+#[test]
+fn a_gate_run_with_its_answer_stays_at_the_gates_until_it_closes() {
+    let gate = |branch: &str, status: JobStatus, extra: Value, verdict: Option<&str>| {
+        let mut md = json!({ "branch": branch, "opened_at": "2026-09-19T11:00:00Z" });
+        for (k, v) in extra.as_object().unwrap() {
+            md[k] = v.clone();
+        }
+        let run = job("gate-run", branch, status, md);
+        let mut record = step(&run, "record-verdict", StepStatus::Ready, None);
+        if let Some(verdict) = verdict {
+            record.status = StepStatus::Completed;
+            record.metadata = json!({ "verdict": verdict });
+        }
+        (run, vec![record])
+    };
+    let train = job("pr-train", "train under test", JobStatus::Open, json!({}));
+    let train_id = train.id.to_string();
+    let steps = vec![
+        step(
+            &train,
+            "pr",
+            StepStatus::Completed,
+            Some("2026-09-19T11:01:00Z"),
+        ),
+        step(&train, "ci", StepStatus::Ready, None),
+    ];
+    let open = vec![(train, steps)];
+    let none = json!({});
+    let running = gate("fix/running", JobStatus::Open, none.clone(), None);
+    let in_line = gate(
+        "fix/in-line",
+        JobStatus::Open,
+        json!({ "queued_at": "2026-09-19T11:00:00Z" }),
+        None,
+    );
+    let answered = gate("main", JobStatus::Open, none.clone(), Some("green"));
+    let of_train = gate(
+        "train/x",
+        JobStatus::Open,
+        json!({ "train_gate": true, "train": train_id }),
+        Some("green"),
+    );
+    let closed = gate("fix/closed", JobStatus::Closed, none, Some("green"));
+    let id = |g: &(Job, Vec<Step>)| g.0.id.to_string();
+    let ids = [&running, &in_line, &answered, &of_train, &closed].map(id);
+    let runs = vec![running, in_line, answered, of_train, closed];
+    let mut status = build_status_for(
+        YardInputs {
+            open_trains: &open,
+            now: Some(t(NOW)),
+            ..Default::default()
+        },
+        Reading::Read,
+        BoardingReadings::default(),
+    );
+    status.gates = crate::yard::gates(&runs, 3, Some(t(NOW)));
+    let rows: Vec<Job> = runs.iter().map(|(run, _)| run.clone()).collect();
+    // Every one of them has a ready step at a station.
+    let at: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let stations = vec![holding("q.platform-admin.task", &at)];
+    let read = |i: &RegionInputs<'_>| {
+        let lookups = Lookups::of(i);
+        ids.each_ref().map(|id| place(id, &lookups))
+    };
+    let i = inputs(&status, &open, &[], &[], &rows, Some(&[]), Some(&stations));
+    let [running, in_line, answered, of_train, closed] = read(&i);
+    assert_eq!(running, Placed::At("gates"));
+    assert_eq!(in_line, Placed::At("gates"));
+    assert_eq!(answered, Placed::At("gates"), "answered, not yet closed");
+    assert_eq!(of_train, Placed::Aboard(train_id.clone()));
+    assert_eq!(closed, Placed::Off);
+    // It fills no bay and waits in no line.
+    let gates = by_name(&regions(&i), "gates").clone();
+    assert_eq!(
+        (gates.count, gates.waiting, gates.judged),
+        (Some(1), Some(1 + 1), Some(1)),
+        "the running gate; the one in line and the train; the answered one"
+    );
+
+    // One a garage lane already names is the garage's, not the gates'.
+    let mut held = status.clone();
+    held.garage = vec![crate::yard::GaragedCar {
+        branch: "main".into(),
+        failed_check: None,
+        failed_line: None,
+        since: "2026-09-19".into(),
+        packet_id: ids[2].clone(),
+        sha: None,
+    }];
+    let i = inputs(&held, &open, &[], &[], &rows, Some(&[]), Some(&stations));
+    assert_eq!(read(&i)[2], Placed::At("garage"));
+}
+
 /// A PACKET A LATER READ SAW CLOSED STANDS AT NO STATION (backlog
 /// e23005c0). The stations are judged over the open packets read at
 /// the START of a reading; the shop floor's runs are read seconds

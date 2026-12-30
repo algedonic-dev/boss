@@ -456,6 +456,52 @@ async fn flip_while_open(
     .await
 }
 
+/// The same flip judged on the PACKET (backlog 4d416279, review cacf4b3c
+/// F2): it lands while the keys it names read so, is refused by name once
+/// they do not, and a header nobody can honour is refused, not dropped.
+#[tokio::test]
+async fn a_flip_judged_on_its_packet_is_refused_once_the_packet_reads_otherwise() {
+    use boss_jobs::while_packet_reads::{HEADER, is_refusal};
+    let h = harness();
+    let job_id = open_job(&h.app).await;
+    let work = step_by_slug(&get_job(&h.app, &job_id).await, "work");
+    let work_id = work["id"].as_str().unwrap().to_string();
+    let put = |headers: Vec<(&'static str, String)>| {
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/jobs/{job_id}/steps/{work_id}"))
+            .header("content-type", "application/json")
+            .header("x-boss-user", admin_header());
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let body = Body::from(serde_json::json!({ "status": "completed" }).to_string());
+        send(&h.app, request.body(body).unwrap())
+    };
+
+    let (status, body) = put(vec![(HEADER, r#"{"mark":"true"}"#.into())]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(is_refusal(&body), "{body}");
+    for headers in [
+        vec![(HEADER, "{}".to_string())],
+        vec![(HEADER, "mark".to_string())],
+        vec![
+            (HEADER, r#"{"mark":null}"#.to_string()),
+            (boss_jobs::while_open::HEADER, work_id.clone()),
+        ],
+    ] {
+        let (status, body) = put(headers.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{headers:?}: {body}");
+    }
+    let still = get_job(&h.app, &job_id).await;
+    assert_eq!(step_by_slug(&still, "work")["status"], work["status"]);
+
+    let (status, body) = put(vec![(HEADER, r#"{"mark":null}"#.into())]).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let done = get_job(&h.app, &job_id).await;
+    assert_eq!(step_by_slug(&done, "work")["status"], "completed");
+}
+
 /// THE CLOCK'S RACE, AT THE SERVER (backlog 130ecb26; reviewer run
 /// 64f7d624's counterexample). A clock read the packet with `work` open
 /// and decided to abort it; before its flip lands, `work` completes —

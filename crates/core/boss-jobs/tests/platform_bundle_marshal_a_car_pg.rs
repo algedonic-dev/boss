@@ -186,8 +186,7 @@ fn admission_declares_marshal_a_car_and_the_protocol_names_admission_its_owner()
 #[test]
 fn the_five_duties_are_the_defaults_own_steps_before_the_stations() {
     let default = load_workflows(
-        boss_testing::repo_root()
-            .join("infra/platform/station-protocols/default-station-admission.toml"),
+        boss_testing::repo_root().join("infra/platform/workflows/default-station-admission.toml"),
     )
     .expect("the staged default parses")
     .remove(0);

@@ -44,6 +44,8 @@ pub enum RebuildError {
 pub struct RebuildReport {
     pub events_processed: u64,
     pub events_skipped: u64,
+    /// Skipped because no arm here names their kind: always worth a look.
+    pub events_unknown: u64,
     pub vendors_upserted: u64,
     pub vendors_deleted: u64,
     pub purchase_orders_upserted: u64,
@@ -196,6 +198,13 @@ pub async fn rebuild_inventory(pool: &PgPool) -> Result<RebuildReport, RebuildEr
                 // 55f69172): it rebuilds a GL-inert fact on the ledger's
                 // side; the row arrived via `inventory.item.consumed`.
                 "inventory.item.consume_recorded" => Ok(Applied::Skipped),
+                // A receipt's proof of delivery (backlog 4ac83a17): the
+                // ledger rebuilds its GL-inert fact, and the received row
+                // arrived via the `inventory.item.upserted` recorded with it.
+                "inventory.item.received" => Ok(Applied::Skipped),
+                // Overhead absorbed into work in progress: a ledger fact
+                // and no inventory row.
+                "inventory.overhead.absorbed" => Ok(Applied::Skipped),
                 // Procurement (vendor CRM) — six event kinds. Each
                 // replays via the canonical adapter helper so the SQL
                 // stays in one place.
@@ -337,6 +346,7 @@ pub async fn rebuild_inventory(pool: &PgPool) -> Result<RebuildReport, RebuildEr
                 }
                 other => {
                     warn!(event_id = ev.audit_id, kind = %other, "unknown inventory.* event kind");
+                    report.events_unknown += 1;
                     Ok(Applied::Skipped)
                 }
             }

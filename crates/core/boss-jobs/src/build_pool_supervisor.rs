@@ -380,6 +380,11 @@ pub enum Block {
 impl PullJournal {
     /// Bootstrap only when the store confirms no journal exists for this
     /// identity. An unreadable record must hold admission.
+    /// Start the launcher ledger with the journal: both use the same
+    /// attempt numbers. A ledger that already holds starts means this
+    /// journal was lost, and the runner then starts nothing
+    /// ([`crate::build_pool_runner::Tick::JournalLost`]). Restore the
+    /// matching journal and ledger together when resuming a runner.
     pub fn new(owner: PoolIdentity<'_>) -> Self {
         Self {
             account: owner.account.into(),

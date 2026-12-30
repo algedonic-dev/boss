@@ -40,7 +40,9 @@
 # WHAT IT ANSWERS, on the ops-request and nowhere else, bounded: per job
 # its id, name and conclusion; every test the log says FAILED, at most
 # FAILED_TESTS_MAX (the rest counted), with its binary and the selector
-# that reruns it; the checks the gate's receipt names failed; and the log
+# that reruns it and, under it, what it SAID (its panic on, SAID_MAX_BYTES
+# each and SAID_TOTAL_BYTES in all, backlog 317074a4); the checks the
+# gate's receipt names failed; and the log
 # around the FIRST failure — TAIL_BEFORE lines before the first `… FAILED`
 # / `error:` / `##[error]` line through TAIL_AFTER after, held to
 # TAIL_MAX_BYTES. Whatever could not be had is stated with why. A run's
@@ -132,7 +134,7 @@ if [ "$mode" = "--check" ]; then
     echo "  mirror  : $MIRROR_SLUG via $GITHUB_API — the one repository read; no repository is a parameter"
     echo "  reads   : job <id>, one log; run <id>, the run's jobs (anonymous) and the logs of at most ${LOGS_PER_RUN} that did not pass"
     echo "  token   : the read-only checks token minted by $(basename "$CHECKS_RULE"), rendered to $CHECKS_TOKEN_FILE at run time — not here"
-    echo "  answers : per job its id, name and conclusion, up to ${FAILED_TESTS_MAX} failed tests, the receipt's failed checks, and ${TAIL_BEFORE} lines before the first failure through ${TAIL_AFTER} after, at most ${TAIL_MAX_BYTES} bytes — never the token"
+    echo "  answers : per job its id, name and conclusion, up to ${FAILED_TESTS_MAX} failed tests with what each said (${SAID_MAX_BYTES} bytes each, ${SAID_TOTAL_BYTES} in all), the receipt's failed checks, and ${TAIL_BEFORE} lines before the first failure through ${TAIL_AFTER} after, at most ${TAIL_MAX_BYTES} bytes — never the token"
     rc=0
     for tool in curl jq awk sed; do
         command -v "$tool" >/dev/null 2>&1 || { echo "$me: missing tool on PATH: $tool" >&2; rc=1; }
@@ -241,7 +243,10 @@ read_one() {
          else (.failed_tests[]
                | "  failed test: \(.test | clean)"
                  + (if .in then " — in \(.in | clean)" else "" end)
-                 + (if .rerun then " — rerun: cargo test \(.rerun | clean) \(.test | clean)" else "" end))
+                 + (if .rerun then " — rerun: cargo test \(.rerun | clean) \(.test | clean)" else "" end),
+                 (if .said then (.said | split("\n")[] | "    > " + .) else empty end),
+                 (if .said_cut then "    > … (the log holds more of what it said)" else empty end),
+                 (if .said_unread then "    its words: \(.said_unread | clean)" else empty end))
          end),
         (if .failed_tests_more then "  failed tests not listed: \(.failed_tests_more) more" else empty end),
         (if .receipt_unread then "  receipt: unread — \(.receipt_unread | clean)"

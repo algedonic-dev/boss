@@ -56,6 +56,41 @@ fn rule_of(row: &PgRow) -> Result<CadenceRuleRow, CadenceError> {
     })
 }
 
+/// One page of a rule's firings, newest first.
+///
+/// Postgres cannot tell how many rows carry a key inside `detail` and
+/// supposes one (backlog aad6c5db). Asked beside the ORDER BY, that made
+/// it take the rule's whole history, unpack every `detail` and sort what
+/// was left, to return fifty rows. Two things keep it to the page:
+///
+/// - THE KEY IS ASKED OUTSIDE THE ORDERED ROWS, and `OFFSET 0` keeps it
+///   there, so a `detail` is unpacked only when its turn comes. The
+///   cursor is asked inside, so a later page starts where the last ended.
+/// - THE KEY IS ASKED IN A `CASE`, whose share Postgres supposes to be
+///   half. While it supposed one row it still read and sorted the whole
+///   history to find it, without unpacking: 10 ms for 19000 firings where
+///   this takes 0.3. Expecting a full page, it walks
+///   `cadence_firings_rule_recency` and stops at the LIMIT.
+///
+/// A KEY THAT FEWER ROWS CARRY THAN THE PAGE HOLDS STILL WALKS EVERY
+/// ROW, as it always has: nothing else can say there is no more. `?`
+/// comes first so that such a row is unpacked once.
+///
+/// The outer query has no ORDER BY of its own: with one, Postgres plans
+/// the inner rows as if all of them were wanted. One scan of an ordered
+/// subquery hands its rows on in order, and the supervision reader
+/// refuses a page that is not (`gate_queue_observation`).
+const FIRING_HISTORY: &str = "SELECT firing_id, rule_name, verb, basis, fired_at, detail FROM ( \
+       SELECT firing_id, rule_name, verb, basis, fired_at, detail FROM cadence_firings \
+       WHERE rule_name = $1 \
+         AND ($2::timestamptz IS NULL \
+              OR (fired_at, firing_id COLLATE \"C\") < ($2, $3::text COLLATE \"C\")) \
+       ORDER BY fired_at DESC, firing_id COLLATE \"C\" DESC OFFSET 0) AS newest_first \
+     WHERE $5::text IS NULL \
+        OR CASE WHEN detail->'observations' ? $5 \
+                THEN jsonb_typeof(detail->'observations') = 'object' ELSE false END \
+     LIMIT $4";
+
 #[async_trait]
 impl CadenceRepository for PgCadence {
     async fn firing_history(
@@ -70,11 +105,15 @@ impl CadenceRepository for PgCadence {
                 "history limit must be between 1 and 500".into(),
             ));
         }
-        let rows = sqlx::query("SELECT firing_id, rule_name, verb, basis, fired_at, detail FROM cadence_firings WHERE rule_name = $1 AND ($2::timestamptz IS NULL OR (fired_at, firing_id COLLATE \"C\") < ($2, $3::text COLLATE \"C\")) AND ($5::text IS NULL OR (jsonb_typeof(detail->'observations') = 'object' AND detail->'observations' ? $5)) ORDER BY fired_at DESC, firing_id COLLATE \"C\" DESC LIMIT $4")
-            .bind(rule).bind(before.as_ref().map(|c| c.0)).bind(before.as_ref().map(|c| &c.1))
+        let rows = sqlx::query(FIRING_HISTORY)
+            .bind(rule)
+            .bind(before.as_ref().map(|c| c.0))
+            .bind(before.as_ref().map(|c| &c.1))
             .bind(i64::try_from(limit).map_err(|e| CadenceError::BadRequest(e.to_string()))?)
             .bind(observation_key)
-            .fetch_all(&self.pool).await.map_err(storage)?;
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
         rows.iter()
             .map(|row| {
                 Ok(NewFiring {

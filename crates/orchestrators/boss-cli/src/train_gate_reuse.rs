@@ -765,6 +765,9 @@ pub(crate) fn assess(i: &Inputs<'_>, now: chrono::DateTime<chrono::Utc>) -> Asse
             {
                 out.push("the named gate-run is not a car's gate".into());
             }
+            if let Err(why) = boss_jobs::stranded::delivery(&md) {
+                out.push(format!("the named gate-run is not a car's gate: {why}"));
+            }
             // Read through the submission's immutable view where the packet
             // has one, as every other reader of a gate-run's source does.
             let launched = boss_jobs::gate_reservation::source_metadata(&md)
@@ -1785,6 +1788,15 @@ mod tests {
         let mut tg_run = gate_run(&r);
         tg_run["metadata"]["train_gate"] = json!(true);
         let a = assess(&inputs(&t, &car(&r), &tg_run, &[]), now());
+        assert!(
+            a.refusals.iter().any(|s| s.contains("not a car's gate")),
+            "{:?}",
+            a.refusals
+        );
+        // Nor one whose record does not say it gated the change.
+        let mut marked = gate_run(&r);
+        marked["metadata"]["measurement_only"] = json!({"version": 1, "reason": "Time it"});
+        let a = assess(&inputs(&t, &car(&r), &marked, &[]), now());
         assert!(
             a.refusals.iter().any(|s| s.contains("not a car's gate")),
             "{:?}",

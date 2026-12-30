@@ -690,3 +690,206 @@ async fn the_mover_places_packets_without_reading_the_flow() {
         "the mover reads no flow: {status:?}"
     );
 }
+
+/// A packet of `kind` that closed yesterday, with one completed step.
+async fn closed_packet(jobs: &InMemoryJobs, kind: &str, metadata: Value) -> JobId {
+    let now = Utc::now();
+    let packet = Job {
+        status: JobStatus::Closed,
+        closed_on: Some((now - Duration::hours(20)).date_naive()),
+        metadata,
+        ..Job::new(
+            kind,
+            Subject::new("custom", "bosspipeline"),
+            "a packet that closed yesterday",
+            "emp-david",
+            Priority::Standard,
+            (now - Duration::hours(30)).date_naive(),
+        )
+    };
+    jobs.create_job_at(&packet, now - Duration::hours(30), &[])
+        .await
+        .unwrap();
+    let done = Step {
+        status: StepStatus::Completed,
+        ..Step::new(packet.id, "task", "done", 0)
+    };
+    jobs.add_step_at(&done, now - Duration::hours(30), &[])
+        .await
+        .unwrap();
+    packet.id
+}
+
+/// The packets only a map's own lists carry, two of each: closed cars,
+/// closed inbound items, arrived trains and closed publish packets.
+async fn closed_packets(jobs: &InMemoryJobs) -> Vec<(&'static str, JobId)> {
+    let mut out = Vec::new();
+    for (kind, metadata) in [
+        ("ship-a-change", serde_json::json!({})),
+        ("backlog-item", serde_json::json!({})),
+        ("pr-train", serde_json::json!({ "outcome": "arrived" })),
+        (
+            boss_jobs::regions::PUBLISH_KIND,
+            serde_json::json!({ "outcome": "published" }),
+        ),
+    ] {
+        for _ in 0..2 {
+            out.push((kind, closed_packet(jobs, kind, metadata.clone()).await));
+        }
+    }
+    out
+}
+
+/// ONE STATEMENT FOR ALL THEIR STEPS (backlog aad6c5db). Read packet by
+/// packet, one map of a benchmark database took 1,679 statements, and the
+/// number grows with every packet that closes.
+#[tokio::test]
+async fn a_map_reads_no_packets_steps_on_their_own() {
+    let (state, jobs) = state().await;
+    let packets = closed_packets(&jobs).await;
+    let app = router_shared(state);
+    get(&app, "/api/yard/regions?window=24h").await;
+    for (kind, id) in packets {
+        assert!(
+            jobs.steps_reads(&id) > 0,
+            "the map reads the {kind}'s steps"
+        );
+        assert_eq!(
+            jobs.steps_reads_alone(&id),
+            0,
+            "the {kind}'s steps are read among the others'"
+        );
+    }
+}
+
+/// ONE SLOW LIST HOLDS UP ITS OWN LANE ONLY (backlog aad6c5db). With one
+/// lane's list held open, the map still lists what the other two lanes
+/// carry, and answers once the held list does. Each kind here is listed
+/// by one lane alone.
+#[tokio::test]
+async fn a_slow_list_does_not_hold_up_the_maps_other_lanes() {
+    let lanes = ["ship-a-change", "backlog-item", "agent-run"];
+    for held in lanes {
+        let (state, jobs) = state().await;
+        let mut packets = std::collections::HashMap::new();
+        for lane in lanes {
+            packets.insert(
+                lane,
+                closed_packet(&jobs, lane, serde_json::json!({})).await,
+            );
+        }
+        let read = |lane: &str| jobs.times_listed(&packets[lane]) > 0;
+        let app = router_shared(state);
+        let hold = jobs.hold_jobs_list(held);
+        let asked = tokio::spawn(async move { get(&app, "/api/yard/regions?window=24h").await });
+        tokio::time::timeout(StdDuration::from_secs(5), async {
+            while !lanes.iter().all(|lane| *lane == held || read(lane)) {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{held} is slow and another lane waits for it"));
+        assert!(!read(held), "{held} is still held");
+        assert!(!asked.is_finished(), "the map waits for the {held} list");
+        drop(hold);
+        let map = tokio::time::timeout(StdDuration::from_secs(5), asked).await;
+        let map = map.expect("the map answers once the list does").unwrap();
+        assert!(map["map_as_of"].is_string(), "{held}: {map}");
+    }
+}
+
+/// How many packets stand in marshalling, as the map says it.
+fn marshalling(map: &Value) -> i64 {
+    let regions = map["regions"].as_array().expect("the map has regions");
+    let region = regions.iter().find(|r| r["name"] == "marshalling");
+    region.expect("marshalling is a region")["count"]
+        .as_i64()
+        .expect("marshalling was read")
+}
+
+/// A TRAIN THAT CLOSES WHILE THE MAP IS READ LEAVES THE MAP (backlog
+/// c7b94734). The open packets are read first and still hold it; the
+/// trains are read later and do not. Kept, it would be drawn standing in
+/// marshalling, where no train stands.
+#[tokio::test]
+async fn a_train_that_closes_during_the_read_is_not_drawn_in_marshalling() {
+    let (state, jobs) = state().await;
+    let train = Job {
+        status: JobStatus::Open,
+        ..Job::new(
+            "pr-train",
+            Subject::new("custom", "bosspipeline"),
+            "a train refused while the map is read",
+            "emp-david",
+            Priority::Standard,
+            Utc::now().date_naive(),
+        )
+    };
+    let board = Step {
+        status: StepStatus::Ready,
+        ..Step::new(train.id, "task", "board", 0)
+    };
+    jobs.create_job_at(&train, Utc::now(), &[]).await.unwrap();
+    jobs.add_step_at(&board, Utc::now(), &[]).await.unwrap();
+    // The other lanes start once the open packets are read, so a list of
+    // theirs that has answered says the open packets were.
+    let item = closed_packet(&jobs, "backlog-item", serde_json::json!({})).await;
+    let app = router_shared(state);
+    let hold = jobs.hold_jobs_list("pr-train");
+    let asked = {
+        let app = app.clone();
+        tokio::spawn(async move { get(&app, "/api/yard/regions?window=24h").await })
+    };
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while jobs.times_listed(&item) == 0 {
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the open packets are read before the lanes");
+    let closed = Job {
+        status: JobStatus::Closed,
+        closed_on: Some(Utc::now().date_naive()),
+        ..train
+    };
+    jobs.update_job(&closed).await.unwrap();
+    drop(hold);
+    let during = tokio::time::timeout(StdDuration::from_secs(5), asked).await;
+    let during = during.expect("the map answers").unwrap();
+    // Another window is another reading, begun after the train closed.
+    let after = get(&app, "/api/yard/regions?window=48h").await;
+    assert_eq!(marshalling(&during), marshalling(&after), "{during}");
+}
+
+/// ARRIVED TRAINS WHOSE STEPS CANNOT BE READ MAKE THE MAP SAY SO, and
+/// never read as trains with no steps. The yard's own list reads the
+/// newest sixty trains and fails first when one of those is unreadable,
+/// so this train is older than sixty others.
+#[tokio::test]
+async fn unreadable_steps_of_an_arrived_train_refuse_the_map() {
+    let (state, jobs) = state().await;
+    let arrived = serde_json::json!({ "outcome": "arrived" });
+    let train = closed_packet(&jobs, "pr-train", arrived).await;
+    for _ in 0..60 {
+        let newer = Job {
+            status: JobStatus::Closed,
+            closed_on: Some(Utc::now().date_naive()),
+            ..Job::new(
+                "pr-train",
+                Subject::new("custom", "bosspipeline"),
+                "a newer train",
+                "emp-david",
+                Priority::Standard,
+                Utc::now().date_naive(),
+            )
+        };
+        jobs.create_job_at(&newer, Utc::now(), &[]).await.unwrap();
+    }
+    jobs.fail_steps_read(&train);
+    let operator: Value = serde_json::from_str(&user_header("operator")).unwrap();
+    let app = router_shared(state);
+    let (status, map) = map_as(&app, "/api/yard/regions?window=24h", &operator).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{map}");
+    let why = map["why"].as_str().unwrap_or_default();
+    assert!(why.contains(&train.to_string()), "{map}");
+}

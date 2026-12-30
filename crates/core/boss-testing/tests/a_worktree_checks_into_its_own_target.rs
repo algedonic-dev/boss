@@ -519,6 +519,52 @@ fn wt_cargo_and_the_gate_both_take_the_width_from_here() {
     }
 }
 
+/// A build of test binaries takes one job for each 6.5 GiB of its
+/// container's memory, never more than the width it was going to take
+/// (backlog 99711220). A container with no limit, or one whose limit
+/// cannot be read, keeps that width.
+#[test]
+fn a_build_of_test_binaries_is_no_wider_than_memory_holds() {
+    let dir = boss_testing::scratch_dir("wt-test-build-jobs");
+    boss_testing::create_dir(&dir);
+    let gib = |n: u64| (n << 30).to_string();
+    for (limit, width, want) in [
+        (Some(gib(16)), "4", "2"),
+        (Some(gib(32)), "6", "4"),
+        (Some(gib(63)), "6", "6"),
+        (Some(gib(8)), "4", "1"),
+        (Some(gib(2)), "4", "1"),
+        (Some(gib(16)), "1", "1"),
+        (Some(gib(16)), "", "2"),
+        (Some("max".into()), "4", "4"),
+        (Some("max".into()), "", ""),
+        (Some(String::new()), "4", "4"),
+        (None, "4", "4"),
+    ] {
+        let file = dir.join("memory.max");
+        let _ = std::fs::remove_file(&file);
+        if let Some(limit) = &limit {
+            boss_testing::write_file(&file, &format!("{limit}\n"));
+        }
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg("set -u\n. \"$1\" || exit 2\nwt_test_build_jobs \"$2\"")
+            .arg("bash")
+            .arg(repo_root().join(HELPER))
+            .arg(width)
+            .env("WT_MEMORY_LIMIT_FILE", &file)
+            .output()
+            .expect("run the helper");
+        assert!(out.status.success(), "{limit:?} {width:?}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{want}\n"),
+            "{limit:?} {width:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// THE DEFECT. A builder's worktree must not check into the dir the
 /// main checkout owns — it must check into the SAME per-worktree dir
 /// `wt-cargo` already seeded for it, so `--lint` predicts the build

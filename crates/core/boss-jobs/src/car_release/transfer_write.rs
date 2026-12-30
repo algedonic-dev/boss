@@ -25,6 +25,55 @@ pub struct Request<'a> {
     pub judgement: &'a ReviewTransfer<'a>,
     pub protocol: &'a WorkflowSpec,
     pub types: &'a crate::step_registry::StepRegistry,
+    pub history_readable: &'a HistoryReadable<'a>,
+}
+
+pub type HistoryReadable<'a> = dyn Fn(&Job, &[Step]) -> bool + Send + Sync + 'a;
+
+pub(crate) struct HistoryRow {
+    pub job: Job,
+    pub steps: Vec<Step>,
+    pub original: Option<crate::first_record::FirstRecord>,
+}
+
+fn judge_history(request: &Request<'_>, history: Vec<HistoryRow>) -> anyhow::Result<()> {
+    let car = request.car.to_string();
+    anyhow::ensure!(
+        history.len() <= super::REVIEW_HISTORY_LIMIT as usize,
+        "the car's review history was not read whole"
+    );
+    let (rows, originals): (Vec<_>, Vec<_>) = history
+        .into_iter()
+        .filter(|row| super::review_history_member(&row.job.metadata, &car))
+        .map(|row| {
+            anyhow::ensure!(
+                (request.history_readable)(&row.job, &row.steps),
+                "the caller cannot read the whole review history of this car"
+            );
+            Ok((
+                super::review_history_row(&row.job, &row.steps),
+                row.original,
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    super::ensure_review_history(&car, &rows, Some(rows.len() as u64))?;
+    let candidate_id = *request.run.inner().as_uuid();
+    let judgment = request.judgement;
+    let candidate = &judgment.run["metadata"][super::REVIEW_KEY];
+    let at = super::prior_candidate_at(candidate, judgment.recorded_at);
+    let mut history = Vec::with_capacity(rows.len());
+    for (row, original) in rows.iter().zip(originals) {
+        let id = super::str_at(row, "/id").parse()?;
+        if id == candidate_id {
+            continue;
+        }
+        let building = super::historical_building(row)?;
+        if let (Some(record), Some(step)) = (&original, building) {
+            super::immutable_record_resource(record, id, step, super::ORIGINAL_VERDICT_KEY)?;
+        }
+        history.push((id, row, super::historical_verdict(row, building, original)));
+    }
+    super::blockers_from_history(&car, history, &judgment.builder, at).judge(candidate, at)
 }
 
 /// Canonical view of the stored rows for a transfer judgment. Omits the
@@ -97,6 +146,7 @@ pub(crate) fn prepare_commit(
     request: &Request<'_>,
     (car, steps): (&Job, &[Step]),
     (run, run_steps): (&Job, &[Step]),
+    history: Vec<HistoryRow>,
     stamp: &EventStamp,
 ) -> Result<Commit, JobsError> {
     let protocol = request.protocol;
@@ -120,6 +170,7 @@ pub(crate) fn prepare_commit(
         .judgement
         .writes_if_current(&packet(car, steps)?, &packet(run, run_steps)?)
         .map_err(conflict)?;
+    judge_history(request, history).map_err(|why| conflict(format!("{why:#}")))?;
     crate::recovery_hold::admit_completion(&car.metadata, stamp.timestamp)?;
     let (before, target) = phase_steps(steps)?;
     let definition = protocol

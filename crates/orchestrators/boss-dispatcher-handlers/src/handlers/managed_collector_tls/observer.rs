@@ -6,6 +6,7 @@ pub use evidence::*;
 #[path = "observer/native.rs"]
 mod native;
 pub use native::HttpCurrentTrust;
+pub(super) use native::swap_preconditions;
 
 /// The fixed endpoint never accepts a caller URL, proxy or ambient trust.
 pub struct ServedLeaf;

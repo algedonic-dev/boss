@@ -1,6 +1,6 @@
 # Two durable copies on the data node's two drives, and the claim that
-# replaces boss-backups (backlog aa52a676, cars 1 and 2 of 3; designs
-# 4cafc140 Q2 and 9ec9f701 Q1).
+# replaced boss-backups (backlog aa52a676; designs 4cafc140 Q2 and
+# 9ec9f701 Q1).
 #
 # WHERE THE COPIES STAND. David's plan A (2026-12-04, `decision_20261204`
 # on backlog e24e0dfb) names boss-backups among the volumes that keep
@@ -54,9 +54,12 @@ parameters:
 ---
 # boss-pg-backup WRITES THIS (boss-backup.yaml). It was declared one car
 # earlier, so both copies could be read on w-3's two drives before the
-# backup depended on them (ops-request fac18204, 2026-12-13). The old
-# claim goes only after three verified dumps stand here and in the
-# bucket. 100Gi is boss-backups' size.
+# backup depended on them (ops-request fac18204, 2026-12-13). 100Gi is
+# the size boss-backups had been grown to, and the expansion door's
+# ceiling. The policy is exact, so this line must equal the live claim or
+# every instance-volumes comparison reads drift, and it never shrinks:
+# Kubernetes refuses that and the converge stops. Pinned by
+# the_file_store_rides_a_declared_volume.rs.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

@@ -105,6 +105,7 @@ pub(crate) fn prepare(
     stations: &[crate::stations::StationSpec],
     station: Option<&str>,
     job: Option<&boss_core::job::Job>,
+    awaited: &dyn Fn(&[String]) -> bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Claim>, JobsError> {
     let Some(workflow) = protocol else {
@@ -173,6 +174,7 @@ pub(crate) fn prepare(
         claimant,
         stations,
         station,
+        awaited,
     )?;
     let allocations = flow::plan(&demands).map_err(JobsError::ResourceRefused)?;
     let generation = prior
@@ -213,6 +215,7 @@ pub(crate) fn plan_bill(
     claimant: Option<flow::Claimant<'_>>,
     stations: &[crate::stations::StationSpec],
     station: Option<&str>,
+    awaited: &dyn Fn(&[String]) -> bool,
 ) -> Result<(flow::ResolvedBill, Vec<Demand>), JobsError> {
     // A claimant whose agent an active account row names draws that
     // account's slot (backlog e97cb864). For every other claim the class a
@@ -227,6 +230,8 @@ pub(crate) fn plan_bill(
     // run whose profile binds no worker has no vCPU to place (backlog
     // db88f6a9), so the waiver is read before anything else.
     let bill = &flow::waive_workerless(bill, metadata);
+    let kept = &bill.kept_slot_profiles;
+    let bill = &flow::keep_while_awaited(bill, !kept.is_empty() && awaited(kept));
     // Every pool is judged on the claim station's LINE (backlog 30c1efe8):
     // the station the door resolved and its parents, each pool's books
     // read off the station rows and the running draws under this lock.

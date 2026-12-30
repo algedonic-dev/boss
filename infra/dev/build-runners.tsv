@@ -16,6 +16,11 @@
 # David's signed act (activation was not decided on 2026-12-09): a
 # reviewed car that sets that row's switch to `on` and changes the pin.
 #
+# RUNNING ONE (item 5f7fd06c). `boss pool start-records` starts the pull
+# journal and one robot ledger a row, once; `boss pool run <pool>`, as the
+# row's own account, then goes until its row here is not `on`. Nothing
+# runs either: that is the activation's own car.
+#
 # HOW MANY ROBOTS is not in this file (item b261d5c1, 59d3cd97 Q1: "easy
 # to change"). A runner keeps as many robots as the build station's live
 # row reserves in its pool (GET /api/stations, build's `allocation`;

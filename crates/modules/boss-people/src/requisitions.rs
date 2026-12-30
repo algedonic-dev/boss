@@ -140,7 +140,7 @@ async fn create_requisition(
     }
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return not_written(&e),
     };
     // An EXISTING row is judged as stored (adversarial review of
     // 8388132a): the upsert's conflict arm rewrites THAT row's status,
@@ -156,7 +156,7 @@ async fn create_requisition(
         .execute(&mut *tx)
         .await
     {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return not_written(&e);
     }
     let stored: Option<Requisition> = match sqlx::query_as(
         "SELECT id, role, department, status, opened_on, target_fill_date, location, headcount, hiring_manager_id \
@@ -167,7 +167,7 @@ async fn create_requisition(
     .await
     {
         Ok(row) => row,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return not_written(&e),
     };
     let recorded = match stored {
         None => {
@@ -241,7 +241,7 @@ async fn create_requisition(
     // timestamp must be ONE instant or replay diverges.
     let stamp = crate::events::event_stamp(&state.publisher).await;
     if let Err(e) = upsert_requisition(&mut *tx, &recorded, stamp.timestamp).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return not_written(&e);
     }
     // OUTBOX (phase 2): the opened event (full row state; status
     // transitions ride the same kind via the ON CONFLICT DO UPDATE
@@ -255,13 +255,42 @@ async fn create_requisition(
         return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
     if let Err(e) = tx.commit().await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        return not_written(&e);
     }
     (
         StatusCode::CREATED,
         Json(serde_json::json!({"ok": true, "id": recorded.id})),
     )
         .into_response()
+}
+
+/// What a requisition the database would not take answers. A value the
+/// table refuses, a status outside its CHECK or a location outside the
+/// registry, is the caller's to mend: a 400 naming the field, read off the
+/// constraint so the accepted values are written once, in the schema.
+/// Anything else is ours: it is logged, and never shown to the caller.
+fn not_written(error: &sqlx::Error) -> Response {
+    let field = error
+        .as_database_error()
+        .filter(|refused| refused.is_check_violation() || refused.is_foreign_key_violation())
+        .and_then(|refused| refused.constraint())
+        .and_then(|constraint| constraint.strip_prefix("requisitions_"))
+        .and_then(|named| {
+            named
+                .strip_suffix("_check")
+                .or_else(|| named.strip_suffix("_fkey"))
+        });
+    match field {
+        Some(field) => (
+            StatusCode::BAD_REQUEST,
+            format!("{field} is not a value a requisition can hold"),
+        )
+            .into_response(),
+        None => {
+            tracing::error!(%error, "requisition write failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// The fields of `req` that differ from the `stored` requisition of

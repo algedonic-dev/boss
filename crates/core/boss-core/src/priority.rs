@@ -331,8 +331,10 @@ pub fn band_of(p: Priority) -> Result<&'static Band, LegacyBandError> {
 /// The word `p`'s number was recorded under: as the log spells it in
 /// every event before the number was served (2026-12-13), and as the
 /// `jobs.priority` column still holds it — or `None` for a number between
-/// the four consts, which no word names (car 2b-2b-2b). Nothing serves
-/// it. It outlives the consts all the same: a bounded close recorded the
+/// the four consts, which no word names (car 2b-2b-2b). No job read
+/// serves it; a saved view still filters on and returns that column
+/// (boss-views `query.rs`, review 6108c1ac A2 of car a33f5af8), through
+/// none of the functions here. It outlives the consts all the same: a bounded close recorded the
 /// sha256 of a row that spelt it, and
 /// `boss_jobs::packet_budget::row_digest` reproduces that through here
 /// (`each_recorded_word_is_spelt_for_its_number_and_reads_back`). Prose
@@ -394,15 +396,36 @@ pub fn of_word(s: &str) -> Option<Priority> {
     LEGACY.into_iter().find(|&p| word(p) == Some(s))
 }
 
-/// A packet's priority as a read serves it (`row["priority"]`): a number
-/// 0..=MAX, or the word a read served and the log recorded before
-/// 2026-12-13 (car 2b-2b-2b, readers first). `None`
-/// when the row carries none or carries something that is neither. Each
-/// caller says what `None` means for it, as it did when it kept its own
-/// table.
+/// A priority spelt as TEXT, read as the wire reads it: a stored word
+/// ([`of_word`]), else a band's NAME as that band's default (D4).
+/// `Ok(None)` for any other text; `Err` only when the text is no word
+/// and the tree's registry does not validate. The ONE reading of a text
+/// priority, shared by the typed wire ([`WireVisitor`]) and the untyped
+/// reader ([`on_wire`]): the wire took a band's name from 2026-12-17
+/// (car 4a88dc88) while `on_wire` kept a reading of its own that knew
+/// only the words, so a value a writer sent and a reader took back
+/// without the server between them read as none once it named a band
+/// (review c74399ea A1/A2; pinned by
+/// `the_untyped_reader_reads_what_the_wire_reads`).
+fn of_text(s: &str) -> Result<Option<Priority>, &'static PriorityError> {
+    if let Some(p) = of_word(s) {
+        return Ok(Some(p));
+    }
+    Ok(bands()?
+        .band(s)
+        .and_then(|b| Priority::try_from(b.default).ok()))
+}
+
+/// A packet's priority as JSON carries it (`row["priority"]`, or a body
+/// a writer sent): a number 0..=MAX, the word a read served and the log
+/// recorded before 2026-12-13 (car 2b-2b-2b, readers first), or a band's
+/// name, read as its default exactly as the wire reads it ([`of_text`],
+/// D4). `None` when the value carries none or carries something that is
+/// none of those. Each caller says what `None` means for it, as it did
+/// when it kept its own table.
 pub fn on_wire(v: &serde_json::Value) -> Option<Priority> {
     match v {
-        serde_json::Value::String(s) => of_word(s),
+        serde_json::Value::String(s) => of_text(s).ok().flatten(),
         serde_json::Value::Number(n) => n
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
@@ -453,14 +476,11 @@ impl serde::de::Visitor<'_> for WireVisitor {
     }
 
     fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Priority, E> {
-        if let Some(p) = of_word(s) {
+        if let Some(p) = of_text(s).map_err(E::custom)? {
             return Ok(p);
         }
-        let bands = bands().map_err(E::custom)?;
-        if let Some(band) = bands.band(s) {
-            return Priority::try_from(band.default).map_err(E::custom);
-        }
-        let names = bands
+        let names = bands()
+            .map_err(E::custom)?
             .all()
             .iter()
             .rev()
@@ -1009,6 +1029,48 @@ mod tests {
             let err = read(json!(bad)).expect_err("refused").to_string();
             assert!(err.contains("critical, high, standard"), "{bad:?}: {err}");
         }
+    }
+
+    /// §9a, readers before writers (design 67f17da0 D4; review c74399ea
+    /// A1/A2 of car 4a88dc88, 2026-12-17): the untyped reader, `on_wire`,
+    /// reads exactly what the wire reads. The wire took a band's name
+    /// from 4a88dc88 while `on_wire` still read only a number or a word,
+    /// so a value a WRITER sent and a reader took back without the server
+    /// between them — a filed withdrawal baseline, a handler's target
+    /// level, an operator's `--priority high` on a follow-up — read as
+    /// none the moment a writer said `critical` or `high`. Two readings
+    /// of one string are pinned equal here, input class by input class.
+    #[test]
+    fn the_untyped_reader_reads_what_the_wire_reads() {
+        use serde_json::json;
+        let names = tree().all().iter().map(|b| json!(b.name));
+        let words = LEGACY
+            .into_iter()
+            .map(|p| json!(word(p).expect("a legacy const has its word")));
+        let others = [
+            json!(0),
+            json!(650),
+            json!(MAX),
+            json!(MAX + 1),
+            json!(-1),
+            json!(650.5),
+            json!("High"),
+            json!(" high"),
+            json!("loud"),
+            json!(""),
+            json!("650"),
+            json!(null),
+            json!(true),
+            json!(["high"]),
+        ];
+        for v in names.chain(words).chain(others) {
+            let wire = serde_json::from_value::<Priority>(v.clone()).ok();
+            assert_eq!(on_wire(&v), wire, "{v}");
+        }
+        assert_eq!(on_wire(&json!("high")).map(Priority::number), Some(500));
+        assert_eq!(on_wire(&json!("critical")), Some(Priority::Urgent));
+        assert_eq!(spelt(&json!("high")).as_deref(), Some("500"));
+        assert_eq!(spelt(&json!("critical")).as_deref(), Some("urgent"));
     }
 
     /// Car 2b-2b-2a: the in-band questions are answered from the number,

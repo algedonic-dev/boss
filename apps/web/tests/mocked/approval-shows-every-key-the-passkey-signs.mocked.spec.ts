@@ -13,7 +13,7 @@
 
 import { expect, test, type Page, type Route } from './_test';
 import { scrollNote, signedText } from '../../src/steps/presence';
-import { servePeopleRows } from './_smokeMocks';
+import { serveCompletionCheck, servePeopleRows } from './_smokeMocks';
 
 const JOB_ID = 'job-askp-1';
 const TICKET = 'ticket-askp';
@@ -88,6 +88,7 @@ async function opsApproval(
   const surface = page.locator('.sg-detail');
 
   await page.route('**/api/**', (r) => json(r, []));
+  await serveCompletionCheck(page);
   await page.route(/\/api\/people$/, (r) => json(r, [EMP]));
   await servePeopleRows(page, [EMP]);
   await page.route(/\/api\/session$/, (r) =>

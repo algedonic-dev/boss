@@ -182,6 +182,7 @@ fn the_bundle_is_one_file_per_station() {
             "deploy",
             "design",
             "design-decided",
+            "design-recorded",
             "design-review",
             "development",
             "drafting",
@@ -224,6 +225,7 @@ fn the_bundle_is_one_file_per_station() {
          (2026-11-29, backlog 8132a435), Engineering's `development`, where \
          code changes (design d3870570, backlog b6c74d34), Engineering's `checks`, \
          the shared check lane's host and cores (design 71deb9bf, item 0ce148fc), \
+         the `design-recorded` view (8e2d8f18), \
          and no other"
     );
 }
@@ -260,8 +262,8 @@ fn the_dock_the_gates_and_the_converges_three_are_equipment_and_every_other_stat
             row("converge", "automation:train-conductor", 1),
             row("deploy", "automation:cluster-deploy-runner", 1),
             row("forge-ci", "automation:forge-actions-runner", 1),
-            // w-1's three and w-4's one since gates v11 (f0a10a23 car 5).
-            row("gates", "automation:gate-runner", 4),
+            // w-1's three and w-4's two since gates v16 (backlog c5bb354b).
+            row("gates", "automation:gate-runner", 5),
             row("loading-dock", "automation:train-conductor", 1),
             row("probe-shed", "automation:ops-runner", 1),
         ]
@@ -314,8 +316,9 @@ fn the_gate_capacity_is_the_gates_rows_bays() {
     assert_eq!(gates.kind, boss_jobs::StationKind::Equipment);
     // Three since 2026-11-07 (backlog a082371d, design 121f44a1 D2):
     // the Micron gate volume took the I/O bound away. Four since gates
-    // v11 (design f0a10a23 car 5): w-4's one bay beside w-1's three.
-    assert_eq!(gates.bays, Some(4));
+    // v11 (design f0a10a23 car 5): w-4's one bay beside w-1's three. Five
+    // since gates v16 (backlog c5bb354b): w-4 runs two.
+    assert_eq!(gates.bays, Some(5));
     assert_eq!(gates.predicate.kind.as_deref(), Some("gate-run"));
     assert_eq!(gates.predicate.status, Some(JobStatus::Open));
     let policy = std::fs::read_to_string(
@@ -590,8 +593,9 @@ fn in_w1_host(text: &str, line: &str) -> String {
 /// bays — never typed (David's rule of 2026-12-08, backlog 33fbff95: a
 /// hard-coded value becomes data). The authored row carries neither key.
 /// Car 1 derived today's three from w-1 alone; car 5 (backlog d20e2f1f)
-/// activates w-4's one bay on its scratch filesystem, so the derived
-/// count is four, and the row allocates w-4 the share D4 gives it.
+/// activated w-4 on its scratch filesystem, and it runs two bays since
+/// gates v16 (backlog c5bb354b), so the derived count is five, and the row
+/// allocates w-4 what two gate pods ask.
 #[test]
 fn the_gates_bays_are_the_sum_of_its_gate_hosts() {
     let text = gates_toml();
@@ -622,7 +626,7 @@ fn the_gates_bays_are_the_sum_of_its_gate_hosts() {
         shape,
         [
             ("w-1", "gate", 3, "dedicated"),
-            ("w-4", "gate-w-4", 1, "shared-scratch")
+            ("w-4", "gate-w-4", 2, "shared-scratch")
         ]
     );
     // ONE HOME FOR A HOST'S SHARE (CLAUDE.md §9a): a host's vCPU are the
@@ -637,12 +641,12 @@ fn the_gates_bays_are_the_sum_of_its_gate_hosts() {
         row["allocation"]
             .get("host:w-4")
             .and_then(toml::Value::as_integer),
-        Some(5),
-        "w-4's bay holds 5 vCPU of w-4 (design f0a10a23 D4)"
+        Some(9),
+        "w-4's two bays hold 9 vCPU of w-4, two gate pods at 4.25"
     );
 
     let gates = station(boss_jobs::stations::GATES_STATION);
-    assert_eq!((gates.bays, gates.capacity), (Some(4), Some(4)));
+    assert_eq!((gates.bays, gates.capacity), (Some(5), Some(5)));
 
     // A further host adds its bays to both.
     let three = boss_jobs::seed_loader::parse_stations(
@@ -650,7 +654,7 @@ fn the_gates_bays_are_the_sum_of_its_gate_hosts() {
         "three hosts",
     )
     .expect("a row with three gate hosts loads");
-    assert_eq!((three[0].bays, three[0].capacity), (Some(5), Some(5)));
+    assert_eq!((three[0].bays, three[0].capacity), (Some(6), Some(6)));
 }
 
 /// What the derivation refuses, each by name: a typed `bays` or
@@ -820,6 +824,9 @@ fn an_edge_to_a_station_no_active_row_declares_is_refused_naming_both() {
 /// Backlog 98a38ff6 (David's decision of 2026-12-05 00:11Z): the review
 /// station declares its seats, as `capacity`, and a WIP target, as its
 /// `feed_limit`, which nothing feeds, so its depth alone is judged.
+///
+/// The gates' number itself is not pinned: `boss station publish` moves it
+/// without a car, and the row is brought level after (backlog 2e49ef93).
 #[test]
 fn the_gates_declare_a_feed_limit_and_build_feeds_them() {
     let stations = bundle();
@@ -830,7 +837,8 @@ fn the_gates_declare_a_feed_limit_and_build_feeds_them() {
             .unwrap_or_else(|| panic!("the bundle declares `{name}`"));
         (s.feed_limit, s.feeds.clone())
     };
-    assert_eq!(of("gates"), (Some(6), vec![]));
+    assert!(of("gates").0.is_some(), "the gates declare a feed limit");
+    assert_eq!(of("gates").1, Vec::<String>::new());
     assert_eq!(of("build"), (None, vec!["gates".to_string()]));
     assert_eq!(of("review"), (Some(6), vec![]));
     let review = stations.iter().find(|s| s.name == "review").unwrap();
@@ -1029,22 +1037,69 @@ fn a_row_file_declares_its_still_bound() {
     assert!(with("{ waiting_hours = 0 }").is_err());
 }
 
+/// The wait before a gate request may move is data on the gates row (design
+/// ba7d80d1, backlog 7fe00359), and the shipped row's is ten minutes, by the
+/// measurement in gates.toml. No other station declares one. A bound the
+/// lint refuses, or not a whole number, is refused.
+#[test]
+fn the_gates_row_says_how_long_a_request_waits_before_it_may_move() {
+    let shipped = bundle();
+    assert_eq!(
+        shipped
+            .iter()
+            .filter_map(|s| Some((s.name.as_str(), s.gate_move_after_minutes?)))
+            .collect::<Vec<_>>(),
+        vec![("gates", 10)]
+    );
+    let line = "\ngate_move_after_minutes = 10\n";
+    let file = std::path::Path::new(platform_stations_path()).join("gates.toml");
+    let text = std::fs::read_to_string(&file).expect("read the gates row");
+    let with = |bound: &str| {
+        let edited = text.replace(line, &format!("\ngate_move_after_minutes = {bound}\n"));
+        assert_ne!(edited, text, "the row declares it on a line of its own");
+        boss_jobs::seed_loader::parse_stations(&edited, "gates.toml")
+    };
+    let row = &with("20").expect("a declared bound parses")[0];
+    assert_eq!(
+        serde_json::to_value(row).unwrap()["gate_move_after_minutes"],
+        serde_json::json!(20)
+    );
+    for bound in ["0", "-1", "1441", "'20'", "20.5"] {
+        assert!(with(bound).is_err(), "{bound}");
+    }
+}
+
+/// The gates row's feed limit, and the line of gates.toml that spells it.
+fn gates_feed_limit(stations: &[boss_jobs::stations::StationSpec]) -> (i32, String) {
+    let limit = stations
+        .iter()
+        .find(|s| s.name == "gates")
+        .and_then(|s| s.feed_limit)
+        .expect("the gates row declares a feed limit");
+    (limit, format!("\nfeed_limit = {limit}\n"))
+}
+
 /// The limit is data: another number is another number in the row, and the
 /// loader refuses one the lint refuses, or one that is not a whole number,
 /// naming it.
 #[test]
 fn a_feed_limit_is_a_whole_number_of_at_least_one_in_the_row() {
+    let (limit, limit_line) = gates_feed_limit(&bundle());
+    let another = limit + 1;
     let file = std::path::Path::new(platform_stations_path()).join("gates.toml");
     let text = std::fs::read_to_string(&file).expect("read the gates row");
     let with = |limit: &str| {
-        let edited = text.replace("\nfeed_limit = 6\n", &format!("\nfeed_limit = {limit}\n"));
+        let edited = text.replace(&limit_line, &format!("\nfeed_limit = {limit}\n"));
         assert_ne!(
             edited, text,
             "the row spells its limit on a line of its own"
         );
         boss_jobs::seed_loader::parse_stations(&edited, "gates.toml")
     };
-    assert_eq!(with("9").expect("any limit parses")[0].feed_limit, Some(9));
+    assert_eq!(
+        with(&another.to_string()).expect("any limit parses")[0].feed_limit,
+        Some(another)
+    );
     for limit in ["0", "-1", "'6'", "6.5"] {
         let err = with(limit).expect_err("not a limit").to_string();
         assert!(
@@ -1299,6 +1354,44 @@ fn the_decided_station_holds_folds_in_flight_and_recently_settled_designs() {
         window + 1
     );
     assert!(q.steps.contains_key(&fold_id) && q.steps.contains_key(&settled_id));
+}
+
+#[test]
+fn the_recorded_design_station_exposes_question_free_folds_and_recent_records() {
+    use StepStatus::{Active, Completed, Pending, Ready};
+
+    let spec = station("design-recorded");
+    assert!(spec.lens.as_ref().is_some_and(|lens| lens.with_steps));
+    let window = spec.terminal_window_days.expect("a bounded settled view");
+    let recorded = |fold| {
+        let mut packet = design(Pending, fold);
+        packet.0.metadata = serde_json::json!({ "no_open_questions": "true" });
+        packet
+    };
+    let ready = recorded(Ready);
+    let active = recorded(Active);
+    let settled = closed_on(recorded(Completed), 20);
+    let older = closed_on(recorded(Completed), 19 - window);
+    let drafting = recorded(Pending);
+    let reviewed = design(Completed, Active);
+    let expected: std::collections::HashSet<_> = [&ready, &active, &settled]
+        .into_iter()
+        .map(|(job, _)| job.id)
+        .collect();
+
+    let queue = boss_jobs::evaluate_station(
+        &spec,
+        vec![ready, active, settled, older, drafting, reviewed],
+        day(20),
+    );
+    assert_eq!(
+        queue
+            .data
+            .into_iter()
+            .map(|job| job.id)
+            .collect::<std::collections::HashSet<_>>(),
+        expected,
+    );
 }
 
 // ---------------------------------------------------------------------------

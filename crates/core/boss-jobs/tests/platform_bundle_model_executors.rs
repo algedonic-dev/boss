@@ -81,6 +81,7 @@ fn model_steps(bundle: &[WorkflowSpec]) -> BTreeSet<String> {
 fn decided_model_steps() -> BTreeSet<String> {
     [
         "backlog-item/build model:opus|sol",
+        "backlog-item/rebuild model:opus|sol",
         "car-qualification/qualify model:opus|sol",
         "ship-a-change/landed-review model:opus|sol",
         "ship-a-change/review model:opus|sol",

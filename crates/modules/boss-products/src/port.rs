@@ -89,6 +89,17 @@ pub fn unregistered(sku: &str) -> ProductsError {
     ProductsError::NotFound(format!("product {sku} is not registered"))
 }
 
+/// The refusal of a produce or consume whose `source_id` was already
+/// applied, naming a location that holds no row: its proof is another
+/// location's, so there is no current row to answer. Until backlog
+/// 35bc4209 a produce added its units here a second time, against the
+/// one fact.
+pub fn applied_elsewhere(sku: &str, location_id: &str, source_id: &str) -> ProductsError {
+    ProductsError::Invalid(format!(
+        "{source_id} was already applied, and there is no row for {sku} @ {location_id}"
+    ))
+}
+
 /// Every port method is held to one statement across both adapters by
 /// `tests/the_adapters_agree_on_the_products_store_pg.rs` (backlog
 /// be459ab9). Common to every method: a NUL byte in a written text
@@ -197,6 +208,9 @@ pub trait ProductsRepository: Send + Sync {
     /// redelivered step effect) answers the current row unchanged, no
     /// GL move, and records nothing — its fact is the proof of
     /// application; the same holds for a costed `consume`.
+    /// Two deliveries at the same instant apply it once too, at one
+    /// location or at two; a delivery naming a location with no row is
+    /// refused `Invalid`.
     /// OUTBOX (phase 2): records `products.inventory.upserted`
     /// (post-delta row) and, when a GL move happened,
     /// `products.produced` (the fact payload verbatim) in the same

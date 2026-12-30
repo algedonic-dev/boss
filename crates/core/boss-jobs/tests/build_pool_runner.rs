@@ -224,6 +224,12 @@ impl Launch for Launcher {
             None => Ok(self.running.contains(&attempt)),
         }
     }
+    fn holds_starts(&mut self) -> Result<bool, String> {
+        match &self.unread {
+            Some(why) => Err(why.clone()),
+            None => Ok(!self.started.is_empty()),
+        }
+    }
 }
 
 /// The receipt door: unread until a test hands it the station's answer,
@@ -307,7 +313,7 @@ fn unclaimed(request: Uuid, agent: &str, at: DateTime<Utc>) -> [SelectionReceipt
 #[track_caller]
 fn assert_unsettled(tick: Tick, attempt: u64, request: Uuid, age: TimeDelta) {
     assert!(
-        matches!(&tick, Tick::Unsettled { attempt: actual_attempt, request: actual_request, age: actual_age, reason }
+        matches!(&tick, Tick::Unsettled { attempt: actual_attempt, request: actual_request, age: actual_age, reason, .. }
         if (*actual_attempt, *actual_request, *actual_age) == (attempt, request, age) && !reason.is_empty()),
         "{tick:?}"
     );
@@ -1738,6 +1744,121 @@ impl Launch for Host {
     fn seen_running(&mut self, attempt: u64) -> Result<bool, String> {
         self.launcher.seen_running(attempt)
     }
+    fn holds_starts(&mut self) -> Result<bool, String> {
+        self.launcher.holds_starts()
+    }
+}
+
+/// Review 6f4c8d3b N3: a journal begun again beside a ledger that already
+/// holds starts would hand out their attempt numbers a second time.
+#[test]
+fn a_lost_journal_starts_nothing_beside_a_ledger_that_holds_starts() {
+    for ended in [false, true] {
+        let row = row(Cli::Codex, Switch::On);
+        let mut runner = runner(&row);
+        let mut seen = Seen::free(&row, 0, 6);
+        let mut store = Store::default();
+        let mut door = Door::default();
+        let mut host = Host::new(&row);
+        let Tick::Started { attempt, request } =
+            runner.tick(&mut seen, &mut store, &mut door, &mut host)
+        else {
+            panic!("a pool with no journal and no start pulls");
+        };
+        if ended {
+            host.finish_pull(attempt, request);
+        }
+        store.saved = None;
+        assert_eq!(
+            runner.tick(&mut seen, &mut store, &mut door, &mut host),
+            Tick::JournalLost
+        );
+        assert_eq!(store.saved, None, "no journal is begun");
+    }
+}
+
+#[test]
+fn a_lost_journal_beside_a_ledger_that_does_not_read_starts_nothing() {
+    let row = row(Cli::Codex, Switch::On);
+    let mut store = Store::default();
+    let mut launcher = Launcher {
+        unread: Some("fixture ledger unread".into()),
+        ..Launcher::default()
+    };
+    assert_eq!(
+        runner(&row).tick(
+            &mut Seen::free(&row, 0, 6),
+            &mut store,
+            &mut Door::default(),
+            &mut launcher,
+        ),
+        Tick::RobotsUnread("fixture ledger unread".into())
+    );
+    assert_eq!(store.saved, None);
+    assert!(launcher.started.is_empty());
+}
+
+/// Review 2db7555c F1: an empty record says "no start" only of this
+/// pool's own ledger. Anything else would commit a reservation for a robot
+/// the launcher then refuses.
+#[test]
+fn an_empty_ledger_that_is_not_this_pools_reserves_nothing() {
+    let row = row(Cli::Codex, Switch::On);
+    let another = r#"{"account":"another","agent":"another","pool":"another"}"#;
+    for owner in [Some("not a record"), Some(another), None] {
+        let mut host = Host::new(&row);
+        let ledger = host.root.path().join("ledger");
+        let record = ledger.join("ledger.json");
+        match owner {
+            Some(owner) => std::fs::write(&record, owner).unwrap(),
+            None => std::fs::remove_file(&record).unwrap(),
+        }
+        let mut store = Store::default();
+        let tick = runner(&row).tick(
+            &mut Seen::free(&row, 0, 6),
+            &mut store,
+            &mut Door::default(),
+            &mut host,
+        );
+        assert!(matches!(tick, Tick::RobotsUnread(_)), "{owner:?}: {tick:?}");
+        assert_eq!(store.saved, None, "{owner:?}: nothing is reserved");
+        assert_eq!(
+            std::fs::read_dir(ledger.join("robots")).unwrap().count(),
+            0,
+            "{owner:?}: nothing starts"
+        );
+    }
+}
+
+/// Only a read that failed lengthens the runner's wait (item 5f7fd06c): a
+/// robot still at work is an answer.
+#[test]
+fn an_unsettled_pull_says_whether_a_read_failed() {
+    let row = row(Cli::Codex, Switch::On);
+    let mut runner = runner(&row);
+    let mut seen = Seen::free(&row, 0, 6);
+    let mut store = Store::default();
+    let mut door = Door::default();
+    let mut launcher = Launcher::default();
+    let mut tick = |seen: &mut Seen, door: &mut Door, launcher: &mut Launcher| {
+        runner.tick(seen, &mut store, door, launcher)
+    };
+    assert!(matches!(
+        tick(&mut seen, &mut door, &mut launcher),
+        Tick::Started { .. }
+    ));
+    let unread = tick(&mut seen, &mut door, &mut launcher);
+    assert!(unread.read_failed(), "{unread:?}");
+
+    door.none_selected = true;
+    let working = tick(&mut seen, &mut door, &mut launcher);
+    assert!(matches!(working, Tick::Unsettled { .. }), "{working:?}");
+    assert!(!working.read_failed(), "{working:?}");
+
+    launcher.running.clear();
+    seen.resend_interval = Err("fixture station unread".into());
+    let interval = tick(&mut seen, &mut door, &mut launcher);
+    assert!(interval.read_failed(), "{interval:?}");
 }
 
 #[test]

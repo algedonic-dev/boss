@@ -130,7 +130,8 @@ export type HeldCar = Readonly<{
   /** Why it cannot board. A bare `hold: true` reads "no reason
    *  recorded" — the same words the held-green lane uses. */
   reason: string;
-  /** Work named by the yard when the reviewed and held heads are known. */
+  /** What the car is owed next, read by the server from its heads and
+   *  verdicts. Absent when a fact is missing or the server is older. */
   owed?: HeldCarOwed;
   /** What a release of this car rests on, and the release door's own
    *  answer, asked when the status was read (backlog ed8e5c85). `null`
@@ -154,6 +155,11 @@ export type HeldCar = Readonly<{
    *  D2): the car will not land with it. Absent for a carrier in flight
    *  or landed, one this viewer cannot read, and on an older server. */
   carrier_spent?: string | null;
+  /** The car this car's work already LANDED in (`boss_jobs::yard::
+   *  LandedIn`, backlog 36845335). Such a car is closed, never released;
+   *  `refusal` is why the close door would refuse this viewer. Absent for
+   *  every other car and on an older server. */
+  landed_in?: Readonly<{ carrier: string; refusal: string | null }> | null;
 }>;
 
 /** The sentence a folded held car's row says (design 2f75d67d Q1,
@@ -254,12 +260,22 @@ function isGitBranchName(name: string): boolean {
   return name.split('/').every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock'));
 }
 
-type HeldCarOwed = 'repair' | 're-review';
+/** `boss_jobs::yard::HeldCarOwed`: what a held car is owed next, read
+ *  from its heads and verdicts (backlog 8493ca22). The labels are listed
+ *  in the server's counting order. */
+type HeldCarOwed = 'repair' | 're-review' | 'first-review' | 'release' | 'reserved';
 
 const heldCarOwedLabels: Record<HeldCarOwed, string> = {
-  're-review': 'awaiting re-review',
   repair: 'awaiting repair',
+  're-review': 'awaiting re-review',
+  'first-review': 'awaiting a first review',
+  release: 'awaiting release',
+  reserved: 'reserved for a named releaser',
 };
+
+function isHeldCarOwed(value: unknown): value is HeldCarOwed {
+  return typeof value === 'string' && Object.hasOwn(heldCarOwedLabels, value);
+}
 
 export function heldCarOwed(car: HeldCar): string | null {
   return car.owed ? heldCarOwedLabels[car.owed] : null;
@@ -765,7 +781,7 @@ function parseHeldCar(raw: unknown): HeldCar {
   return {
     ...parseDockCar(raw),
     reason,
-    ...(o.owed === 'repair' || o.owed === 're-review' ? { owed: o.owed } : {}),
+    ...(isHeldCarOwed(o.owed) ? { owed: o.owed } : {}),
     release: parseReleaseDecision(o.release),
     auto_release: parseAutoRelease(o.auto_release),
     // Every field the panel draws is copied here by name: a key this
@@ -773,7 +789,14 @@ function parseHeldCar(raw: unknown): HeldCar {
     folded_into: typeof o.folded_into === 'string' && o.folded_into.trim() !== '' ? o.folded_into.trim() : null,
     carrier_spent:
       typeof o.carrier_spent === 'string' && o.carrier_spent.trim() !== '' ? o.carrier_spent.trim() : null,
+    landed_in: parseLandedIn(o.landed_in),
   };
+}
+
+function parseLandedIn(raw: unknown): HeldCar['landed_in'] {
+  const o = asObjectOrEmpty(raw);
+  if (typeof o.carrier !== 'string' || o.carrier.trim() === '') return null;
+  return { carrier: o.carrier.trim(), refusal: typeof o.refusal === 'string' ? o.refusal : null };
 }
 
 /** The release rule's record, or `null` when the server stated none. A
@@ -843,6 +866,48 @@ export function releaseBody(h: HeldCar): ReleaseBody | null {
   const d = h.release;
   if (d === null || d === undefined || d.review === null) return null;
   return { review: d.review, hold: { reason: h.reason, sha: d.head } };
+}
+
+/** Ask the one release door for a held car, and answer in its words.
+ *  Every page that offers the release calls this: the held-cars table and
+ *  the car's own review step (backlog d13c6642). */
+export async function postRelease(h: HeldCar): Promise<Readonly<{ ok: boolean; text: string }>> {
+  const body = releaseBody(h);
+  if (body === null) return { ok: false, text: 'no review run to release on' };
+  try {
+    const r = await fetch(`/api/jobs/${encodeURIComponent(h.id)}/release`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const text = (await r.text()).trim();
+    return r.ok
+      ? { ok: true, text: 'released — it boards at the next tick' }
+      : { ok: false, text: `HTTP ${r.status}${text ? ` — ${text}` : ''}` };
+  } catch (e) {
+    return { ok: false, text: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** Ask the one door that ends a held car whose work landed inside another
+ *  (`POST /api/jobs/{car}/retire-twin`, backlog 36845335), naming the
+ *  carrier the row SHOWED, and answer in its words. */
+export async function postCloseTwin(h: HeldCar): Promise<Readonly<{ ok: boolean; text: string }>> {
+  const carrier = h.landed_in?.carrier;
+  if (carrier === undefined) return { ok: false, text: 'no car is named as having carried its work' };
+  try {
+    const r = await fetch(`/api/jobs/${encodeURIComponent(h.id)}/retire-twin`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ carrier }),
+    });
+    const text = (await r.text()).trim();
+    return r.ok
+      ? { ok: true, text: `closed: its work landed in car ${carrier.slice(0, 8)}` }
+      : { ok: false, text: `HTTP ${r.status}${text ? ` — ${text}` : ''}` };
+  } catch (e) {
+    return { ok: false, text: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 /** What the yard's Undo control posts to `POST /api/jobs/{car}/unfold`

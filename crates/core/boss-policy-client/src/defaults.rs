@@ -854,6 +854,24 @@ mod tests {
         assert!(!shipped_resources().contains(&Resource::pool()));
     }
 
+    /// No rule grants the narrow pools read (backlog 32258e45, design
+    /// 5c5a76a2), to the deploy superuser or anyone. A holder of `pool`
+    /// gains nothing by it, and one DENIED `pool` by an override would
+    /// have been handed the list back by a default row (review 712f2dfc
+    /// F2). A row for `audit-readonly` would hand it to the auditor, the
+    /// audit-opted guest and every machine reader.
+    #[test]
+    fn no_default_rule_grants_the_narrow_pools_read() {
+        let active = Resource::pool_active();
+        let holders: Vec<_> = default_rules()
+            .into_iter()
+            .filter(|r| r.resource == active)
+            .map(|r| (r.role, r.action, r.scope))
+            .collect();
+        assert_eq!(holders, vec![]);
+        assert!(!shipped_resources().contains(&active));
+    }
+
     /// The SubjectKind registry's metadata door (backlog abc2e9d5) is
     /// the deploy superuser's alone by default — an equality pin for the
     /// dispatcher-rule reason: the vocabulary every Subject is typed by

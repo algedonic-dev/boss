@@ -99,7 +99,7 @@
 # loop supervised Codex alone, while the conductor's interactive session
 # ended its last background watch and Claude B sat at its prompt, and
 # nothing woke either. So the loop now takes a SEAT, `factory-loop.sh
-# <seat>`, a row of infra/dev/seats.tsv naming its CLI, the actor its
+# <seat>`, a published row naming its CLI, the actor its
 # work-session carries, its prompt and its pause. With no seat it is the
 # file's first row, codex-factory, read off the row like any other, so
 # option 6's command and agent-pane.sh's proof of it are unchanged.
@@ -263,8 +263,9 @@
 # FACTORY_TURN_PAUSE (seconds between clean turns), FACTORY_TURN_TIMEOUT
 # (seconds before a turn that never returns is killed and counted as
 # failed), FACTORY_PROMPT_FILE, FACTORY_LOG, FACTORY_LOG_MAX_BYTES and
-# FACTORY_LOG_KEEP, FACTORY_SEATS (the seat list), and the conversation
-# record's FACTORY_INSTRUCTIONS (the instruction files, space-separated),
+# FACTORY_LOG_KEEP, FACTORY_SEATS (the seat list), FACTORY_PROFILES (the
+# accounts' credits profiles, acbbf67f), and the conversation record's
+# FACTORY_INSTRUCTIONS (the instruction files, space-separated),
 # FACTORY_RENEW_TURNS and FACTORY_RENEW_HOURS (its declared bounds).
 
 set -u
@@ -286,20 +287,55 @@ fi
 # shellcheck source=../lib/jq.sh
 . "$here/../lib/jq.sh"
 
-# The seat: its row of seats.tsv, or with none, the list's FIRST row,
-# every column of it (review 0d65ef4c B2, 2026-11-20). The loop used to
-# answer a bare start from defaults of its own, held equal to row 1 on
-# three of seven columns, so a first row saying `next` would not have
-# pulled; one row cannot drift from itself. `seat` stays empty for a
-# bare start, so its log keeps the name option 6 has always written.
+# The admitted seat binds to one published revision at startup. A bare
+# start uses its first row and keeps option 6's existing log name.
 seat=${1:-}
-seats=${FACTORY_SEATS:-$here/seats.tsv}
-row=$(awk -v s="$seat" '$1 !~ /^#/ && NF > 0 && (s == "" || $1 == s) { print $1, $2, $3, $4, $5, $7; exit }' "$seats" 2>/dev/null)
+# The unbound pod template is inert even when the registry is unreadable.
+# The tree-wide seat pod pin executes the template's argument against this.
+if [ "$seat" = no-seat-chosen ]; then
+  echo 'factory-loop: REFUSED: no seat was bound to the pod template - nothing is run' >&2
+  exit 64
+fi
+sleep_cmd=${FACTORY_SLEEP:-sleep}
+if [ -n "${FACTORY_SEATS:-}" ]; then
+  seat_source=$FACTORY_SEATS
+  seat_rows=$(<"$FACTORY_SEATS") || exit 64
+else
+  seat_source='the published factory seats'
+  while :; do
+    if seat_rows=$(timeout 15 boss factory seats) && [ -n "$seat_rows" ]; then
+      break
+    else
+      seat_read_status=$?
+    fi
+    case $seat_read_status in
+      3) echo 'factory-loop: waiting for factory seats: no published revision' >&2 ;;
+      *) echo 'factory-loop: waiting for factory seats: read failed' >&2 ;;
+    esac
+    "$sleep_cmd" 60 || exit 1
+  done
+fi
+row=$(awk -v s="$seat" '$1 !~ /^#/ && NF > 0 && (s == "" || $1 == s) { print $1, $2, $3, $4, $5, $7; exit }' <<<"$seat_rows")
 if [ -z "$row" ]; then
-  echo "factory-loop: REFUSED: no seat '${seat:-(the first row)}' in $seats - nothing is run" >&2
+  echo "factory-loop: REFUSED: no seat '${seat:-(the first row)}' in $seat_source - nothing is run" >&2
   exit 64
 fi
 read -r seat_name kind seat_actor seat_prompt seat_pause seat_pull <<<"$row"
+log=${FACTORY_LOG:-$HOME/.local/state/boss/factory-loop${seat:+-$seat}.log}
+mkdir -p "${log%/*}"
+say() { printf 'factory-loop %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$log"; }
+
+if [ -z "${FACTORY_SEATS:-}" ]; then
+  seat_revision=${seat_rows%%$'\n'*}
+  if [ -n "${BOSS_FACTORY_LAUNCH:-}" ] && [ "$BOSS_FACTORY_LAUNCH" != "$seat_name|$seat_revision" ]; then
+    say "REFUSED: the published revision or selected seat changed after the launch check - nothing is run" >&2
+    exit 64
+  fi
+  if [ -n "${BOSS_ACTOR:-}" ] && [ "$seat_actor" != "$BOSS_ACTOR" ]; then
+    say "REFUSED: published seat '$seat_name' differs from the launching session's actor - nothing is run" >&2
+    exit 64
+  fi
+fi
 seat_prompt=$here/../../$seat_prompt
 # The pull column (35f828cf): `-` runs the standing prompt every turn,
 # `next` pulls through the station door (see the header). Anything else
@@ -319,9 +355,32 @@ case $kind in
     ;;
 esac
 
+# Published rows carry seven columns and declare login by default.
+# Only the billing fixture has an eighth column that can change between
+# turns. Its row must still belong to the actor bound at startup.
+declared_claude_billing() {
+  if [ -z "${FACTORY_SEATS:-}" ]; then
+    echo login
+    return
+  fi
+  awk -v seat="$seat_name" -v actor="$seat_actor" '
+    { sub(/[[:space:]]*#.*/, "") }
+    $1 == seat {
+      matches++
+      if ($2 == "claude" && $3 == actor && NF <= 8) {
+        if (NF < 8 || $8 == "login") mode = "login"
+        if ($8 == "credits") mode = "credits"
+      }
+    }
+    END {
+      if (matches != 1 || mode == "") exit 1
+      print mode
+    }
+  ' "$FACTORY_SEATS" 2>/dev/null
+}
+
 cli=${FACTORY_CLI:-$kind}
 prompt_file=${FACTORY_PROMPT_FILE:-$seat_prompt}
-log=${FACTORY_LOG:-$HOME/.local/state/boss/factory-loop${seat:+-$seat}.log}
 actor=${FACTORY_SESSION_ACTOR:-$seat_actor}
 pause=${FACTORY_TURN_PAUSE:-$seat_pause}
 # The kill bound is a BACKSTOP for a turn that never returns, never a
@@ -334,7 +393,6 @@ pause=${FACTORY_TURN_PAUSE:-$seat_pause}
 # longest turn was 2321 s and claude-b's p95 7172 s, the latter with its
 # gate waits still inside.
 turn_timeout=${FACTORY_TURN_TIMEOUT:-7200}
-sleep_cmd=${FACTORY_SLEEP:-sleep}
 max_turns=${FACTORY_MAX_TURNS:-0}
 session=${FACTORY_CODEX_SESSION:-}
 log_max=${FACTORY_LOG_MAX_BYTES:-10485760}
@@ -415,7 +473,6 @@ case $kind in
     ;;
 esac
 
-mkdir -p "${log%/*}"
 turn_out=$log.turn
 note_body=$log.note.json
 beat_body=$log.beat.json
@@ -424,9 +481,10 @@ pull_err=$log.pull.err
 turn_prompt=$log.prompt
 unseen_file=$log.unseen
 limit_err=$log.limit.err
+usage_err=$log.usage.err
 limit_cache=null
 
-say() { printf 'factory-loop %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$log"; }
+[ -z "${seat_revision:-}" ] || say "seat $seat_name admitted from $seat_revision"
 
 # The same supervisor keeps the last validated live row between turns.
 # A refused read clears that cache, and the reader still classifies the
@@ -434,6 +492,7 @@ say() { printf 'factory-loop %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | t
 # through to limit_re below (review 250b8289 B1, 2026-12-02).
 classify_limit_turn() {
   local decision rc=127
+  credit_exhausted=false
   limit_rule='seat-limit-wordings v1 (compiled, reader command absent)'
   if command -v boss >/dev/null 2>&1; then
     decision=$(boss rule classify-seat-limit "$kind" "$code" "$turn_out" 2>"$limit_err" <<<"$limit_cache")
@@ -447,6 +506,7 @@ classify_limit_turn() {
     ' >/dev/null 2>&1 <<<"$decision"; then
       limit_rule=$(jq -r '.rule' <<<"$decision")
       limit_cache=$(jq -c '.cache' <<<"$decision")
+      credit_exhausted=$(jq -r '.credit_balance_exhausted == true' <<<"$decision")
       if [ "$(jq -r '.limit' <<<"$decision")" = true ]; then
         reason='model rate or capacity limit'
         limit_lines=$(jq -r '.reset_hints[]' <<<"$decision")
@@ -552,6 +612,240 @@ own_session() {
   fi
 }
 
+# What a claude turn is billed to (backlog acbbf67f; design cb5cc751 Q1;
+# David 2026-12-25, decision 2afcab3c: a turn uses only its own account,
+# says which one paid, and spends credits only under the payer rule,
+# subscription first). Read before every pass. The DECLARATION is never a
+# reason to run no turn: a `credits` or unreadable one used to pause the
+# seat, and claude-b lost 6.5 hours on 2026-12-18 while its subscription
+# had room. A sign-in source ahead of the login is one (ahead_of_login).
+#
+# THE LOGIN IS THE ANSWER UNTIL EVERY CHECK HAS PASSED. The records may
+# allow credits; arm_credits below must then also find the account's
+# profile and a token. No token for the provider is projected into the
+# pod, so a `credits` seat is still told that no credits launch is
+# activated, and why.
+#
+# WHOSE ACCOUNT. The seat's actor is one row of the agents registry; the
+# account is the one active `account:anthropic:` pool that `draws` that
+# agent; the credits are the one active pool whose `provider_grant`
+# names that account. Each is a published record, an agent has at most
+# one account and an account one agent (boss-jobs pools.rs), so another
+# account's credits are never looked at. None, two, or a read that did
+# not answer is the login.
+#
+# A FAILED CREDITS TURN ENDS CREDITS FOR THE SEAT until its balance has
+# been read again (`stopped`, this process's own; a restart costs one
+# more try). Without it a refused balance the record still shows as
+# money would be tried on every other turn. It is read through $ARGS, so
+# car 06f9f2e5's recorded probe, which runs this program without it,
+# still compiles.
+billing_verdict='
+  def instant: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+  def refusal($account; $pools):
+    [$pools[] | select(.status == "active" and .provider_grant.account? == $account.name)] as $own
+    | if ($own | length) != 1 then "no one active credits pool names \($account.name)" else
+      $own[0] as $c
+      | (try ($c | if .unit != "USD" then error("unit") else . end | {
+            from: (.provider_grant.granted_at | instant), to: (.provider_grant.expires_at | instant),
+            left: (.api_credit_balance.remaining | tonumber),
+            read: (.api_credit_balance.read_at | instant),
+            of: (.api_credit_balance.expires_at | instant)}) catch null) as $g
+      | (try ($account.subscription_weekly_usage | {
+            used: (.used_percent / 100), read: (.read_at | instant), reset: (.resets_at | instant)})
+          catch null) as $w
+      | if $g == null then "\($c.name) cannot be read"
+        elif $now < $g.from or $now >= $g.to then "the grant of \($c.name) is not in its period"
+        elif $g.of != $g.to or $g.read < $g.from or $g.read > $now
+          then "the balance of \($c.name) was not read in this grant"
+        elif $g.left <= 0 then "the balance of \($c.name) is spent"
+        elif $g.read <= ($ARGS.named.stopped // 0)
+          then "a credits turn ended (\($ARGS.named.stopped_why)) and the balance of \($c.name) has not been read since"
+        elif $w == null or $w.read > $now or $w.read <= $now - 86400 or $w.reset <= $now
+          then "the subscription pays first: \($account.name) has no weekly reading from the last day"
+        elif $w.used <= 1 - ($w.reset - $w.read) / 604800
+          then "the subscription pays first: \($account.name) is within its weekly pace"
+        else null end
+      end;
+  .[0].data as $agents | .[1] as $pools
+  | [$agents[] | select(.id == $actor or ((.aliases // []) | index($actor)) != null) | .id] as $me
+  | if ($me | length) != 1 then {account: null, reason: "no one agent row names the seat"} else
+    [$pools[] | select(.status == "active" and (.name | startswith("account:anthropic:"))
+      and ((.draws // []) | index($me[0])) != null)] as $accounts
+    | if ($accounts | length) != 1
+      then {account: null, reason: "no one active account pool draws \($me[0])"}
+      else {account: $accounts[0].name}
+        + (if $requested != "credits" then {} else refusal($accounts[0]; $pools) as $why
+          | if $why != null then {reason: $why}
+            else {allowed: true, reason: "no credits launch is activated for this seat"} end end) end
+    end'
+
+# What Claude Code would use AHEAD of the login of this home, by name
+# and never by value (its authentication precedence, read 2026-12-27):
+# claude-b's home held an `apiKeyHelper` from 2026-12-17, so a turn on
+# "the login" was in fact paid from credits.
+#
+# NO TURN IS LAUNCHED BESIDE ONE (review 67dc5cf7 F1). A variable is
+# taken out of this process once, before the first pass, so no turn
+# inherits it. A file is not this loop's to edit and Claude Code reads
+# it for itself, so while one names a source the seat holds, before it
+# takes work, and the billing beat says which. It is read again on the
+# next pass.
+login_rivals='CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID'
+drop_login_rivals() {
+  local name
+  for name in $login_rivals; do
+    [ -n "${!name+set}" ] || continue
+    unset "$name"
+    say "$name is dropped from this seat's environment: its turns run on the login"
+  done
+}
+
+# The first file that names such a source. Prints nothing when none
+# does; a settings file that cannot be read is one.
+ahead_of_login() {
+  local file found
+  for file in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" .claude/settings.json \
+    .claude/settings.local.json /etc/claude-code/managed-settings.json; do
+    [ -e "$file" ] || continue
+    found=$(jq -r --arg names "$login_rivals" '
+      if has("apiKeyHelper") then "apiKeyHelper"
+      else ([(.env // {} | keys[]) as $k | select($names | split(" ") | index($k) != null) | $k][0]) // "none" end
+    ' "$file" 2>/dev/null) && [ -n "$found" ] || found='unreadable settings'
+    [ "$found" = none ] || { printf '%s\n' "$found"; return; }
+  done
+  file=${ANTHROPIC_CONFIG_DIR:-$HOME/.config/anthropic}
+  if [ -e "$file/active_config" ] || [ -e "$file/configs/default.json" ]; then
+    echo 'an active Anthropic profile'
+  fi
+}
+
+# ONE COMMAND ON CREDITS. A profile named in ANTHROPIC_PROFILE outranks
+# the login, and one that is active or called `default` does so for every
+# session that shares its directory, tmux `dev` included. So the name and
+# its directory are set on the turn's own command and nowhere else. The
+# CLI keeps the access token it is given beside the profile, so the
+# directory is a new one in memory, never the checkout or a volume that
+# is kept, and it goes when the command returns. A named profile that
+# fails is an error, never another payer. (Read 2026-12-28:
+# code.claude.com/docs/en/authentication, "Anthropic profiles and
+# federation credentials"; platform.claude.com/docs/en/manage-claude/
+# wif-reference, "Credential precedence" and "File layout".)
+#
+# The profile is infra/dev/anthropic-profiles/<account>.json: ids, no
+# secret. An account with no file there has no credits launch. Every field
+# must be present, because the CLI fills an omitted one from the
+# environment. The token is looked at, never opened.
+profiles=${FACTORY_PROFILES:-$here/anthropic-profiles}
+credits_dir=''
+credits_env=()
+credits_why=''
+credits_stopped=0
+credits_stopped_why=''
+credits_out='credit balance too low'
+
+drop_credits() {
+  [ -z "$credits_dir" ] || rm -rf -- "$credits_dir"
+  credits_dir=''
+  credits_env=()
+}
+
+# A loop stopped by kill -9 runs no trap, so its last credits turn's
+# directory stays, and the CLI may have left a short-lived access token
+# in it. The next loop to start removes it before its first pass, whichever
+# seat left it: a renamed seat would not find its own by name (review
+# 0853ffd2). The name carries the loop's own process id: a directory whose
+# loop still runs, in a test or a second pod session, is left alone.
+drop_dead_credits() {
+  local dir pid
+  for dir in /dev/shm/boss-credits.*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || continue
+    pid=${dir%.*}
+    pid=${pid##*.}
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    # A number that was given to another program since is no loop.
+    if [ "$pid" != "$$" ] && tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | grep -q 'factory-loop\.sh'; then
+      continue
+    fi
+    if rm -rf -- "$dir"; then
+      say "removed $dir, left by a loop that has ended"
+    else
+      say "could NOT remove $dir, left by a loop that has ended; it may hold an access token"
+    fi
+  done
+}
+
+# Sets credits_env, the turn's own prefix, or credits_why and returns 1.
+# The prefix is the CLI's, so every command the agent starts in that turn
+# inherits the profile: a claude it runs is paid from credits too.
+arm_credits() {
+  local name=${1#account:anthropic:} token
+  credits_why="$1 has no profile"
+  [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] && [ "$name" != default ] && [ -r "$profiles/$name.json" ] || return 1
+  credits_why='no directory in memory can be made for the turn'
+  [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] &&
+    credits_dir=$(mktemp -d "/dev/shm/boss-credits.$seat_name.$$.XXXXXX" 2>/dev/null) &&
+    mkdir "$credits_dir/configs" && cp "$profiles/$name.json" "$credits_dir/configs/$name.json" || {
+    drop_credits
+    return 1
+  }
+  credits_why="the profile of $1 is not a whole federation profile"
+  token=$(jq -r '
+    select(.version == "1.0" and .base_url == "https://api.anthropic.com"
+      and (.organization_id | test("^[0-9a-f-]{36}$")) and (.workspace_id | test("^wrkspc_[0-9A-Za-z]+$"))
+      and (.authentication | .type == "oidc_federation" and .identity_token.source == "file"
+        and (.federation_rule_id | test("^fdrl_[0-9A-Za-z]+$"))
+        and (.service_account_id | test("^svac_[0-9A-Za-z]+$"))))
+    | .authentication.identity_token.path | select(startswith("/"))
+  ' "$credits_dir/configs/$name.json" 2>/dev/null) && [ -n "$token" ] || {
+    drop_credits
+    return 1
+  }
+  credits_why="no token file at $token"
+  [ -f "$token" ] && [ -r "$token" ] && [ -s "$token" ] || {
+    drop_credits
+    return 1
+  }
+  credits_why=''
+  credits_env=(env "ANTHROPIC_CONFIG_DIR=$credits_dir" "ANTHROPIC_PROFILE=$name")
+}
+
+# Sets billing_json, which both of the turn's beats carry, and
+# billing_held, the reason this pass launches no turn. `payer` is what
+# the turn was LAUNCHED on, as `basis` says: the CLI does not name who
+# paid and no provider reading is taken here. A held pass has no payer.
+judge_billing() {
+  local requested agents pools verdict ahead
+  drop_credits
+  credits_why=''
+  requested=$(declared_claude_billing) || requested=invalid
+  if ! agents=$(boss-api GET /api/agents 2>/dev/null) ||
+    ! pools=$(boss-api GET /api/pools 2>/dev/null) ||
+    ! verdict=$(jq -ces --arg actor "$actor" --arg requested "$requested" \
+      --argjson now "$(date -u +%s)" --argjson stopped "$credits_stopped" \
+      --arg stopped_why "$credits_stopped_why" "$billing_verdict" <<<"$agents $pools" 2>/dev/null) ||
+    [ -z "$verdict" ]; then
+    verdict='{"account":null,"reason":"the account records could not be read"}'
+  fi
+  ahead=$(ahead_of_login)
+  billing_held=${ahead:+$ahead would be used ahead of the login}
+  if [ -z "$billing_held" ] && [ "$(jq -r '.allowed == true' <<<"$verdict")" = true ]; then
+    arm_credits "$(jq -r '.account' <<<"$verdict")"
+  fi
+  billing_json=$(jq -nc --arg requested "$requested" --arg held "$billing_held" --argjson v "$verdict" \
+    --argjson armed "${#credits_env[@]}" --arg why "$credits_why" '
+    {requested: $requested, payer: "subscription-login", basis: "launch"} + $v | del(.allowed)
+    | if $armed > 0 then .payer = "api-credits" | del(.reason)
+      elif $why != "" then .reason += ": " + $why else . end
+    | if $requested == "invalid" then .reason = "the billing declaration is invalid or unreadable" else . end
+    | if $held == "" then . else .payer = null | .held = $held end') &&
+    [ -n "$billing_json" ] || {
+    billing_json=null
+    drop_credits
+  }
+  say "turn $turn billing: $billing_json"
+}
+
 # The end of a claude seat's conversation ends its packet: session-end.sh
 # with the seat's mark taken off, the one end that hook does not keep
 # open. Best-effort, like every write here; a packet this cannot end is
@@ -600,7 +894,7 @@ heartbeat() {
   local phase=$1 failed_reason=${2:-} resets_at=${3:-} sid now
   if ! sid=$(open_session) || [ -z "$sid" ]; then
     say "heartbeat ($phase) NOT written: no open work-session for $actor could be read"
-    return 0
+    return 1
   fi
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   # A pull seat's beat names the pass's pull outcome and run (35f828cf):
@@ -614,20 +908,51 @@ heartbeat() {
   # so does an end beat's outcome (2d79f0f3).
   jq -n --arg at "$now" --arg phase "$phase" --argjson turn "$turn" --arg by "$actor" \
     --arg seat "$seat_name" --arg pull "$pull_outcome" --arg run "$pull_run" \
+    --argjson billing "$billing_json" --argjson week "$weekly_json" \
     --argjson conv "$conv_json" --arg failed "$failed_reason" --arg resets_at "$resets_at" \
+    --arg out "$credits_out" \
     '{last_active_at: $at,
       factory_turn: {turn: $turn, phase: $phase, seat: $seat, at: $at, by: ($by + " factory-loop")}}
       | if $pull == "" then . else
           .factory_turn.pull = ({outcome: $pull} + (if $run == "" then {} else {run: $run} end)) end
       | if $conv == null then . else .factory_turn.conversation = $conv end
+      | if $billing == null or $phase == "pull" then . else .factory_turn.billing = $billing end
+      | if $week == null then . else .factory_turn.weekly_usage = $week end
       | if $phase != "end" then .
         elif $failed == "" then .factory_turn.outcome = "clean"
         else del(.last_active_at)
-          | .factory_turn.outcome = "failed" | .factory_turn.reason = $failed
+          | .factory_turn.outcome = (if $failed == $out then "credits-exhausted" else "failed" end)
+          | .factory_turn.reason = $failed
           | if $resets_at == "" then . else .factory_turn.resets_at = $resets_at end end' \
     >"$beat_body"
   if ! boss-api PATCH "/api/jobs/$sid/metadata" "$beat_body" >/dev/null 2>&1; then
     say "heartbeat ($phase) NOT written: PATCH /api/jobs/$sid/metadata refused or unreachable"
+    return 1
+  fi
+}
+
+# How much of its week the seat's account has used, for the turn's beats
+# and those of every pass until the next turn (backlog fb2592ae; David, 2026-12-17: know when an account is ahead
+# of a pace it can keep). Read once, before the turn. It is a record: it
+# decides nothing here, and an unread one never stops a turn.
+weekly_usage() {
+  local of=$session answer
+  weekly_json=null
+  if [ "$kind" = claude ]; then
+    of=$cli
+  elif [ -z "$session" ]; then
+    # Codex records its limits in a conversation, and none has begun.
+    return 0
+  fi
+  answer=$("${FACTORY_USAGE:-$here/weekly-usage.sh}" "$kind" "$of" 2>"$usage_err")
+  # What it says beside its answer goes to the log: a warning that its copy
+  # is stale costs no reading, and a refusal gives its reason there.
+  log_turn <"$usage_err"
+  # One object and nothing else is a reading; silence and words are not.
+  weekly_json=$(jq -cs 'if length == 1 then .[0] | objects else empty end' <<<"$answer" 2>/dev/null)
+  if [ -z "$weekly_json" ]; then
+    say "turn $turn: weekly usage NOT read${answer:+: ${answer:0:200}}"
+    weekly_json=null
   fi
 }
 
@@ -1181,14 +1506,41 @@ if [ "$kind" = claude ]; then
   trap 'stop HUP 1' HUP
   trap 'stop INT 2' INT
   trap 'stop TERM 15' TERM
+  trap drop_credits EXIT
 fi
+
+[ "$kind" != claude ] || drop_dead_credits
+# Set while a held pass has named a conversation no turn has begun.
+session_unbegun=''
+[ "$kind" != claude ] || drop_login_rivals
+# The last weekly reading: a pass that runs no turn repeats it, since a beat
+# replaces `factory_turn` whole, and `read_at` in it says how old it is.
+weekly_json=null
 
 while :; do
   turn=$((turn + 1))
   rotate_log
-  turn_from=$prompt_file
   pull_outcome=''
   pull_run=''
+  billing_json=null
+  if [ "$kind" = claude ]; then
+    judge_billing
+    if [ -n "$billing_held" ]; then
+      # Before any work is taken, and on the record: a cold seat's packet
+      # is opened for the conversation its first launched turn begins.
+      if [ -z "$session" ]; then
+        session=$(cat /proc/sys/kernel/random/uuid)
+        session_unbegun=yes
+      fi
+      own_session
+      heartbeat billing
+      say "pass $turn: $billing_held; no turn for $seat_name, next check in ${pause}s"
+      wait_s=$pause
+      end_pass
+      continue
+    fi
+  fi
+  turn_from=$prompt_file
   if [ "$seat_pull" = next ]; then
     pull_pass
     if [ -z "$turn_from" ]; then
@@ -1201,15 +1553,17 @@ while :; do
     standing_prompt
   fi
   resumed=$session
+  [ -z "$session_unbegun" ] || resumed=''
   if [ "$kind" = claude ]; then
     # The loop names the conversation itself, so the id is known before
     # the turn prints anything: a fresh turn creates it, every later one
     # resumes it. `auto` is the permission mode the interactive seats
     # run under; -p has nobody to answer a prompt either.
-    if [ -n "$session" ]; then
+    if [ -n "$resumed" ]; then
       cmd=("$cli" -p --permission-mode auto --resume "$session")
     else
-      session=$(cat /proc/sys/kernel/random/uuid)
+      [ -n "$session_unbegun" ] || session=$(cat /proc/sys/kernel/random/uuid)
+      session_unbegun=''
       cmd=("$cli" -p --permission-mode auto --session-id "$session")
     fi
   elif [ -n "$session" ]; then
@@ -1219,10 +1573,19 @@ while :; do
   fi
   [ "$kind" = claude ] && own_session
   conversation_observe
-  heartbeat start
+  weekly_usage
+  # A credits turn nobody can read on the record is not launched.
+  if ! heartbeat start && [ "${#credits_env[@]}" -gt 0 ]; then
+    drop_credits
+    billing_json=$(jq -c '.payer = "subscription-login"
+      | .reason = "the start beat that names the payer was not written"' <<<"$billing_json")
+    say "turn $turn billing: $billing_json"
+  fi
   say "turn $turn: ${cmd[*]} < $turn_from"
-  timeout --kill-after=60 "$turn_timeout" "${cmd[@]}" <"$turn_from" 2>&1 | tee "$turn_out" | log_turn
+  timeout --kill-after=60 "$turn_timeout" "${credits_env[@]}" "${cmd[@]}" <"$turn_from" 2>&1 | tee "$turn_out" | log_turn
   code=${PIPESTATUS[0]}
+  on_credits=${#credits_env[@]}
+  drop_credits
 
   # The header's own line, in the turn's first lines, first match only.
   # Codex's only: a claude seat's id is the one the loop chose.
@@ -1245,6 +1608,19 @@ while :; do
   if [ -z "$reason" ] && [ "$code" -ne 0 ]; then
     reason="exit $code"
   fi
+  # Any failed credits turn sends the next one to the login (see
+  # billing_verdict). A balance the provider refused is not a failed turn
+  # besides: no rung, no note, no alarm. Its end beat and the billing
+  # reason of the turns after it are the record. The words are the
+  # reader's; a turn it did not decide takes the ladder once.
+  if [ "$on_credits" -gt 0 ] && [ -n "$reason" ]; then
+    if [ "$credit_exhausted" = true ]; then
+      reason=$credits_out
+      limit_lines=''
+    fi
+    credits_stopped=$(date -u +%s)
+    credits_stopped_why=$reason
+  fi
   reset=''
   if [ -n "$reason" ] && [ -n "$limit_lines" ] && now=$(date -u +%s) &&
     reset=$(reported_limit_reset "$now" <<<"$limit_lines"); then
@@ -1261,6 +1637,9 @@ while :; do
     failures=0
     resume_failures=0
     say "turn $turn ended cleanly; next turn in ${pause}s"
+    wait_s=$pause
+  elif [ "$reason" = "$credits_out" ]; then
+    say "turn $turn stopped: the provider says the credit balance is too low; the next turn runs on the login in ${pause}s, and this is not a failed turn"
     wait_s=$pause
   else
     # Only a failure ON THE ID counts toward dropping it (N3): the CLI's
@@ -1287,6 +1666,6 @@ while :; do
     note_restart "$reason" "$code" "$wait_s" "$reset_at" "$limit_rule"
   fi
 
-  seat_alarm_observe "$reason" "$code" "${reset_at:-}"
+  [ "$reason" = "$credits_out" ] || seat_alarm_observe "$reason" "$code" "${reset_at:-}"
   end_pass
 done

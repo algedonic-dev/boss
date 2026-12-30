@@ -12,164 +12,22 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::Router;
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepStatus, Subject};
-use boss_core::port::EventBus;
-use boss_core::publisher::DomainPublisher;
+use axum::http::StatusCode;
 use boss_jobs::flags::{CLEARED, FLAGS_KEY};
-use boss_jobs::http::{JobsApiState, router};
-use boss_jobs::owner_resolution::RosterLookup;
 use boss_jobs::{InMemoryJobs, JobsRepository};
-use boss_policy_client::{AccessTier, Action, Resource, Scope, User};
-use boss_policy_client::{FakePolicyClient, PolicyClient};
 use boss_testing::RecordingEventBus;
-use chrono::NaiveDate;
-use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tower::ServiceExt;
-use uuid::Uuid;
 
-const ID: &str = "00000000-0000-4000-8000-0000000f1a3a";
+#[path = "support/flag_answer_fixture.rs"]
+mod fixture;
 
-/// The people roster: David is the one active employee.
-struct Roster;
-
-#[async_trait]
-impl RosterLookup for Roster {
-    async fn active_holders(&self, role: &str) -> Result<Vec<String>, String> {
-        Ok(if role == "platform-admin" {
-            vec!["emp-david".into()]
-        } else {
-            Vec::new()
-        })
-    }
-    async fn is_active_employee(&self, id: &str) -> Result<bool, String> {
-        Ok(id == "emp-david")
-    }
-}
-
-fn user(id: &str) -> User {
-    User {
-        id: id.to_string(),
-        role: "platform-admin".to_string(),
-        access_tier: AccessTier::User,
-        territory_account_ids: vec![],
-        direct_report_ids: vec![],
-        department: Some("it".into()),
-    }
-}
+use fixture::{ID, answer_uri, app_with, flagged, job_id, send, user};
 
 fn build_app() -> (Router, Arc<InMemoryJobs>, Arc<RecordingEventBus>) {
     let jobs = Arc::new(InMemoryJobs::new());
     let bus = RecordingEventBus::new();
-    let bus_dyn: Arc<dyn EventBus> = bus.clone();
-    let publisher = DomainPublisher::new(bus_dyn, "jobs");
-    let policy: Arc<dyn PolicyClient> = Arc::new(
-        FakePolicyClient::builder()
-            .allow(
-                "platform-admin",
-                Action::Create,
-                Resource::job(),
-                Scope::All,
-            )
-            .allow(
-                "platform-admin",
-                Action::Update,
-                Resource::job(),
-                Scope::All,
-            )
-            .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
-            .build(),
-    );
-    let mut state = JobsApiState::minimal(
-        jobs.clone(),
-        bus.clone(),
-        publisher,
-        policy,
-        Arc::new(boss_clock_client::WallClockClient),
-    );
-    state.roster = Some(Arc::new(Roster));
-    (router(state), jobs, bus)
-}
-
-async fn send(
-    app: &Router,
-    who: &User,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(uri)
-                .header("content-type", "application/json")
-                .header("x-boss-user", serde_json::to_string(who).unwrap())
-                .body(match body {
-                    Some(b) => Body::from(b.to_string()),
-                    None => Body::empty(),
-                })
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-    (status, v)
-}
-
-fn job_id() -> JobId {
-    JobId::from_uuid(Uuid::parse_str(ID).unwrap())
-}
-
-/// An open job with a live build step, flagged by the agent that holds
-/// it. Answers the flag's id.
-async fn flagged(app: &Router, jobs: &Arc<InMemoryJobs>) -> String {
-    let job = Job {
-        id: job_id(),
-        status: JobStatus::Open,
-        ..Job::new(
-            "backlog-item",
-            Subject::new("custom", "/it/backlog"),
-            "A job that owes a person a decision",
-            "emp-david",
-            Priority::Standard,
-            NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
-        )
-    };
-    jobs.create_job(&job).await.unwrap();
-    let mut build = Step::new(job.id, "task", "Build the change", 0);
-    build.spec_slug = Some("build".into());
-    build.status = StepStatus::Active;
-    build.assignee_id = Some("agent-claude".into());
-    build.metadata = json!({ "at": "build" });
-    jobs.add_step(&build).await.unwrap();
-    let (status, body) = send(
-        app,
-        &user("agent-claude"),
-        "POST",
-        &format!("/api/jobs/{ID}/flags"),
-        Some(json!({
-            "question": "Prune audit_log past 90 days?",
-            "context_md": "28.2 GiB, never pruned since 2026-09-16.",
-            "proposal": "Keep 90 days, archive the rest to the forge.",
-            "why": "a retention policy is the operator's",
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body["flag"]["id"].as_str().unwrap().to_string()
-}
-
-fn answer_uri(flag: &str) -> String {
-    format!("/api/jobs/{ID}/flags/{flag}/answer")
+    (app_with(jobs.clone(), bus.clone()), jobs, bus)
 }
 
 async fn stored(jobs: &Arc<InMemoryJobs>) -> Value {
@@ -220,7 +78,8 @@ async fn answered_by_david(answer: Value, chosen: Value) -> Value {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["event_published"], true, "{body}");
+    assert_eq!(body["event_published"], false, "{body}");
+    assert_eq!(body["event_staged"], true, "{body}");
 
     let md = stored(&jobs).await;
     let found = decisions(&md);
@@ -254,7 +113,11 @@ async fn answered_by_david(answer: Value, chosen: Value) -> Value {
     let (_, open) = send(&app, &user("emp-david"), "GET", "/api/flags", None).await;
     assert_eq!(open["count"], 0, "the flag is no longer open: {open}");
 
-    let cleared = bus.events_by_kind(CLEARED);
+    assert!(
+        bus.events_by_kind(CLEARED).is_empty(),
+        "no immediate publish"
+    );
+    let cleared = recorded_clears(&jobs);
     assert_eq!(cleared.len(), 1, "one jobs.flag.cleared");
     assert_eq!(cleared[0].payload["job_id"], ID);
     assert_eq!(cleared[0].payload["flag_id"], flag.as_str());
@@ -266,6 +129,13 @@ async fn answered_by_david(answer: Value, chosen: Value) -> Value {
         "an answer leaves the job's steps as they were"
     );
     decision.clone()
+}
+
+fn recorded_clears(jobs: &InMemoryJobs) -> Vec<boss_core::event::Event> {
+    jobs.recorded_events()
+        .into_iter()
+        .filter(|event| event.kind == CLEARED)
+        .collect()
 }
 
 // D6, the first kind: approve the proposal as written. The proposal is
@@ -333,6 +203,7 @@ async fn the_pod_door_and_every_other_non_person_is_refused() {
         );
     }
     assert_eq!(stored(&jobs).await, before, "nothing written");
+    assert!(recorded_clears(&jobs).is_empty(), "nothing staged");
     assert!(bus.events_by_kind(CLEARED).is_empty(), "nothing published");
 }
 
@@ -366,13 +237,14 @@ async fn a_malformed_answer_is_refused_by_name_and_nothing_is_written() {
         );
     }
     assert_eq!(stored(&jobs).await, before, "nothing written");
+    assert!(recorded_clears(&jobs).is_empty(), "nothing staged");
 }
 
 // A flag is answered once: a second answer is a 409 naming who answered
 // it and when; a flag the job does not hold is a 404.
 #[tokio::test]
 async fn a_flag_is_answered_once_and_an_unknown_one_is_not_found() {
-    let (app, jobs, bus) = build_app();
+    let (app, jobs, _) = build_app();
     let flag = flagged(&app, &jobs).await;
     let david = user("emp-david");
     let (status, _) = send(
@@ -394,7 +266,7 @@ async fn a_flag_is_answered_once_and_an_unknown_one_is_not_found() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
     assert_eq!(again["cleared_by"], "emp-david", "{again}");
-    assert_eq!(bus.events_by_kind(CLEARED).len(), 1, "one clear");
+    assert_eq!(recorded_clears(&jobs).len(), 1, "one staged clear");
 
     let (status, body) = send(
         &app,

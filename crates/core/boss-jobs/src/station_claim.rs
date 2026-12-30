@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use boss_core::job::{Job, JobStatus, Step, StepStatus};
 use serde_json::Value;
 
+use crate::lent_rank::LentRanks;
 use crate::{
     audience::{self, Authority, Holder},
     port::{JobScope, JobsError},
     registry::WorkflowSpec,
-    selection_phases::{Phase, SelectionPhases},
+    selection_phases::{Phase, PullLine, SelectionPhases},
     selection_population::Packet,
     stations::StationSpec,
 };
@@ -223,14 +224,11 @@ pub enum SelectionResult {
     },
     Replayed(SelectionReceipt),
 }
-impl SelectionResult {
-    pub(crate) fn outcome(&self) -> &'static str {
-        match self {
-            Self::Claimed { .. } => "claimed",
-            Self::Refused { .. } => "resource-refused",
-            Self::Replayed(_) => "replayed",
-        }
-    }
+
+/// Which Empty receipt write actually happened, for the pull's closing line.
+pub enum EmptyPullWrite {
+    Recorded(SelectionReceipt),
+    Replayed(SelectionReceipt),
 }
 
 /// Only a server credential resolver constructs this identity. A mode
@@ -341,11 +339,9 @@ impl AuthenticatedSelectionIngress {
     pub(crate) fn name_phases(&self, error: JobsError) -> JobsError {
         self.phases.named(self.started(), error)
     }
-    /// The one server log line an answered pull leaves. Names and
-    /// milliseconds only: no packet, station or caller text.
-    pub(crate) fn log_answered(&self, request_id: uuid::Uuid, outcome: &'static str) {
-        let (total_ms, phases) = self.phases.answered();
-        tracing::info!(%request_id, outcome, total_ms, %phases, "station pull answered");
+    /// The one server log line this pull will leave, however it ends.
+    pub(crate) fn closing_line(&self, request_id: uuid::Uuid) -> PullLine {
+        PullLine::open(request_id, self.started(), self.phases.clone())
     }
     /// Cancel only read-only HTTP preparation, never mutation or COMMIT.
     pub(crate) async fn prepare<T>(
@@ -370,6 +366,15 @@ impl AuthenticatedSelectionIngress {
             "machine_mode": self.mode.mode().name(), "pre_dispatch_budget_ms": self.budget.as_millis(),
             "source": "server-resolved credential and machine gate ingress observation"})
     }
+}
+
+fn has_population_evidence_beyond_head(read: &Value) -> bool {
+    read.get("urgent_builder_feed").is_some()
+        || read.get("withheld_for_urgent").is_some()
+        || read.get("unavailable_pins").is_some()
+        || read["skipped_unavailable_pin"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
 }
 
 /// The exact server artifact and a parsed view derived only from that text.
@@ -514,20 +519,14 @@ impl SelectionReceipt {
                 let count = digest.get("count").and_then(Value::as_u64).ok_or_else(|| {
                     JobsError::Storage("competitor digest lacks its count".into())
                 })?;
-                let named_beyond_head = self
+                let evidence_beyond_head = self
                     .pointer("/owner_consumption/population_read")
-                    .is_some_and(|read| {
-                        read.get("withheld_for_urgent").is_some()
-                            || read.get("unavailable_pins").is_some()
-                            || read["skipped_unavailable_pin"]
-                                .as_u64()
-                                .is_some_and(|count| count > 0)
-                    });
-                // Every competitor beyond the head, every counted skip and
-                // the urgent step that withheld standard work was read
-                // under `admitted_by`. Replay those counts and names only
-                // to a scope covering that population.
-                if count > 1 || named_beyond_head {
+                    .is_some_and(has_population_evidence_beyond_head);
+                // The other competitors, skip counts, urgent withholding
+                // and builder feed facts came from the population read
+                // under `admitted_by`. Replay that evidence only to a
+                // scope covering the same population.
+                if count > 1 || evidence_beyond_head {
                     let admitted_by: JobScope =
                         serde_json::from_value(digest.get("admitted_by").cloned().ok_or_else(
                             || JobsError::Storage("competitor digest lacks its admission".into()),
@@ -1398,6 +1397,10 @@ fn validate_guarded_tree_protocols(
 pub struct TreePullInputs {
     pub stations: Vec<StationSpec>,
     pub protocols: Vec<WorkflowSpec>,
+    /// Preparation's observation. The native transaction reads its own
+    /// facts; adapters without those owners never use this to revalidate.
+    #[serde(skip)]
+    pub feed_stop: Option<crate::station_feed::ConfirmedPullStop>,
     /// The packets the pulling caller DECLINED in this request, because
     /// its own dispatch door refused each one after an earlier claim of
     /// this pull (backlog 96d3dd84): they do not compete for the head. The
@@ -1408,6 +1411,13 @@ pub struct TreePullInputs {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub declined: BTreeSet<uuid::Uuid>,
 }
+
+/// The refusal of a claim whose packet no longer heads the station when the
+/// claim reads the queue again: nothing was claimed, and only the read is out
+/// of date. `boss dispatch --next` knows it by these words and asks once more
+/// (backlog 7e95b4df).
+pub const HEAD_MOVED: &str =
+    "station head or validated claim shape changed; re-read before claiming";
 
 /// How many packets one station pull may decline (backlog 96d3dd84): the
 /// receipt copies the list, so it is bounded, and a pull that has passed
@@ -1437,13 +1447,21 @@ pub struct PullExecutor {
     /// Not serialized: a fact the selector read, not part of who pulls.
     #[serde(skip)]
     pub run_agents: Option<std::collections::BTreeMap<String, String>>,
+    /// The reviewers a standing CHANGES bars from its own repair, by the
+    /// id of the build step the return left its note on, read as the claim
+    /// door reads them (review 96385ebe). `None` for a return whose
+    /// reviewers could not be read: the door refuses that step to every
+    /// seat, so no pull is offered it. A step that is not here is barred
+    /// to nobody. Not serialized, as `run_agents` is not.
+    #[serde(skip)]
+    pub repair_reviewers: std::collections::BTreeMap<String, Option<Vec<String>>>,
 }
 
 /// Two executors are the same PULLER when they name the same actor:
-/// ids, roles and model. `run_agents` is a fact the selector read about
-/// the candidates, not who pulls, so the native and policy commits that
-/// compare the selection's executor with the one they re-derive from the
-/// actor (which reads no runs) judge identity alone.
+/// ids, roles and model. `run_agents` and `repair_reviewers` are facts the
+/// selector read about the candidates, not who pulls, so the native and
+/// policy commits that compare the selection's executor with the one they
+/// re-derive from the actor (which reads neither) judge identity alone.
 impl PartialEq for PullExecutor {
     fn eq(&self, other: &Self) -> bool {
         self.ids == other.ids
@@ -1478,6 +1496,7 @@ impl PullExecutor {
             model: agent.map(|row| row.default_model.clone()),
             model_class: agent.and_then(|row| row.model_class.clone()),
             run_agents: None,
+            repair_reviewers: Default::default(),
         }
     }
     pub fn is(&self, holder: &str) -> bool {
@@ -1565,7 +1584,10 @@ impl PullExecutor {
         }
     }
 
-    fn takes(&self, job: &Job, step: &Step, protocol: &WorkflowSpec) -> bool {
+    /// `protocol` is `None` for a version the registry does not hold: which
+    /// executor or model it asks for is then unknown and rules nobody out,
+    /// and only the step's own words can.
+    fn takes(&self, job: &Job, step: &Step, protocol: Option<&WorkflowSpec>) -> bool {
         let reading = self.audience_reading(&step.metadata, step.assignee_id.as_deref());
         if reading.0 == Holder::Other {
             return false;
@@ -1585,6 +1607,20 @@ impl PullExecutor {
         {
             return false;
         }
+        // Offered a repair its door refuses, a seat would end its pull on
+        // the 403 and be handed the same step by the next one.
+        match self.repair_reviewers.get(&step.id.to_string()) {
+            Some(None) => return false,
+            Some(Some(reviewers))
+                if crate::eligibility::asked_for_this_repair(
+                    reviewers,
+                    self.ids.iter().map(String::as_str),
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
         // The claim door's own judgement (design efb0e44d car 1): with the
         // runs read, the car's latest editor; without, `built_by` alone.
         let run = match &self.run_agents {
@@ -1596,6 +1632,9 @@ impl PullExecutor {
         if crate::eligibility::review_refusal(job, step, run, |id| self.is(id)).is_some() {
             return false;
         }
+        let Some(protocol) = protocol else {
+            return reading.0 == Holder::Caller || !matches!(reading.1, Authority::NotHeld(_));
+        };
         self.refusal_for_reading(
             reading,
             &settings.model,
@@ -1646,6 +1685,13 @@ fn whole<'a, P: Borrow<Packet> + 'a>(packets: &'a [P]) -> impl Iterator<Item = &
     packets.iter().map(Borrow::borrow)
 }
 
+/// The ranks lent over the whole population a pull reads
+/// ([`crate::lent_rank`]): what waits competes for no head, and still
+/// lends its rank to what it waits on.
+fn lent_over<P: Borrow<Packet>>(packets: &[P]) -> LentRanks {
+    LentRanks::over(whole(packets).map(|(job, _)| job))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn head_in_tree<P: Borrow<Packet>>(
     station: &StationSpec,
@@ -1656,7 +1702,16 @@ pub(crate) fn head_in_tree<P: Borrow<Packet>>(
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Job, Step)>, JobsError> {
-    let population = competitors_in_tree(station, scope, active, packets, inputs, executor, now)?;
+    let population = competitors_in_tree(
+        station,
+        scope,
+        active,
+        packets,
+        inputs,
+        executor,
+        now,
+        inputs.feed_stop.is_some(),
+    )?;
     // Judged before the unavailable pins: this queue is known not to be
     // empty, so nothing is left for them to put in doubt.
     if population.eligible.is_empty()
@@ -1733,6 +1788,7 @@ impl<'a> UnavailablePins<'a> {
 /// order, each with the step it would have claimed. Capture scoped packets
 /// whose exact pins are unavailable and whose routing therefore cannot be
 /// judged.
+#[allow(clippy::too_many_arguments)]
 fn competitors_in_tree<'a, P: Borrow<Packet>>(
     station: &StationSpec,
     scope: &JobScope,
@@ -1741,6 +1797,7 @@ fn competitors_in_tree<'a, P: Borrow<Packet>>(
     inputs: &TreePullInputs,
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
+    stopped_builder_feed: bool,
 ) -> Result<SelectionPopulation<'a>, JobsError> {
     let id = station.id.as_deref().ok_or_else(|| {
         JobsError::SelectionConflict("tree selection requires a declared station id".into())
@@ -1751,6 +1808,7 @@ fn competitors_in_tree<'a, P: Borrow<Packet>>(
         .into_iter()
         .flat_map(|node| node.station.id.into_iter().chain([node.station.name]))
         .collect();
+    let placing = crate::station_tree::ClaimPlacing::over(&inputs.stations);
     let mut candidates = Vec::new();
     let mut unavailable_pins = UnavailablePins::default();
     let mut seen = std::collections::BTreeSet::new();
@@ -1798,26 +1856,22 @@ fn competitors_in_tree<'a, P: Borrow<Packet>>(
             step.status == StepStatus::Ready
                 && !crate::flow_resources::holds_its_place(&step.metadata)
                 && !pull_refused(step, now)
-                && executor.takes(job, step, protocol)
+                && executor.takes(job, step, Some(protocol))
                 && (station.predicate.matches(job, std::slice::from_ref(*step))
                     || crate::station_queue::addressed_here(
                         &inside,
                         protocol,
                         std::slice::from_ref(*step),
                     )
-                    || crate::station_tree::resolve_claim_station(
-                        &inputs.stations,
-                        Some(protocol),
-                        job,
-                        step,
-                    )
-                    .is_some_and(|resolution| {
-                        resolution
-                            .station
-                            .id
-                            .as_ref()
-                            .is_some_and(|id| inside.contains(id))
-                    }))
+                    || placing
+                        .resolve(Some(protocol), job, step)
+                        .is_some_and(|resolution| {
+                            resolution
+                                .station
+                                .id
+                                .as_ref()
+                                .is_some_and(|id| inside.contains(id))
+                        }))
         }) {
             let raw = steps
                 .iter()
@@ -1828,17 +1882,27 @@ fn competitors_in_tree<'a, P: Borrow<Packet>>(
             candidates.push((job.clone(), raw.clone()));
         }
     }
-    let (candidates, withheld) =
-        urgent_first(packets, scope, active, inputs, executor, now, candidates)?;
+    let lent = lent_over(packets);
+    let (candidates, withheld) = urgent_first(
+        packets,
+        scope,
+        active,
+        inputs,
+        executor,
+        now,
+        candidates,
+        &lent,
+        stopped_builder_feed,
+    )?;
     Ok(SelectionPopulation {
-        eligible: in_queue_order(station, candidates),
+        eligible: in_queue_order(station, candidates, &lent),
         unavailable_pins,
         withheld,
     })
 }
 
 /// URGENT FIRST, BEFORE THE CLAIM (design 9115467d Q1, backlog 68d70af5).
-/// A registered robot holding startable urgent work is offered none of
+/// A registered robot with startable urgent work is offered none of
 /// `candidates` below the urgent band: `boss dispatch`'s door would refuse
 /// each after the claim, and the claim, the release and the next pull's
 /// identical offer were the loop measured on 2026-12-10/11. What was
@@ -1863,6 +1927,8 @@ fn urgent_first<P: Borrow<Packet>>(
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
     candidates: Vec<(Job, Step)>,
+    lent: &LentRanks,
+    stopped_builder_feed: bool,
 ) -> Result<(Vec<(Job, Step)>, Option<crate::urgent_first::Withheld>), JobsError> {
     if executor.model.is_none() {
         return Ok((candidates, None));
@@ -1871,8 +1937,7 @@ fn urgent_first<P: Borrow<Packet>>(
         .map(|(job, _)| (job.id.to_string(), job))
         .collect();
     let guarded = |job: &Job| {
-        crate::urgent_first::guarded(dispatch_rank(job, &by_id))
-            .map_err(JobsError::SelectionConflict)
+        crate::urgent_first::guarded(lent.rank(job)).map_err(JobsError::SelectionConflict)
     };
     let mut ranked = Vec::with_capacity(candidates.len());
     for (job, step) in candidates {
@@ -1883,7 +1948,9 @@ fn urgent_first<P: Borrow<Packet>>(
     // Only a pull that would offer standard work pays for the walk.
     let held = match standard {
         0 => None,
-        _ => urgent_work_held(packets, scope, active, inputs, executor, now, &by_id)?,
+        _ => urgent_work_held(
+            packets, scope, active, inputs, executor, now, &by_id, lent, false,
+        )?,
     };
     let Some((job_id, step)) = held else {
         return Ok((
@@ -1891,13 +1958,39 @@ fn urgent_first<P: Borrow<Packet>>(
             None,
         ));
     };
+    // Only downstream candidates may pass a stopped build. Another
+    // platform builder must still wait behind it if room opens.
+    let (downstream_may_pass, (job_id, step)) = if stopped_builder_feed {
+        match urgent_work_held(
+            packets, scope, active, inputs, executor, now, &by_id, lent, true,
+        )? {
+            Some(startable) => (false, startable),
+            None => (true, (job_id, step)),
+        }
+    } else {
+        (false, (job_id, step))
+    };
+    let mut withheld = 0;
+    let eligible = ranked
+        .into_iter()
+        .filter_map(|(urgent, (job, step))| {
+            let downstream = || {
+                let resolved = crate::agent_spec::resolved(&step, active.get(&job.kind));
+                crate::agent_spec::projected(&resolved.metadata)
+                    .is_some_and(|spec| spec.profile != crate::station_feed::FEEDING_PROFILE)
+            };
+            if urgent || (downstream_may_pass && downstream()) {
+                Some((job, step))
+            } else {
+                withheld += 1;
+                None
+            }
+        })
+        .collect();
     Ok((
-        ranked
-            .into_iter()
-            .filter_map(|(urgent, candidate)| urgent.then_some(candidate))
-            .collect(),
-        Some(crate::urgent_first::Withheld {
-            withheld: standard,
+        eligible,
+        (withheld > 0).then(|| crate::urgent_first::Withheld {
+            withheld,
             job_id,
             step_id: step.id,
             step: step.spec_slug.unwrap_or_else(|| step.id.to_string()),
@@ -1905,58 +1998,28 @@ fn urgent_first<P: Borrow<Packet>>(
     ))
 }
 
-/// The rank `boss dispatch`'s door judges a dispatch at: the packet's own
-/// priority, a car's the better of its own and its item's
-/// ([`crate::urgent_first::rank`]). A CHANGES repair keeps it, as the
-/// queue ranks it (backlog 8756ed61, design 374a5dac: its lift a level up
-/// is gone). A car whose item is not in the population read ranks at its
-/// own.
-fn dispatch_rank(job: &Job, by_id: &BTreeMap<String, &Job>) -> boss_core::job::Priority {
-    let item = car_item(job)
-        .and_then(|id| by_id.get(id))
-        .map(|item| item.priority);
-    crate::urgent_first::rank(job.priority, item)
-}
-
-/// The item a car carries whole or in part, when `job` is a car naming one.
-fn car_item(job: &Job) -> Option<&str> {
-    (job.kind == crate::regions::CAR_KIND)
-        .then(|| {
-            [crate::car::BACKLOG_ITEM, crate::car::PARTIAL_ITEM]
-                .iter()
-                .filter_map(|key| job.metadata.get(*key).and_then(Value::as_str))
-                .find(|id| !id.is_empty())
-        })
-        .flatten()
-}
-
-/// The urgent work `executor` holds and could start instead, the first
-/// the population reaches: a READY step
-/// assigned or nominated to one of its own ids (never one reached through
-/// a role), on an open packet it may read, at a rank that guards first
-/// dispatch, that its claim door would admit ([`PullExecutor::takes`]).
+/// The first READY urgent step in the population the executor can start:
+/// one named to it, or one waiting unnamed at a station it can serve
+/// (backlog efe5454e). Both use the same policy scope, pinned executor and
+/// independence checks as selection ([`PullExecutor::takes`]).
 /// The door's own exclusions the population can answer are applied here
 /// too, so the two cannot disagree on them: a packet that waits, one in a
 /// recovery window, one this pull declined, an item an open car already
 /// carries, a car whose item waits, a step holding its place.
 ///
-/// Whether a station resolves the step is NOT asked (review 4467fdcf F2):
-/// `boss dispatch` starts one whose `at` names no row, and its door
-/// counts it, so a pull that did not would claim standard work for that
-/// door to refuse. No station can offer it, which is why a pull is told
-/// its name rather than nothing.
+/// For a step already named to this robot, no station need resolve it
+/// (review 4467fdcf F2). Direct dispatch can start it even if its `at`
+/// names no row. Unnamed work needs a verified route through the tree:
+/// `boss dispatch --next` can pull it through the company root.
 ///
-/// Nor is the builder feed read here, as of 2026-12-15 (backlog
-/// 2aa092a6): the door passes over an urgent build a full or unread feed
-/// stops (`crate::urgent_first::stopped_by_the_feed`), and this selector
-/// has no feed among its inputs, so it still withholds over one. That is
-/// the stricter side: a pull is refused standard work that a named
-/// dispatch is admitted to, never offered work its door refuses.
+/// A downstream pull may pass over a platform builder when the native
+/// feed read proves full with its urgent pass held (backlog 2aa092a6).
+/// A free pass, an unread feed, and a tenant run keep the urgent work in
+/// the guard. Repair provenance does not fit this native slice.
 ///
-/// FAIL CLOSED. An unreadable band refuses the selection, and a packet
-/// whose exact pinned protocol is unavailable COUNTS — whether the robot
-/// could take it cannot be judged, so standard work is not offered over
-/// it. A step carrying an exit mark is the door's to judge
+/// FAIL CLOSED. An unreadable band refuses the selection. A step already
+/// named to the robot still counts when its exact pinned protocol is
+/// unavailable. A step carrying an exit mark is the door's to judge
 /// ([`crate::urgent_first::defers_to_the_door`]): it neither counts here
 /// nor is passed over there.
 #[allow(clippy::too_many_arguments)]
@@ -1968,14 +2031,53 @@ fn urgent_work_held<P: Borrow<Packet>>(
     executor: &PullExecutor,
     now: chrono::DateTime<chrono::Utc>,
     by_id: &BTreeMap<String, &Job>,
+    lent: &LentRanks,
+    pass_feed_stopped_builds: bool,
 ) -> Result<Option<(boss_core::job::JobId, Step)>, JobsError> {
+    let served = unnamed_urgent_stations(&inputs.stations, executor);
+    walk_urgent_work(
+        packets,
+        scope,
+        active,
+        inputs,
+        executor,
+        now,
+        by_id,
+        lent,
+        pass_feed_stopped_builds,
+        true,
+        &served,
+        |_, _| true,
+        |job, step| Ok(Some((job.id, step))),
+    )
+}
+
+/// Walk the same eligibility predicates for the native guard and the
+/// named dispatch's read-only station candidate projection.
+#[allow(clippy::too_many_arguments)]
+fn walk_urgent_work<P: Borrow<Packet>, T>(
+    packets: &[P],
+    scope: &JobScope,
+    active: &BTreeMap<String, WorkflowSpec>,
+    inputs: &TreePullInputs,
+    executor: &PullExecutor,
+    now: chrono::DateTime<chrono::Utc>,
+    by_id: &BTreeMap<String, &Job>,
+    lent: &LentRanks,
+    pass_feed_stopped_builds: bool,
+    defer_to_cli: bool,
+    served: &BTreeSet<String>,
+    may_take: impl Fn(&Job, &Step) -> bool,
+    mut visit: impl FnMut(&Job, Step) -> Result<Option<T>, JobsError>,
+) -> Result<Option<T>, JobsError> {
+    let placing = crate::station_tree::ClaimPlacing::over(&inputs.stations);
     let carried: BTreeSet<&str> = whole(packets)
         .filter(|(job, _)| job.kind == crate::regions::CAR_KIND && job.status == JobStatus::Open)
         .filter_map(|(job, _)| job.metadata.get(crate::car::BACKLOG_ITEM)?.as_str())
         .filter(|id| !id.is_empty())
         .collect();
     for (job, steps) in whole(packets) {
-        let item = car_item(job).and_then(|id| by_id.get(id));
+        let item = crate::lent_rank::car_item(job).and_then(|id| by_id.get(id));
         if job.status != JobStatus::Open
             || !scope.admits(job)
             || recovery_waits(job, steps, now)
@@ -1983,7 +2085,7 @@ fn urgent_work_held<P: Borrow<Packet>>(
             || rides_a_train(job)
             || inputs.declined.contains(job.id.inner().as_uuid())
             || carried.contains(job.id.to_string().as_str())
-            || item.is_some_and(|item| waits(item))
+            || item.is_some_and(|item| crate::block::waits_on(&item.metadata).is_some())
         {
             continue;
         }
@@ -1993,36 +2095,187 @@ fn urgent_work_held<P: Borrow<Packet>>(
             .find(|row| row.kind == job.kind && row.version == job.workflow_version);
         for step in crate::agent_spec::resolved_steps(steps, active.get(&job.kind)) {
             if step.status != StepStatus::Ready
-                || !step
+                || step
                     .assignee_id
                     .as_deref()
-                    .is_some_and(|holder| executor.is(holder))
+                    .is_some_and(|holder| !executor.is(holder))
                 || crate::flow_resources::holds_its_place(&step.metadata)
                 || pull_refused(&step, now)
-                || crate::urgent_first::defers_to_the_door(&step.metadata)
-                || !crate::urgent_first::guarded(dispatch_rank(job, by_id))
+                || !may_take(job, &step)
+                || (defer_to_cli && crate::urgent_first::defers_to_the_door(&step.metadata))
+                || !crate::urgent_first::guarded(lent.rank(job))
                     .map_err(JobsError::SelectionConflict)?
             {
                 continue;
             }
-            if protocol.is_none_or(|protocol| executor.takes(job, &step, protocol)) {
-                return Ok(Some((job.id, step)));
+            // A reader cannot place an otherwise eligible projected step
+            // at a station without its exact protocol pin. One this caller
+            // could never take is not their urgent work wherever it stands,
+            // and refuses nothing (backlog 21258ad8).
+            if !defer_to_cli
+                && !served.is_empty()
+                && protocol.is_none()
+                && step.metadata.get(crate::credential_executor::KEY).is_none()
+                && executor.takes(job, &step, None)
+            {
+                return Err(JobsError::SelectionConflict(format!(
+                    "urgent packet {} has no readable pinned protocol",
+                    job.id,
+                )));
+            }
+            if pass_feed_stopped_builds
+                && protocol.is_some()
+                && crate::agent_spec::declared_tenant_repo(&job.metadata).is_none()
+                && crate::agent_spec::projected(&step.metadata)
+                    .is_some_and(|spec| spec.profile == crate::station_feed::FEEDING_PROFILE)
+            {
+                continue;
+            }
+            let reachable = step.assignee_id.is_some()
+                || protocol.is_some_and(|protocol| {
+                    !served.is_empty()
+                        && step.metadata.get(crate::credential_executor::KEY).is_none()
+                        && placing
+                            .resolve(Some(protocol), job, &step)
+                            .and_then(|resolution| resolution.station.id.as_ref())
+                            .is_some_and(|id| served.contains(id))
+                });
+            if reachable
+                && protocol.is_none_or(|protocol| executor.takes(job, &step, Some(protocol)))
+                && let Some(result) = visit(job, step)?
+            {
+                return Ok(Some(result));
             }
         }
     }
     Ok(None)
 }
 
-/// Does `job` wait on another packet, or on one step of it — the block
-/// `boss block` records (backlog e6416efa)? Neither pull takes a step of
-/// a waiting packet: urgent-first already passed over one, and the pull
-/// behind `boss dispatch --next` did not, so a seat would have taken a
-/// blocked urgent build at the head of its station (9 open items stood
-/// blocked with a ready unheld build on 2026-11-28, 8 urgent). It stays
-/// in its station; the dispatcher's wake clears the edge to `""`, and
-/// the next pull takes it as ready work with no order.
+/// The unnamed pull asks the company root after the executor's seats.
+/// Count only work attached to that tree, where the root and the work's
+/// station both admit the executor's recorded role and model.
+fn unnamed_urgent_stations(stations: &[StationSpec], executor: &PullExecutor) -> BTreeSet<String> {
+    let Some(root) = urgent_station_root(stations) else {
+        return BTreeSet::new();
+    };
+    serves_urgent_tree(stations, executor, &root.name).unwrap_or_default()
+}
+
+fn urgent_station_root(stations: &[StationSpec]) -> Option<&StationSpec> {
+    let mut roots = crate::station_tree::tree_rows(stations)
+        .into_iter()
+        .filter(|row| {
+            row.parent.is_none() && !crate::station_projection::in_derived_namespace(&row.name)
+        });
+    let (Some(root), None) = (roots.next(), roots.next()) else {
+        return None;
+    };
+    Some(root)
+}
+
+fn serves_urgent_tree(
+    stations: &[StationSpec],
+    executor: &PullExecutor,
+    start: &str,
+) -> Result<BTreeSet<String>, JobsError> {
+    let roles: Vec<&str> = executor.roles.iter().map(String::as_str).collect();
+    let serves = |station: &StationSpec| {
+        station.capability.as_ref().is_none_or(|capability| {
+            capability.admits_roles(&roles) && capability.allows_model(executor.model.as_slice())
+        })
+    };
+    let start_row = stations
+        .iter()
+        .find(|row| row.name == start && row.id.is_some())
+        .ok_or_else(|| {
+            JobsError::SelectionConflict(format!("served station {start} is not in the tree"))
+        })?;
+    if !serves(start_row) {
+        return Ok(BTreeSet::new());
+    }
+    let nodes =
+        crate::station_tree::subtree(stations, &[], start).map_err(JobsError::SelectionConflict)?;
+    Ok(nodes
+        .into_iter()
+        .filter(|node| serves(&node.station))
+        .filter_map(|node| node.station.id)
+        .collect())
+}
+
+/// Return the complete bounded set from the stations the actor actually
+/// pulls. The named door rechecks standing and can still pass a candidate
+/// whose packet, source car or run moved after this read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unnamed_urgent_candidates(
+    packets: &[Packet],
+    scope: &JobScope,
+    active: &BTreeMap<String, WorkflowSpec>,
+    inputs: &TreePullInputs,
+    executor: &PullExecutor,
+    seats: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+    claimable: impl Fn(&Job, &Step) -> bool,
+) -> Result<Vec<Value>, JobsError> {
+    let root = urgent_station_root(&inputs.stations).ok_or_else(|| {
+        JobsError::SelectionConflict("the station tree has no unique root".into())
+    })?;
+    let mut served = BTreeSet::new();
+    for name in seats
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(root.name.as_str()))
+    {
+        served.extend(serves_urgent_tree(&inputs.stations, executor, name)?);
+    }
+    let by_id = packets
+        .iter()
+        .map(|(job, _)| (job.id.to_string(), job))
+        .collect();
+    let lent = lent_over(packets);
+    let mut rows = Vec::new();
+    walk_urgent_work(
+        packets,
+        scope,
+        active,
+        inputs,
+        executor,
+        now,
+        &by_id,
+        &lent,
+        false,
+        // Named dispatch is the door that reads the live exit rules.
+        false,
+        &served,
+        |job, step| {
+            step.assignee_id.is_none()
+                && step
+                    .spec_slug
+                    .as_deref()
+                    .is_some_and(|slug| !slug.is_empty())
+                && claimable(job, step)
+        },
+        |job, step| {
+            if rows.len() == crate::urgent_first::STATION_CANDIDATES_LIMIT {
+                return Err(JobsError::SelectionConflict(
+                    "the urgent station candidates exceed the bounded read".into(),
+                ));
+            }
+            rows.push(serde_json::json!({
+                "job_id": job.id, "job_title": job.title, "workflow": job.kind,
+                "opened_on": job.opened_on, "priority": lent.rank(job),
+                "step": { "id": step.id, "spec_slug": step.spec_slug,
+                          "status": step.status, "assignee_id": step.assignee_id },
+            }));
+            Ok(None::<()>)
+        },
+    )?;
+    Ok(rows)
+}
+
+/// Both native pulls judge the packet's sequencing wait and deferral.
+/// A car review reads its source item's sequencing edge only.
 fn waits(job: &Job) -> bool {
-    crate::block::waits_on(&job.metadata).is_some()
+    !matches!(crate::block::withheld(job), crate::block::Withheld::Open)
 }
 
 /// Is `job` a car an open train carries (backlog 5ea4b485)? Boarding
@@ -2040,7 +2293,11 @@ fn rides_a_train(job: &Job) -> bool {
 
 /// The candidates ordered by the station's discipline — the one ordering
 /// the queue reader uses, so the head is always the first of them.
-fn in_queue_order(station: &StationSpec, candidates: Vec<(Job, Step)>) -> Vec<(Job, Step)> {
+fn in_queue_order(
+    station: &StationSpec,
+    candidates: Vec<(Job, Step)>,
+    lent: &LentRanks,
+) -> Vec<(Job, Step)> {
     let mut ordered: Vec<_> = candidates.iter().map(|(job, _)| job.clone()).collect();
     // The step each would claim is the one the queue reader judges owed
     // work by — a returned repair (backlog 205ce78a) or a review owed on a
@@ -2051,7 +2308,7 @@ fn in_queue_order(station: &StationSpec, candidates: Vec<(Job, Step)>) -> Vec<(J
             crate::station_queue::owed(job, step).map(|o| (job.id.to_string(), o))
         })
         .collect();
-    crate::station_queue::order_owed_first(&station.discipline, &mut ordered, &owed);
+    crate::station_queue::order_owed_first(&station.discipline, &mut ordered, &owed, lent);
     let mut by_id: BTreeMap<String, (Job, Step)> = candidates
         .into_iter()
         .map(|candidate| (candidate.0.id.to_string(), candidate))
@@ -2216,7 +2473,7 @@ fn competitors<P: Borrow<Packet>>(
         }
         candidates.push((job.clone(), raw[0].clone()));
     }
-    Ok(in_queue_order(station, candidates))
+    Ok(in_queue_order(station, candidates, &lent_over(packets)))
 }
 
 /// Derived stations receive a reader timestamp on every resolution. Compare
@@ -2284,7 +2541,8 @@ impl SelectionContext {
         packets: &[P],
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), JobsError> {
-        self.revalidated_competitors(packets, now).map(|_| ())
+        self.revalidated_competitors(packets, now, false)
+            .map(|_| ())
     }
 
     /// Revalidate the head over the population the transaction read, and
@@ -2311,7 +2569,16 @@ impl SelectionContext {
         packets: &[P],
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<serde_json::Map<String, Value>, JobsError> {
-        let population = self.revalidated_competitors(packets, now)?;
+        self.revalidated_evidence_at_feed(packets, now, None)
+    }
+
+    pub(crate) fn revalidated_evidence_at_feed<P: Borrow<Packet>>(
+        &self,
+        packets: &[P],
+        now: chrono::DateTime<chrono::Utc>,
+        feed_stop: Option<&crate::station_feed::ConfirmedPullStop>,
+    ) -> Result<serde_json::Map<String, Value>, JobsError> {
+        let population = self.revalidated_competitors(packets, now, feed_stop.is_some())?;
         let competing = population.eligible.len();
         let head = whole(packets)
             .find(|(job, _)| job.id == self.validated_job.id)
@@ -2334,11 +2601,19 @@ impl SelectionContext {
             evidence["population_read"]["unavailable_pin_names_omitted"] =
                 skipped.names_omitted.into();
         }
+        // The offer says when it is ranked for another packet's need
+        // (backlog 95c4b516).
+        if let Some(loan) = lent_over(packets).of(&head.0.id.to_string()) {
+            evidence["population_read"]["lent_rank"] = serde_json::json!(loan);
+        }
         // The head may stand here only because standard work ahead of it
         // was withheld (review 4467fdcf F3): the count and the one urgent
         // step that did it, never the steps withheld.
         if let Some(withheld) = &population.withheld {
             evidence["population_read"]["withheld_for_urgent"] = serde_json::json!(withheld);
+        }
+        if let Some(feed_stop) = feed_stop {
+            evidence["population_read"]["urgent_builder_feed"] = serde_json::json!(feed_stop);
         }
         match evidence {
             Value::Object(keys) => Ok(keys),
@@ -2354,6 +2629,7 @@ impl SelectionContext {
         &self,
         packets: &'a [P],
         now: chrono::DateTime<chrono::Utc>,
+        stopped_builder_feed: bool,
     ) -> Result<SelectionPopulation<'a>, JobsError> {
         let population = match &self.tree_selection {
             Some(tree) => competitors_in_tree(
@@ -2364,6 +2640,7 @@ impl SelectionContext {
                 &tree.inputs,
                 &tree.executor,
                 now,
+                stopped_builder_feed,
             )?,
             None => SelectionPopulation {
                 eligible: competitors(
@@ -2380,9 +2657,7 @@ impl SelectionContext {
         if population.eligible.first()
             != Some(&(self.validated_job.clone(), self.validated_step.clone()))
         {
-            return Err(JobsError::SelectionConflict(
-                "station head or validated claim shape changed; re-read before claiming".into(),
-            ));
+            return Err(JobsError::SelectionConflict(HEAD_MOVED.into()));
         }
         Ok(population)
     }
@@ -2940,6 +3215,70 @@ pub(crate) mod tree_pull_tests {
         );
     }
 
+    /// WHAT URGENT WORK WAITS ON HEADS THE PULL (backlog 95c4b516). The
+    /// urgent packet waits, so it competes for nothing; the standard one it
+    /// needs goes before older standard work, by a flat pull and a robot's
+    /// tree pull alike, and only while the urgent one waits.
+    #[test]
+    fn a_pull_takes_what_urgent_work_waits_on_before_older_standard_work() {
+        let (root, older, older_step, inputs, executor) = tree_fixture();
+        let later = older.opened_on + chrono::Days::new(3);
+        let packet = |priority, waits_on: Option<&Job>| {
+            let mut job = older.clone();
+            job.id = boss_core::job::JobId::new();
+            (job.priority, job.opened_on) = (priority, later);
+            if let Some(blocker) = waits_on {
+                job.metadata = serde_json::json!({"waiting_on": blocker.id.to_string()});
+            }
+            let mut step = Step::new(job.id, "task", "Work", 0);
+            step.spec_slug = older_step.spec_slug.clone();
+            step.status = StepStatus::Ready;
+            step.metadata = older_step.metadata.clone();
+            (job, vec![step])
+        };
+        let needed = packet(boss_core::job::Priority::Standard, None);
+        let urgent = packet(boss_core::job::Priority::Urgent, Some(&needed.0));
+        let oldest = (older.clone(), vec![older_step.clone()]);
+        let mut closed = urgent.clone();
+        closed.0.status = JobStatus::Closed;
+        for (lender, first) in [(&urgent, needed.0.id), (&closed, older.id)] {
+            let packets = [oldest.clone(), needed.clone(), lender.clone()];
+            let tree = head_in_tree(
+                &root,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &packets,
+                &inputs,
+                &executor,
+                at(),
+            )
+            .unwrap();
+            assert_eq!(tree.map(|(job, _)| job.id), Some(first), "tree pull");
+            let mut placed = packets.clone();
+            for (_, steps) in &mut placed {
+                steps[0].metadata[crate::station_tree::AT_KEY] = serde_json::json!(root.id);
+            }
+            let flat = head(&root, &JobScope::All, &BTreeMap::new(), &placed, at()).unwrap();
+            assert_eq!(flat.map(|(job, _)| job.id), Some(first), "flat pull");
+        }
+        // The needed step is startable work of the urgent band, so a robot
+        // is offered nothing below it.
+        let packets = [oldest, needed, urgent];
+        let population = competitors_in_tree(
+            &root,
+            &JobScope::All,
+            &BTreeMap::new(),
+            &packets,
+            &inputs,
+            &executor,
+            at(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(population.eligible.len(), 1);
+        assert_eq!(population.withheld.map(|w| w.withheld), Some(1));
+    }
+
     #[test]
     fn a_tree_packet_with_several_ready_steps_pulls_the_first_step_in_order() {
         let (station, job, mut first) = fixture();
@@ -2986,6 +3325,7 @@ pub(crate) mod tree_pull_tests {
         let inputs = TreePullInputs {
             stations: vec![root.clone(), child],
             protocols: vec![protocol],
+            feed_stop: None,
             declined: Default::default(),
         };
         let executor = PullExecutor {
@@ -2994,6 +3334,7 @@ pub(crate) mod tree_pull_tests {
             model: Some("actual-sol-model".into()),
             model_class: Some("sol".into()),
             run_agents: None,
+            repair_reviewers: Default::default(),
         };
         (root, job, step, inputs, executor)
     }
@@ -3012,6 +3353,125 @@ pub(crate) mod tree_pull_tests {
         )
         .expect("declared tree and pinned address are readable");
         assert_eq!(selected.map(|(_, step)| step.id), Some(step.id));
+    }
+
+    #[test]
+    fn urgent_station_candidates_match_scope_and_native_eligibility() {
+        let (_, _, _, (job, mut step), inputs, executor) = urgent_fixture();
+        step.assignee_id = None;
+        let candidates = |step: Step, claimable: bool| {
+            unnamed_urgent_candidates(
+                &[(job.clone(), vec![step])],
+                &JobScope::All,
+                &BTreeMap::new(),
+                &inputs,
+                &executor,
+                &["operations".into()],
+                at(),
+                |_, _| claimable,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            candidates(step.clone(), true)[0]["job_id"],
+            job.id.to_string()
+        );
+        assert!(candidates(step.clone(), false).is_empty());
+        step.metadata["authority_role"] = serde_json::json!("another-role");
+        assert!(candidates(step, true).is_empty());
+    }
+
+    #[test]
+    fn explicitly_addressed_urgent_candidates_only_read_the_served_subtree() {
+        let (_, _, _, (job, mut step), inputs, executor) = urgent_fixture();
+        step.assignee_id = None;
+        let before = crate::station_tree::SUBTREE_READS.get();
+        let candidates = unnamed_urgent_candidates(
+            &[(job.clone(), vec![step])],
+            &JobScope::All,
+            &BTreeMap::new(),
+            &inputs,
+            &executor,
+            &[],
+            at(),
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(candidates[0]["job_id"], job.id.to_string());
+        assert_eq!(crate::station_tree::SUBTREE_READS.get() - before, 1);
+    }
+
+    #[test]
+    fn unaddressed_candidates_share_the_claim_tree() {
+        let (_, job, step, mut inputs, executor) = tree_fixture();
+        inputs.protocols[0].steps[0].metadata_defaults = serde_json::json!({});
+        let child = &inputs.stations[1];
+        let packets: Vec<Packet> = (0..5)
+            .map(|_| {
+                let mut job = job.clone();
+                job.id = boss_core::job::JobId::new();
+                let mut step = step.clone();
+                step.id = boss_core::job::StepId::new();
+                step.job_id = job.id;
+                (job, vec![step])
+            })
+            .collect();
+        let before = crate::station_tree::SUBTREE_READS.get();
+        assert_eq!(pull_at(child, &packets, &inputs, &executor).unwrap(), None);
+        // One subtree for the station being pulled, then one per row
+        // shared by all five candidates.
+        assert_eq!(
+            crate::station_tree::SUBTREE_READS.get() - before,
+            1 + inputs.stations.len()
+        );
+    }
+
+    #[test]
+    fn urgent_station_candidate_with_an_unreadable_pin_is_not_an_empty_station() {
+        let (_, _, _, (mut job, mut step), inputs, executor) = urgent_fixture();
+        job.workflow_version += 1;
+        step.assignee_id = None;
+        let result = unnamed_urgent_candidates(
+            &[(job, vec![step])],
+            &JobScope::All,
+            &BTreeMap::new(),
+            &inputs,
+            &executor,
+            &[],
+            at(),
+            |_, _| true,
+        );
+        assert!(matches!(result, Err(error) if error.to_string().contains("pinned protocol")));
+    }
+
+    /// ONE PACKET REFUSED EVERY SEAT (backlog 21258ad8, review 293351c8
+    /// A1): the read failed whole over an unreadable pin, also for a
+    /// caller whose role the packet's step does not admit, and with it
+    /// every named ordinary start. Work that reads is still answered.
+    #[test]
+    fn an_unreadable_pin_on_a_step_the_caller_could_never_take_refuses_nothing() {
+        let (_, _, _, (job, mut step), inputs, executor) = urgent_fixture();
+        step.assignee_id = None;
+        let mut unread = job.clone();
+        unread.id = boss_core::job::JobId::new();
+        unread.workflow_version += 1;
+        let mut foreign = step.clone();
+        foreign.id = boss_core::job::StepId::new();
+        foreign.job_id = unread.id;
+        foreign.metadata["authority_role"] = serde_json::json!("another-role");
+        let rows = unnamed_urgent_candidates(
+            &[(unread, vec![foreign]), (job.clone(), vec![step])],
+            &JobScope::All,
+            &BTreeMap::new(),
+            &inputs,
+            &executor,
+            &[],
+            at(),
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["job_id"], job.id.to_string());
     }
 
     /// The robot's standard step at `engineering`, and an URGENT packet of
@@ -3191,6 +3651,90 @@ pub(crate) mod tree_pull_tests {
         );
     }
 
+    #[test]
+    fn unnamed_urgent_work_at_a_served_station_withholds_standard_work() {
+        let (root, child, standard, mut urgent, inputs, executor) = urgent_fixture();
+        urgent.1.assignee_id = None;
+        let alone = [(standard.0.clone(), vec![standard.1.clone()])];
+        let both = [alone[0].clone(), (urgent.0.clone(), vec![urgent.1.clone()])];
+        assert_eq!(
+            withheld_at(&child, &both, &inputs, &executor),
+            Some((urgent.1.id, 1)),
+            "a ready urgent step at a sibling station does not need a nomination"
+        );
+        assert_eq!(
+            pull_at(&root, &both, &inputs, &executor).unwrap(),
+            Some(urgent.1.id),
+            "the root offers the waiting step without assigning it in advance"
+        );
+        let mut restricted = inputs.clone();
+        restricted.stations[2].capability = Some(crate::stations::StationCapability {
+            roles: vec!["another-role".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            pull_at(&child, &both, &restricted, &executor).unwrap(),
+            Some(standard.1.id),
+            "a station the robot cannot serve does not hold its standard work"
+        );
+        let reviewer = PullExecutor {
+            repair_reviewers: BTreeMap::from([(
+                urgent.1.id.to_string(),
+                Some(executor.ids.clone()),
+            )]),
+            ..executor.clone()
+        };
+        assert_eq!(
+            pull_at(&child, &both, &inputs, &reviewer).unwrap(),
+            Some(standard.1.id),
+            "the reviewer excluded from an urgent repair is not held back by it"
+        );
+
+        let context = SelectionContext {
+            native_authority: None,
+            actor_observation: None,
+            prepared_policy: None,
+            definition_fence: None,
+            request_id: uuid::Uuid::new_v4(),
+            station: child,
+            scope: JobScope::All,
+            active_workflows: BTreeMap::new(),
+            tree_selection: Some(TreeSelection { inputs, executor }),
+            validated_job: standard.0,
+            validated_step: standard.1,
+        };
+        assert!(context.revalidate(&alone, at()).is_ok());
+        assert!(matches!(
+            context.revalidate(&both, at()),
+            Err(JobsError::SelectionConflict(_))
+        ));
+    }
+
+    #[test]
+    fn downstream_work_can_pass_an_unnamed_urgent_build_at_a_stopped_feed() {
+        let (_, child, (standard, mut review), (urgent, mut build), inputs, executor) =
+            urgent_fixture();
+        review.metadata["agent_profile"] = serde_json::json!("reviewer");
+        build.assignee_id = None;
+        let packets = [(standard, vec![review.clone()]), (urgent, vec![build])];
+        let select = |stopped| {
+            competitors_in_tree(
+                &child,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &packets,
+                &inputs,
+                &executor,
+                at(),
+                stopped,
+            )
+            .unwrap()
+            .eligible
+        };
+        assert!(select(false).is_empty(), "an unread feed keeps urgency");
+        assert_eq!(select(true)[0].1.id, review.id);
+    }
+
     /// A car is as urgent as its item, as the door ranks it (review
     /// e22dd1c6 F1): its nominated step holds standard work back, and as
     /// a candidate it is offered while other urgent work is held.
@@ -3255,8 +3799,25 @@ pub(crate) mod tree_pull_tests {
         };
         let cases: Vec<(&str, (Job, Step))> = vec![
             (
-                "reached through no nomination",
-                with(&|_, s| s.assignee_id = None),
+                "unnamed and addressed outside the station tree",
+                with(&|_, s| {
+                    s.assignee_id = None;
+                    s.metadata[crate::station_tree::AT_KEY] = serde_json::json!("unknown");
+                }),
+            ),
+            (
+                "unnamed and reserved for a role this robot cannot serve",
+                with(&|_, s| {
+                    s.assignee_id = None;
+                    s.metadata["authority_role"] = serde_json::json!("another-role");
+                }),
+            ),
+            (
+                "unnamed and guarded by a dedicated executor credential",
+                with(&|_, s| {
+                    s.assignee_id = None;
+                    s.metadata[crate::credential_executor::KEY] = serde_json::json!("agent-other");
+                }),
             ),
             (
                 "nominated to someone else",
@@ -3598,7 +4159,7 @@ pub(crate) mod tree_pull_tests {
                 for (model_class, model_eligible) in [("sol", true), ("opus", false)] {
                     executor.model_class = Some(model_class.to_owned());
                     assert_eq!(
-                        executor.takes(&job, &step, protocol),
+                        executor.takes(&job, &step, Some(protocol)),
                         expected && model_eligible,
                         "assignee {assignee:?}, authority {role:?}, class {model_class}",
                     );
@@ -3632,13 +4193,13 @@ pub(crate) mod tree_pull_tests {
                 robot.model_class = Some(class.into());
                 robot.model = Some(model.into());
                 assert_eq!(
-                    robot.takes(&job, &step, protocol),
+                    robot.takes(&job, &step, Some(protocol)),
                     expected,
                     "{declared:?} pulled by class {class}",
                 );
             }
             assert_eq!(
-                person.takes(&job, &step, protocol),
+                person.takes(&job, &step, Some(protocol)),
                 human,
                 "{declared:?} pulled by a person",
             );
@@ -3653,7 +4214,7 @@ pub(crate) mod tree_pull_tests {
             ids: vec!["emp-tester".into()],
             ..Default::default()
         };
-        assert!(person.takes(&job, &step, &inputs.protocols[0]));
+        assert!(person.takes(&job, &step, Some(&inputs.protocols[0])));
     }
 
     #[test]
@@ -3781,6 +4342,73 @@ pub(crate) mod tree_pull_tests {
             };
             assert_eq!(tree, Some(tree_want), "tree pull, {said}");
             assert_eq!(flat, Some(flat_want), "station pull, {said}");
+        }
+    }
+
+    #[test]
+    fn both_native_pulls_withhold_a_recorded_backlog_deferral() {
+        use boss_core::job::Priority;
+        use serde_json::json;
+
+        let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let (root, tree_later, tree_step, mut inputs, executor) = tree_fixture();
+        let (station, flat_later, flat_step) = fixture();
+        for (kind, priority, later_heads) in [
+            ("backlog-item", Priority::Standard, true),
+            ("backlog-item", Priority::Urgent, false),
+            ("backlog-item", Priority::Emergency, false),
+            ("fixture", Priority::Standard, false),
+        ] {
+            inputs.protocols[0].kind = kind.into();
+            let packets = |mut later: Job, mut later_step: Step| {
+                later.kind = kind.into();
+                later.opened_on = now.date_naive().succ_opt().unwrap();
+                let mut first = later.clone();
+                first.id = boss_core::job::JobId::new();
+                first.opened_on = now.date_naive();
+                first.priority = priority;
+                first.metadata = json!({
+                    "waiting_until": {
+                        "until": "a deployment prerequisite is ready",
+                        "why": "The owner deferred this work",
+                        "decided_by": "emp-owner", "by": "emp-owner",
+                        "at": "1969-12-31T00:00:00Z"
+                    },
+                });
+                let mut first_step = later_step.clone();
+                first_step.id = boss_core::job::StepId::new();
+                first_step.job_id = first.id;
+                later_step.job_id = later.id;
+                let expected = if later_heads { later.id } else { first.id };
+                (
+                    [(later, vec![later_step]), (first, vec![first_step])],
+                    expected,
+                )
+            };
+            let (tree_packets, tree_expected) = packets(tree_later.clone(), tree_step.clone());
+            let (flat_packets, flat_expected) = packets(flat_later.clone(), flat_step.clone());
+            let tree = head_in_tree(
+                &root,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &tree_packets,
+                &inputs,
+                &executor,
+                now,
+            )
+            .unwrap()
+            .map(|(job, _)| job.id);
+            let flat = head(
+                &station,
+                &JobScope::All,
+                &BTreeMap::new(),
+                &flat_packets,
+                now,
+            )
+            .unwrap()
+            .map(|(job, _)| job.id);
+            assert_eq!(tree, Some(tree_expected), "tree pull, {kind} {priority:?}");
+            assert_eq!(flat, Some(flat_expected), "flat pull, {kind} {priority:?}");
         }
     }
 
@@ -4039,6 +4667,16 @@ pub(crate) mod tree_pull_tests {
 #[cfg(test)]
 mod counter_scope_tests {
     use super::*;
+
+    #[test]
+    fn a_builder_feed_read_is_population_evidence_beyond_the_head() {
+        let mut reading = serde_json::json!({"open_packets": 1, "competing": 1});
+        assert!(!has_population_evidence_beyond_head(&reading));
+
+        reading["urgent_builder_feed"] = serde_json::json!({});
+        assert!(has_population_evidence_beyond_head(&reading));
+    }
+
     fn receipt(path: &str, owner: Option<&str>) -> SelectionReceipt {
         let job = serde_json::json!({"owner_id":"claimant","subject":{"subject_kind":"custom","id":"selected"}});
         let mut row = serde_json::json!({"id":"private-run","kind":"agent-run","status":"open","agent":"claimant"});

@@ -110,6 +110,10 @@ pub(super) fn freshest_green(
         if md.get("branch").and_then(Value::as_str) != Some(branch) {
             continue;
         }
+        // A measurement's green is not the change's, so it dates nothing.
+        if boss_jobs::stranded::is_measurement(&g["metadata"]) {
+            continue;
+        }
         // The same green flag the shared definition keys on: any step
         // whose metadata.verdict is green.
         let green_step = g
@@ -414,7 +418,7 @@ pub(crate) fn no_departure_alarm_body(line: &str, owner: &str, now: DateTime<Utc
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "tags": ["pipeline", "train"],
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "metadata": {
             "message": format!(
                 "The conductor refused to board on a reason that will not clear itself, \
@@ -457,7 +461,7 @@ pub(crate) fn convergence_overdue_alarm_body(
         "subject": {"subject_kind": "custom", "id": "cluster-convergence"},
         "tags": ["deploy", "pipeline"],
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         // No `opened_on`: see stranded_alarm_body (dd3624a0).
         "metadata": {
             "message": format!(
@@ -572,6 +576,28 @@ mod stranded_green_tests {
                 age_mins: 90,
                 cause: StrandCause::NeverParked,
             }]
+        );
+    }
+
+    /// A measurement taken later neither delays the alarm for the change
+    /// that is stranded nor is named in it.
+    #[test]
+    fn a_later_measurement_does_not_date_a_stranded_green() {
+        let now = Utc.with_ymd_and_hms(2026, 9, 7, 12, 0, 0).unwrap();
+        let green = |id: &str, at: &str, extra: serde_json::Value| {
+            green_run(id, "fix/stranded", at, Some(at), extra)
+        };
+        let head = "a".repeat(40);
+        let measured = crate::gate::measurement::accepted("fix/stranded", &head);
+        let runs = [
+            green("gr-change", "2026-09-07T10:30:00Z", json!({})),
+            green("gr-measured", "2026-09-07T11:59:00Z", measured),
+        ];
+        let got = stranded_greens_to_alarm(&runs, &branches(&[]), &branches(&[]), now, windows());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].gate_run_id.as_str(), got[0].age_mins),
+            ("gr-change", 90)
         );
     }
 

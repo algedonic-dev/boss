@@ -312,10 +312,14 @@ async fn a_delivered_build_opens_the_proof_and_closes_nothing() {
         status_of(&after, "prove-delivery"),
         after["steps"]
     );
-    for slug in ["stale", "duplicate", "declined"] {
+    // Pending, not skipped, since design 236e5c94: each also reads
+    // `rebuild`, behind the one step that waits on a key of the packet, and
+    // such a step is never inferred skipped. None can fire: `rebuild` opens
+    // only after an `observe` this build did not ask for.
+    for slug in ["stale", "duplicate", "declined", "observe", "rebuild"] {
         assert_eq!(
             status_of(&after, slug),
-            "skipped",
+            "pending",
             "delivered work is not a withdrawal — `{slug}` is `{}`",
             status_of(&after, slug)
         );
@@ -371,26 +375,5 @@ async fn a_proven_delivery_closes_the_item_as_completed() {
         done["metadata"]["outcome"], "completed",
         "delivered work closes as completed, not stale: {:#?}",
         done["metadata"]
-    );
-}
-
-/// THE REGRESSION THIS MUST NOT CAUSE. A build that built in this tree
-/// carries no disposition, skips the proof, and closes as before.
-#[tokio::test]
-async fn a_build_that_built_here_skips_the_proof() {
-    let app = app();
-    let (job_id, after) = routed_to_build(&app).await;
-
-    complete(&app, &job_id, &after, "build", serde_json::json!({})).await;
-    let after = read(&app, &job_id).await;
-    assert_eq!(
-        status_of(&after, "prove-delivery"),
-        "skipped",
-        "a car built in this tree has no tenant delivery to prove"
-    );
-    assert!(
-        actionable(&after, "closed") || after["status"] == "closed",
-        "an ordinary build still reaches `closed` — it is `{}`",
-        status_of(&after, "closed")
     );
 }

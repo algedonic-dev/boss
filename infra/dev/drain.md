@@ -13,24 +13,16 @@ Read `infra/platform/documents/coordinator-rules.md` in full before the
 first cycle. Those rules govern completion-first reconciliation,
 capacity refill and cycle receipts.
 
-Since backlog b513514c you normally run as the `conductor` seat of
-`infra/dev/seats.tsv`: `infra/dev/factory-loop.sh conductor` in tmux
-`conductor`, which hands you this prompt at the start of EVERY turn,
-resumes the same conversation each time, waits the seat's pause after a
-clean turn and backs off on a model limit. Under it, the loop is your
-wake: end the turn when nothing is left to do now, rather than waiting
-in it, using section 8's measured continuation path. tmux `dev`
-is then David's Remote Control door to the same agent and is not sent
-this prompt. If this prompt reached you as tmux `dev`'s FIRST prompt at
-boot, the checkout could not start the seat and recorded why in
-`/work/ssh/postStart.log`. The same coordinator rules apply to that
+Published seats use `infra/dev/factory-drain.md`. This prompt is the
+boot fallback for tmux `dev`. Read `/work/ssh/postStart.log` for the
+boot decision before taking work. The coordinator rules apply on that
 boot path.
 
-The seat row selects CLI, actor, prompt, pause and twin together. An
-authorized operator can select either supported native adapter by
-changing that reviewed tuple; this prompt works with both. A row change
-is source preparation, not authority to switch a running coordinator,
-authenticate an account, remove a seat-off file or enable a launcher.
+The published seat selects CLI, actor, pause and twin. Revisions go
+through the factory seat registry and its recorded authorization.
+Preparing a draft is source preparation. Changing a running seat,
+authenticating an account, and lifting its off switch each have a
+separate authority.
 Keep one executor per registered identity, including aliases: a Codex
 coordinator cannot run beside interactive Codex or codex-factory on the
 same identity, even when its own row says twin '-'. The existing
@@ -95,12 +87,16 @@ Start with the [one-coordinator rule](../platform/documents/coordinator-rules.md
 ## 3. Order: alarms, David, urgent, then oldest
 
 Work in this order. First, alarms: every open alarm is resolved, or
-carries a plan and an ETA on its packet. Next, David's own requests.
-Then urgent work: OUTRANKS REGULAR ORDER in `boss orient`. Then
-everything else, oldest first. `boss dispatch` enforces urgent-first
-itself. It refuses a standard step while you hold ready urgent work,
-and names that work. That refusal is a refusal like any other (section
-7). Never pass `--force-standard` to get past it.
+carries a plan and an ETA on its packet: `owner`, `plan_of_action` and
+`eta_utc`, with `alarm_region` naming the station on the alarms board it
+answers for by its key, such as `gates` (`marshalling` is the one the
+board calls station waits). The board reads plans on inbound work such
+as backlog items, and on cars, gate-runs and trains, on no other kind.
+Next, David's own requests. Then urgent work: OUTRANKS REGULAR ORDER in
+`boss orient`. Then everything else, oldest first. `boss dispatch`
+enforces urgent-first itself. It refuses a standard step while you hold
+ready urgent work, and names that work. That refusal is a refusal like
+any other (section 7). Never pass `--force-standard` to get past it.
 
 ## 4. Triage receiving
 
@@ -254,7 +250,7 @@ released it on 2026-11-20. Each act goes through its own door:
 
 1. Start a seat that is not running:
    `infra/dev/dev-session.sh --boot --except conductor` starts every
-   other seat of `infra/dev/seats.tsv` that is not running, and prints
+   other published seat that is not running, and prints
    one `seat <name>:` line for each. The `--except conductor` is never
    optional. The conductor row has no twin to refuse it, so a bare
    `--boot` starts tmux `conductor`, which is a second drain whenever
@@ -275,7 +271,7 @@ released it on 2026-11-20. Each act goes through its own door:
    does (`agent_identity` in dev-session.sh): some row's `aliases` must
    hold the seat's twin address exactly, `codex@algedonic.dev` for
    codex-factory and `claude-b@algedonic.dev` for claude-b-factory. The
-   seats.tsv `actor` is not that check (codex-factory's is a row id).
+   published seat's actor is a registry ID, so also check its aliases.
    If no row's `aliases` hold it, a restart only retries the refused
    start: file it instead. A seat with a file under
    `$HOME/.config/boss/seat-off/` is one David turned off. Leave it,

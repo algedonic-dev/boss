@@ -244,7 +244,13 @@ const STEP_FIELDS: SourceFields = &[
 
 /// Reads the `event_facts` projection, not audit_log: `kind` and the
 /// subject columns are real columns there, so a filter naming them is
-/// an index scan instead of a capped sequential read.
+/// an index scan instead of a capped sequential read. The payload alone
+/// is the log's own, by the log row each fact names (design fc3b2692
+/// D2): the projection keeps no copy.
+const EVENTS: &str = "(SELECT f.audit_id, f.event_id, f.kind, f.source, f.occurred_at, \
+     f.subject_kind, f.subject_id, a.payload \
+     FROM event_facts f LEFT JOIN audit_log a ON a.id = f.audit_id) AS events";
+
 const EVENT_FIELDS: SourceFields = &[
     ("id", "audit_id", Decode::Int8),
     ("event_id", "event_id", Decode::Uuid),
@@ -260,6 +266,7 @@ const EVENT_FIELDS: SourceFields = &[
 
 /// Everything the resolver knows about one source, in one place.
 struct SourceShape {
+    /// What the row is read FROM: a table, or a named subquery.
     table: &'static str,
     fields: SourceFields,
     pushable: crate::pushdown::PushableColumns,
@@ -295,7 +302,7 @@ fn shape_of(source: ViewSource) -> SourceShape {
             newest_first: "created_at DESC",
         },
         ViewSource::Events => SourceShape {
-            table: "event_facts",
+            table: EVENTS,
             fields: EVENT_FIELDS,
             pushable: EVENT_PUSHABLE,
             owner_column: None,

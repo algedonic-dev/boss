@@ -326,6 +326,7 @@ fn executor(row: &Value) -> crate::station_claim::PullExecutor {
         model: some("/default_model"),
         model_class: some("/model_class"),
         run_agents: None,
+        repair_reviewers: Default::default(),
     }
 }
 

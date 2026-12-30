@@ -364,6 +364,10 @@ pub(crate) mod fixtures {
         pub(crate) roster: Result<Vec<Person>, String>,
         pub(crate) keys: Result<Vec<Key>, String>,
         pub(crate) workflows: Result<Vec<WorkflowFacts>, String>,
+        /// The packet the jobs API answers, for the signed-change door.
+        pub(crate) packet: Option<serde_json::Value>,
+        /// The role the registries give the person a change is about.
+        pub(crate) role: Result<Option<String>, String>,
     }
 
     #[async_trait]
@@ -376,6 +380,12 @@ pub(crate) mod fixtures {
         }
         async fn workflows(&self) -> Result<Vec<WorkflowFacts>, String> {
             self.workflows.clone()
+        }
+        async fn packet(&self, _id: uuid::Uuid) -> Result<Option<serde_json::Value>, String> {
+            Ok(self.packet.clone())
+        }
+        async fn role_of(&self, _actor: &str) -> Result<Option<String>, String> {
+            self.role.clone()
         }
     }
 
@@ -410,6 +420,8 @@ pub(crate) mod fixtures {
                          "sign_offs_required": ["platform-admin"]}]}
                 ]))
                 .unwrap_or_default()),
+                packet: None,
+                role: Ok(Some("month-closer".into())),
             }
         }
 
@@ -436,6 +448,8 @@ pub(crate) mod fixtures {
                     {"kind": "chore", "status": "active", "steps": []}
                 ]))
                 .unwrap_or_default()),
+                packet: None,
+                role: Ok(Some("month-closer".into())),
             }
         }
 
@@ -445,6 +459,8 @@ pub(crate) mod fixtures {
                 roster: Err("GET /api/people: connection refused".into()),
                 keys: Err("GET tiers: connection refused".into()),
                 workflows: Err("GET /api/workflows: connection refused".into()),
+                packet: None,
+                role: Err("GET /api/agents: connection refused".into()),
             }
         }
     }
@@ -626,6 +642,7 @@ mod tests {
             roster: Ok(vec![]),
             keys: Err("not read with no roster".into()),
             workflows: Err("not read blind".into()),
+            ..Fixed::all_dark()
         };
         let keyless = Fixed {
             keys: Ok(vec![]),

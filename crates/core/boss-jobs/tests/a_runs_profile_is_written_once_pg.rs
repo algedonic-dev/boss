@@ -104,8 +104,12 @@ async fn send(app: Router, method: &str, uri: String, body: Value) -> (StatusCod
 }
 
 async fn run<R: JobsRepository>(jobs: &R, metadata: Value) -> Job {
+    packet(jobs, "agent-run", metadata).await
+}
+
+async fn packet<R: JobsRepository>(jobs: &R, kind: &str, metadata: Value) -> Job {
     let mut job = Job::new(
-        "agent-run",
+        kind,
         Subject::new("custom", "e9f84298"),
         "analyst run: a profile written once",
         "emp-owner",
@@ -282,4 +286,115 @@ async fn in_memory_and_postgres_hold_a_runs_profile_to_its_first_value() {
     let memory = the_rules(Arc::new(InMemoryJobs::new())).await;
     let postgres = the_rules(Arc::new(PgJobs::new(db.pool.clone()))).await;
     assert_eq!(memory, postgres, "both adapters answer alike");
+}
+
+async fn source_rules<R: JobsRepository + 'static>(jobs: Arc<R>) {
+    for (key, recorded, replacement) in [
+        (
+            "packet",
+            json!("11111111-1111-4111-8111-111111111111"),
+            json!("22222222-2222-4222-8222-222222222222"),
+        ),
+        ("step", json!("build"), json!("review")),
+    ] {
+        let job = run(jobs.as_ref(), json!({key: recorded})).await;
+        let uri = format!("/api/jobs/{}", job.id);
+        let metadata_uri = format!("{uri}/metadata");
+        let before = stored(jobs.as_ref(), &job).await;
+        let before_events = events(jobs.as_ref(), &job).await;
+
+        for value in [replacement.clone(), Value::Null] {
+            let (status, answer) = send(
+                app(jobs.clone()),
+                "PATCH",
+                metadata_uri.clone(),
+                json!({key: value, "note": "must not be written"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{key}: {answer}");
+            assert_eq!(answer["refused_keys"], json!([key]), "{answer}");
+        }
+
+        let (status, answer) = send(
+            app(jobs.clone()),
+            "POST",
+            format!("{metadata_uri}/conditional"),
+            json!({
+                "contract_version": 1,
+                "idempotency_key": "00000000-0000-4000-8000-00000000d003",
+                "patch": {key: replacement},
+                "expected": {key: {"present": true, "value": recorded}},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{key}: {answer}");
+        assert_eq!(answer["refused_keys"], json!([key]), "{answer}");
+        assert_eq!(stored(jobs.as_ref(), &job).await, before);
+        assert_eq!(events(jobs.as_ref(), &job).await, before_events);
+
+        let (status, answer) = send(
+            app(jobs.clone()),
+            "PATCH",
+            metadata_uri,
+            json!({key: recorded, "note": "retained"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{key}: {answer}");
+        assert_eq!(stored(jobs.as_ref(), &job).await["note"], "retained");
+
+        let mut body = serde_json::to_value(jobs.get_job(&job.id).await.unwrap().unwrap()).unwrap();
+        body["metadata"][key] = replacement.clone();
+        let (status, answer) = send(app(jobs.clone()), "PUT", uri.clone(), body.clone()).await;
+        assert!(status.is_success(), "{key}: {status} {answer}");
+        assert_eq!(stored(jobs.as_ref(), &job).await[key], recorded);
+        body["metadata"].as_object_mut().unwrap().remove(key);
+        let (status, answer) = send(app(jobs.clone()), "PUT", uri, body).await;
+        assert!(status.is_success(), "{key}: {status} {answer}");
+        assert_eq!(stored(jobs.as_ref(), &job).await[key], recorded);
+
+        let bare = run(jobs.as_ref(), json!({})).await;
+        let (status, answer) = send(
+            app(jobs.clone()),
+            "PATCH",
+            format!("/api/jobs/{}/metadata", bare.id),
+            json!({key: recorded}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{key}: {answer}");
+        assert_eq!(stored(jobs.as_ref(), &bare).await[key], recorded);
+
+        let other = packet(jobs.as_ref(), "backlog-item", json!({key: recorded})).await;
+        let (status, answer) = send(
+            app(jobs.clone()),
+            "PATCH",
+            format!("/api/jobs/{}/metadata", other.id),
+            json!({key: replacement}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{key}: {answer}");
+        assert_eq!(stored(jobs.as_ref(), &other).await[key], replacement);
+        let mut body =
+            serde_json::to_value(jobs.get_job(&other.id).await.unwrap().unwrap()).unwrap();
+        body["metadata"][key] = recorded.clone();
+        let (status, answer) = send(
+            app(jobs.clone()),
+            "PUT",
+            format!("/api/jobs/{}", other.id),
+            body,
+        )
+        .await;
+        assert!(status.is_success(), "{key}: {status} {answer}");
+        assert_eq!(stored(jobs.as_ref(), &other).await[key], recorded);
+    }
+}
+
+#[tokio::test]
+async fn memory_holds_a_runs_packet_and_step_to_their_first_values() {
+    source_rules(Arc::new(InMemoryJobs::new())).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_holds_a_runs_packet_and_step_to_their_first_values() {
+    let db = TestDb::new().await;
+    source_rules(Arc::new(PgJobs::new(db.pool.clone()))).await;
 }

@@ -154,18 +154,8 @@ async fn gate_supervision<R: JobsRepository + 'static, B: EventBus + 'static>(
         unread["last_successful"] = serde_json::json!({"state":"unknown","reason":"cadence history is unreadable or withheld"});
         return unread;
     };
-    let mut latest = Vec::new();
-    let mut latest_readable = true;
-    for rule in rules
-        .iter()
-        .filter(|r| crate::gate_queue_observation::participates(&r.verb))
-    {
-        match repo.last_firing(&rule.name).await {
-            Ok(Some(row)) => latest.push((rule.name.clone(), row)),
-            Ok(None) => {}
-            Err(_) => latest_readable = false,
-        }
-    }
+    let (latest, latest_readable) =
+        crate::gate_queue_observation::latest(repo.as_ref(), rules).await;
     let mut supervision =
         crate::gate_queue_observation::project(rules, &latest, latest_readable, Some(now));
     let history = crate::gate_queue_observation::history(repo.as_ref(), rules, now, 50, 20).await;
@@ -247,6 +237,338 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     firings: Firings,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<YardRead, Response> {
+    let mut lap = Lap::start();
+    // TWO LANES SIDE BY SIDE (backlog aad6c5db): one after another these
+    // reads were most of a 1.7 s answer on 2026-12-28. Only the held runs
+    // need another read's answer, the cars', and those two are more than
+    // half of the time, so one lane reads them and the other everything
+    // that needs neither. A third lane would wait on the first and answer
+    // no sooner. Each lane attaches the steps of the gate-runs it read:
+    // done after both lanes, that was 0.2 to 1.1 s more on 2026-12-29.
+    // Each lane has one statement out at a time, save the two
+    // board firings, so a pass holds three of the pool's connections at
+    // most, fewer than the four its caller's supervision reading takes.
+    //
+    // `join!` and not spawned tasks: a caller who goes away drops this
+    // future and both lanes with it. And both are waited for: a read that
+    // failed is answered in the order below, the one these reads always
+    // had, never by whichever lane was first to fail.
+    let (cars_lane, rest_lane) = tokio::join!(
+        read_cars_and_held_runs(state, &scope),
+        read_beside_the_cars(state, user, &scope, firings, now),
+    );
+    let RestLane {
+        open_trains,
+        closed_trains,
+        dock_read,
+        dock_reading,
+        cadence:
+            CadenceRead {
+                rules,
+                cadence_reading,
+                last_firing,
+                depth_firing,
+                clock_firing,
+                last_board_reading,
+                policy,
+                gate_bays,
+            },
+        gate_runs,
+        gate_runs_truncated,
+        arrived_trains,
+        converges,
+        lap: rest_lap,
+    } = rest_lane?;
+    let CarsLane {
+        cars,
+        car_branches,
+        settled_car_branches,
+        held_ids,
+        held_runs,
+        lap: cars_lap,
+    } = cars_lane?;
+    // The recency page first, so `held_greens`' first-seen-wins de-dup
+    // keeps the order the page already had; a held run the page holds
+    // already is not drawn twice.
+    let mut gate_runs = gate_runs?;
+    let mut seen: std::collections::HashSet<_> = gate_runs.iter().map(|(job, _)| job.id).collect();
+    let held_runs = match held_runs {
+        // Every one of them was read with its steps by the other lane, so
+        // what failed is nothing this answer needs (backlog e9342314).
+        Err(_) if held_ids.iter().all(|id| seen.contains(id)) => Vec::new(),
+        read => read.map_err(steps_unread)?,
+    };
+    gate_runs.extend(held_runs.into_iter().filter(|(job, _)| seen.insert(job.id)));
+    lap.take_lanes([cars_lap, rest_lap]);
+
+    // The items the garage's reds were built for (backlog 730c3985): a
+    // red whose item has closed is settled by that close and drawn apart
+    // (`yard::garage_and_settled`). One batch read, and every row judged
+    // with this caller's scope, since a by-id read is not scoped. A read
+    // that fails settles nothing — every red stays rework, which is what
+    // the garage said before it read items at all — and says so in the
+    // log rather than hiding a red on a guess.
+    let red_items = {
+        let ids: Vec<boss_core::job::JobId> =
+            yard::garage_item_ids(&gate_runs, &settled_car_branches)
+                .iter()
+                .filter_map(|id| uuid::Uuid::parse_str(id).ok())
+                .map(boss_core::job::JobId::from_uuid)
+                .collect();
+        if ids.is_empty() {
+            Vec::new()
+        } else {
+            match state.jobs.get_jobs(&ids).await {
+                Ok(items) => items.into_iter().filter(|j| scope.admits(j)).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "yard: the garage reds' items could not be read");
+                    Vec::new()
+                }
+            }
+        }
+    };
+    lap.mark("red_items");
+
+    let mut gate_acceptances = Vec::new();
+    for (job, submission) in acceptances_read(&gate_runs) {
+        if let Ok(Some(receipt)) = state
+            .jobs
+            .conditional_job_metadata_receipt(&job, &submission.submitted_by, submission.command)
+            .await
+        {
+            gate_acceptances.push(receipt);
+        }
+    }
+    lap.mark("acceptances");
+
+    // Every read that can fail QUIETLY states whether it answered: the
+    // dock from the `Option` `dock_cars` already returns, the cadence
+    // rows from theirs, the firing from its own `Result`. The trains and
+    // the gate-runs are not here because a train read failing returns
+    // 500 rather than an empty board (above) — the posture this seam
+    // exists to extend to the rest.
+    let mut status = yard::build_status_for(
+        yard::YardInputs {
+            open_trains: &open_trains,
+            closed_trains: &closed_trains,
+            dock_cars: dock_read
+                .as_ref()
+                .map_or(&[], |dock| dock.members.as_slice()),
+            rules: &rules,
+            board_firings: yard::BoardFirings {
+                depth: depth_firing.as_ref(),
+                clock: clock_firing.as_ref(),
+            },
+            policy: policy.as_ref(),
+            gate_bays,
+            gate_runs: &gate_runs,
+            gate_acceptances: &gate_acceptances,
+            car_branches: &car_branches,
+            settled_car_branches: &settled_car_branches,
+            red_items: &red_items,
+            arrived_trains: &arrived_trains,
+            now: Some(now),
+            cars: &cars,
+            converges: &converges,
+        },
+        dock_reading,
+        yard::BoardingReadings {
+            cadence: cadence_reading,
+            last_board: last_board_reading,
+        },
+    );
+    if let Some(dock) = dock_read {
+        status.release_phase = dock.release_phase;
+    }
+    lap.mark("build");
+    // The VERB the heartbeat rule runs (`reconcile`), read from its row.
+    // This used to pass the rule's NAME, so `last_verb` said
+    // `train-reconcile` — a label that was not the fact it named.
+    let heartbeat_rule = rules.iter().find(|r| r.name == HEARTBEAT_RULE);
+    let heartbeat_minutes = heartbeat_rule.and_then(|r| r.every_minutes).map(i64::from);
+    let health = match firings {
+        Firings::Read => yard::conductor_health(
+            last_firing.as_ref().map(|f| f.fired_at),
+            heartbeat_rule.map(|r| r.verb.as_str()),
+            last_firing.as_ref().and_then(|f| f.rc),
+            heartbeat_minutes,
+            Some(now),
+        ),
+        Firings::Withheld => yard::conductor_withheld(heartbeat_minutes),
+    };
+    Ok(YardRead {
+        status,
+        dock_reading,
+        health,
+        gate_runs_truncated,
+        open_trains,
+        rules,
+        cadence_reading,
+        lap,
+    })
+}
+
+/// The conductor's heartbeat rule, whose last firing is its liveness.
+const HEARTBEAT_RULE: &str = "train-reconcile";
+
+fn gate_run(scope: &crate::port::JobScope, metadata_has: Option<&str>) -> JobFilter {
+    JobFilter {
+        kind: Some("gate-run".to_string()),
+        metadata_has: metadata_has.map(str::to_string),
+        scope: scope.clone(),
+        ..Default::default()
+    }
+}
+
+/// A failed steps read FAILS the request, as it does for the trains and for
+/// the same reason: a gate-run's steps ARE its verdict. Read as empty, a
+/// green run had no green, and its stranded car fell out of the stranded
+/// lane with a 200 (backlog f6c97006).
+fn steps_unread(e: crate::JobsError) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("yard: gate-run step batch could not be read: {e}"),
+    )
+        .into_response()
+}
+
+/// What [`read_yard`]'s first lane read: the cars, and the held runs that
+/// are asked for by the cars' branches.
+struct CarsLane {
+    cars: Vec<Job>,
+    car_branches: Vec<String>,
+    settled_car_branches: Vec<String>,
+    /// Every held run found, whether or not its steps were read.
+    held_ids: Vec<boss_core::job::JobId>,
+    /// With their steps, and handed on unjudged: a failed read of the other
+    /// lane's gate-runs is answered before this one.
+    held_runs: Result<Vec<(Job, Vec<Step>)>, crate::JobsError>,
+    lap: Lap,
+}
+
+async fn read_cars_and_held_runs<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    scope: &crate::port::JobScope,
+) -> Result<CarsLane, Response> {
+    let mut lap = Lap::start();
+    // Every scoped car, including closed ones: absence from this set
+    // means a gate never became a car, not that its car fell out of a
+    // recency window. The former 400-row read called nine merged cars
+    // stranded once their rows aged past it (d59c4a37). A failed page
+    // cannot prove absence, so it refuses the request like train reads.
+    // The dock's membership still comes from its station queue below.
+    // Of each car's metadata it asks for the three keys the yard reads
+    // (backlog aad6c5db): whole, these were 136 MB on 2026-12-27.
+    let cars = {
+        let filter = JobFilter {
+            kind: Some("ship-a-change".to_string()),
+            scope: scope.clone(),
+            ..Default::default()
+        };
+        crate::list_every::list_every_keeping(
+            state.jobs.as_ref(),
+            &filter,
+            Some(&yard::CAR_KEYS),
+            MAX_LIMIT,
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?
+    };
+    let branch_of = |c: &Job| {
+        c.metadata
+            .get("branch")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let car_branches: Vec<String> = cars.iter().filter_map(branch_of).collect();
+    // Branches no car awaits: a closed car's own, and every name a car
+    // was re-railed off (its `rerail_origins`). The garage and limbo drop
+    // these: work that settled or moved is not work awaiting rework, and
+    // its last gate-run under that branch name stays red forever. Derived
+    // from the read we already did rather than a second query.
+    let settled_car_branches: Vec<String> = yard::settled_car_branches(&cars);
+    lap.mark("cars");
+
+    // EVERY held run, through the one paged-read door, and a page that
+    // fails fails the yard (backlog 4e918604). This read used to turn at
+    // most five pages of 400 and then warn and go on with what it held:
+    // measured 2026-10-19, 2214 held runs on record, the warning fired
+    // once per map read, and every region, border and the mover judged
+    // held runs from 2000 of them — and a failed page was a `break` that
+    // answered 200 from the rows already read. A read that cannot finish
+    // is not an empty one. Reading all of it costs fewer queries than
+    // the five 400-row pages did (three of 1000 for 2358 holds on
+    // 2026-10-20); the set's growth is the retire door's to bound
+    // (1fb357f4), not a cap's to hide.
+    //
+    // It asks for the runs still owed, not for the whole history (backlog
+    // aad6c5db). Every run ever gated on hold keeps the key, so on
+    // 2026-12-27 this was six pages, 5909 rows of about 17 KB, to keep 182.
+    // The query leaves out only what a row settles by itself
+    // (`yard::unawaited_on_its_row`), and the two whole rules below still
+    // judge every row it returns, so the kept set is the one they name.
+    //
+    // A TRAIN's own gate-run carries a hold too (128b5496) and is excluded
+    // from every lane this set feeds, so its steps are not fetched: measured
+    // 2026-09-15, 43 of the 44 held runs on record were train gates. Nor are
+    // those of a run whose car settled (`yard::awaits_nothing`).
+    let claimed = car_branches.iter().map(String::as_str).collect();
+    let settled = settled_car_branches.iter().map(String::as_str).collect();
+    let held = JobFilter {
+        unawaited_gate_runs: Some(yard::spent_branches(&claimed, &settled)),
+        ..gate_run(scope, Some("hold"))
+    };
+    let mut held_runs = crate::list_every::list_every(state.jobs.as_ref(), &held, MAX_LIMIT)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("yard: the held gate-run read could not finish: {e}"),
+            )
+                .into_response()
+        })?;
+    held_runs.retain(|j| {
+        !crate::stranded::is_train_gate(&j.metadata) && !yard::awaits_nothing(j, &claimed, &settled)
+    });
+    lap.mark("held_runs");
+    let held_ids = held_runs.iter().map(|run| run.id).collect();
+    let held_runs = rows_with_steps(state.jobs.as_ref(), held_runs).await;
+    lap.mark("held_run_steps");
+    Ok(CarsLane {
+        cars,
+        car_branches,
+        settled_car_branches,
+        held_ids,
+        held_runs,
+        lap,
+    })
+}
+
+/// What [`read_yard`]'s other lane read: everything that needs no car.
+struct RestLane {
+    open_trains: Vec<(Job, Vec<Step>)>,
+    closed_trains: Vec<(Job, Vec<Step>)>,
+    dock_read: Option<DockRead>,
+    dock_reading: yard::Reading,
+    cadence: CadenceRead,
+    /// The recent runs, then the open ones, each once and with its steps.
+    /// Handed on unjudged: a failed read of the cars or of the held runs
+    /// is answered before this one.
+    gate_runs: Result<Vec<(Job, Vec<Step>)>, Response>,
+    gate_runs_truncated: bool,
+    arrived_trains: Vec<Job>,
+    converges: Vec<(Job, Vec<Step>)>,
+    lap: Lap,
+}
+
+/// Fails only on the trains, the first read whose failure is answered.
+async fn read_beside_the_cars<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+    scope: &crate::port::JobScope,
+    firings: Firings,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<RestLane, Response> {
     let mut lap = Lap::start();
     // Trains: two reads, because one cannot hold both. The in-flight
     // trains are read whole — `status=open`, a handful at most — and the
@@ -344,38 +666,6 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     let closed_trains: Vec<_> = recent_rows.into_iter().map(attach).collect();
     lap.mark("trains");
 
-    // Every scoped car, including closed ones: absence from this set
-    // means a gate never became a car, not that its car fell out of a
-    // recency window. The former 400-row read called nine merged cars
-    // stranded once their rows aged past it (d59c4a37). A failed page
-    // cannot prove absence, so it refuses the request like train reads.
-    // The dock's membership still comes from its station queue below.
-    let cars = {
-        let filter = JobFilter {
-            kind: Some("ship-a-change".to_string()),
-            scope: scope.clone(),
-            ..Default::default()
-        };
-        crate::list_every::list_every(state.jobs.as_ref(), &filter, MAX_LIMIT)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?
-    };
-    let branch_of = |c: &Job| {
-        c.metadata
-            .get("branch")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    };
-    let car_branches: Vec<String> = cars.iter().filter_map(branch_of).collect();
-    // Branches no car awaits: a closed car's own, and every name a car
-    // was re-railed off (its `rerail_origins`). The garage and limbo drop
-    // these: work that settled or moved is not work awaiting rework, and
-    // its last gate-run under that branch name stays red forever. Derived
-    // from the read we already did rather than a second query.
-    let settled_car_branches: Vec<String> = yard::settled_car_branches(&cars);
-
-    lap.mark("cars");
-
     // The dock, via the station registry — the one authoritative path,
     // the same one the departure board uses. `None` when the row cannot
     // be read: the dock is then UNREAD, which the payload says rather
@@ -389,7 +679,129 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // 2cb91534). One value cannot disagree with itself (CLAUDE.md §9a).
     let dock_reading = yard::Reading::of(&dock_read);
     lap.mark("dock");
+    let cadence = read_cadence(state, firings).await;
+    lap.mark("cadence");
 
+    // The stranded cross-ref: recent gate-runs (open and closed), each
+    // with its steps so the green verdict can be read.
+    //
+    // TWO READS, because one cannot hold both. The recency read is the
+    // newest GATE_RUN_WINDOW runs — the slots, the garage, limbo and the
+    // stranded lane are about what gated lately. A HELD green is not: it
+    // is the one state that exists to be SEEN until a person releases
+    // it, and it stays exactly as long as the hold does. On 2026-09-15
+    // the dev-pod car (gate-run 3164b0d5, green on `--hold` since 17:56Z
+    // the day before) had 80 gate-runs open behind it, fell out of the
+    // window, and the lane said none held (backlog 2fa96d34). A limit is
+    // not a filter: the held read narrows on the hold itself
+    // (`metadata_has = "hold"`, the `metadata ? $n` shape) and is merged
+    // in by id, so a held green is named whatever gated after it. The
+    // `total` of the recency read rides the payload as
+    // `gate_runs_truncated`, so the page can say the recency lanes were
+    // cut rather than let an empty stranded lane read as a fact.
+    let (recent_runs, gate_runs_total) = state
+        .jobs
+        .list_jobs(&gate_run(scope, None), GATE_RUN_WINDOW, 0)
+        .await
+        .unwrap_or_default();
+    let gate_runs_truncated = gate_runs_total > GATE_RUN_WINDOW;
+    // Resident requests do not expire with a client heartbeat or recency window.
+    let open_runs = crate::list_every::list_every(
+        state.jobs.as_ref(),
+        &JobFilter {
+            status: Some(JobStatus::Open),
+            ..gate_run(scope, None)
+        },
+        MAX_LIMIT,
+    )
+    .await;
+    lap.mark("gate_run_lists");
+    let gate_runs = match open_runs {
+        Ok(open_runs) => {
+            let mut seen = std::collections::HashSet::new();
+            let rows = recent_runs
+                .into_iter()
+                .chain(open_runs)
+                .filter(|job| seen.insert(job.id))
+                .collect();
+            rows_with_steps(state.jobs.as_ref(), rows)
+                .await
+                .map_err(steps_unread)
+        }
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+    };
+    lap.mark("gate_run_steps");
+    // The arrived population the in-flight ETA is measured against — a
+    // read of its OWN, narrowed in SQL on `metadata.outcome`.
+    //
+    // WHY IT CANNOT REUSE `closed_trains`. A board the consist check
+    // refuses still opens a pr-train Job and cancels it, so the recent
+    // tail is almost entirely zero-length cancellations: measured
+    // 2026-09-10, 696 of 1,014 pr-trains are `cancelled`, and of the 40
+    // most recent exactly ONE had arrived. Reaching 10 measurable
+    // arrivals from the newest end takes a window 583 trains deep, so no
+    // recency window a page can afford holds enough of them — the filter
+    // has to be in the query, which is the same lesson `closed_since`
+    // carries in its own doc comment on `JobFilter`. No steps are
+    // fetched: every timing the estimate needs is in the Job's metadata,
+    // so this costs one list read and no N+1.
+    let arrived_trains = {
+        let filter = JobFilter {
+            kind: Some("pr-train".to_string()),
+            metadata_contains: Some(serde_json::json!({ "outcome": "arrived" })),
+            scope: scope.clone(),
+            ..Default::default()
+        };
+        state
+            .jobs
+            .list_jobs(&filter, yard::TRAIN_WINDOW, 0)
+            .await
+            .map(|(rows, _)| rows)
+            .unwrap_or_default()
+    };
+
+    // The converge packets each siding's landing is read from (design
+    // c6bd173e, car 3; `crate::landing`): the newest CONVERGE_WINDOW of
+    // the cluster converge and of each host converge, WITH their steps
+    // — the evidence (`build_head`, `unchanged`, `converge_sha`) is on
+    // the `run` step, which is why the web's converge card fetches these
+    // packets with steps too. A read that fails leaves the window empty,
+    // and every row it would have decided says `unread` rather than
+    // "converging" (a limit is not a filter, and an empty read is not a
+    // reading of "not yet"). See [`converge_window`] for why the window
+    // is read whole or not at all.
+    let converges = converge_window(state, scope).await.unwrap_or_default();
+    lap.mark("arrived_and_converges");
+    Ok(RestLane {
+        open_trains,
+        closed_trains,
+        dock_read,
+        dock_reading,
+        cadence,
+        gate_runs,
+        gate_runs_truncated,
+        arrived_trains,
+        converges,
+        lap,
+    })
+}
+
+/// The cadence rows, their firings, the delivery policy and the gate bays.
+struct CadenceRead {
+    rules: Vec<crate::cadence::CadenceRuleRow>,
+    cadence_reading: yard::Reading,
+    last_firing: Option<crate::cadence::LastFiring>,
+    depth_firing: Option<crate::cadence::LastFiring>,
+    clock_firing: Option<crate::cadence::LastFiring>,
+    last_board_reading: yard::Reading,
+    policy: Option<crate::delivery::DeliveryPolicyRow>,
+    gate_bays: Option<i32>,
+}
+
+async fn read_cadence<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &JobsApiState<R, B>,
+    firings: Firings,
+) -> CadenceRead {
     // The cadence rows and the delivery policy — read straight from the
     // repositories this process holds. A read failure degrades to
     // "unknown cadence / no policy" rather than failing the whole yard:
@@ -421,13 +833,10 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
     // ([`Firings::Withheld`]) — so nothing derived from it can reach that
     // caller either, `silent_for_minutes` (the instant, beside `now`)
     // among them.
-    const HEARTBEAT_RULE: &str = "train-reconcile";
     let last_firing = match (state.cadence.as_ref(), firings) {
         (Some(repo), Firings::Read) => repo.last_firing(HEARTBEAT_RULE).await.ok().flatten(),
         _ => None,
     };
-    let heartbeat_rule = rules.iter().find(|r| r.name == HEARTBEAT_RULE);
-    let heartbeat_minutes = heartbeat_rule.and_then(|r| r.every_minutes).map(i64::from);
     // The board rules' last firings — the depth rule's, which the
     // cooldown hold is read from, and the clock rule's, so the last board
     // is the newest of ANY rule that departs a train. Read the way the
@@ -489,229 +898,16 @@ pub(super) async fn read_yard<R: JobsRepository + 'static, B: EventBus + 'static
             .and_then(|row| row.bays),
         None => None,
     };
-
-    lap.mark("cadence");
-
-    // The stranded cross-ref: recent gate-runs (open and closed), each
-    // with its steps so the green verdict can be read.
-    //
-    // TWO READS, because one cannot hold both. The recency read is the
-    // newest GATE_RUN_WINDOW runs — the slots, the garage, limbo and the
-    // stranded lane are about what gated lately. A HELD green is not: it
-    // is the one state that exists to be SEEN until a person releases
-    // it, and it stays exactly as long as the hold does. On 2026-09-15
-    // the dev-pod car (gate-run 3164b0d5, green on `--hold` since 17:56Z
-    // the day before) had 80 gate-runs open behind it, fell out of the
-    // window, and the lane said none held (backlog 2fa96d34). A limit is
-    // not a filter: the held read narrows on the hold itself
-    // (`metadata_has = "hold"`, the `metadata ? $n` shape) and is merged
-    // in by id, so a held green is named whatever gated after it. The
-    // `total` of the recency read rides the payload as
-    // `gate_runs_truncated`, so the page can say the recency lanes were
-    // cut rather than let an empty stranded lane read as a fact.
-    let gate_run = |metadata_has: Option<&str>| JobFilter {
-        kind: Some("gate-run".to_string()),
-        metadata_has: metadata_has.map(str::to_string),
-        scope: scope.clone(),
-        ..Default::default()
-    };
-    let (recent_runs, gate_runs_total) = state
-        .jobs
-        .list_jobs(&gate_run(None), GATE_RUN_WINDOW, 0)
-        .await
-        .unwrap_or_default();
-    let gate_runs_truncated = gate_runs_total > GATE_RUN_WINDOW;
-    // EVERY held run, through the one paged-read door, and a page that
-    // fails fails the yard (backlog 4e918604). This read used to turn at
-    // most five pages of 400 and then warn and go on with what it held:
-    // measured 2026-10-19, 2214 held runs on record, the warning fired
-    // once per map read, and every region, border and the mover judged
-    // held runs from 2000 of them — and a failed page was a `break` that
-    // answered 200 from the rows already read. A read that cannot finish
-    // is not an empty one. Reading all of it costs fewer queries than
-    // the five 400-row pages did (three of 1000 for 2358 holds on
-    // 2026-10-20); the set's growth is the retire door's to bound
-    // (1fb357f4), not a cap's to hide.
-    let held_runs =
-        crate::list_every::list_every(state.jobs.as_ref(), &gate_run(Some("hold")), MAX_LIMIT)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("yard: the held gate-run read could not finish: {e}"),
-                )
-                    .into_response()
-            })?;
-    lap.mark("held_runs");
-    // Resident requests do not expire with a client heartbeat or recency window.
-    let open_runs = crate::list_every::list_every(
-        state.jobs.as_ref(),
-        &JobFilter {
-            status: Some(JobStatus::Open),
-            ..gate_run(None)
-        },
-        MAX_LIMIT,
-    )
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    let claimed = car_branches.iter().map(String::as_str).collect();
-    let settled = settled_car_branches.iter().map(String::as_str).collect();
-    let gate_runs = {
-        let mut rows: Vec<boss_core::job::Job> =
-            Vec::with_capacity(recent_runs.len() + held_runs.len());
-        // The recency page first, so `held_greens`' first-seen-wins
-        // de-dup keeps the order the page already had; a held run the
-        // page holds already is not read twice. A TRAIN's own gate-run
-        // carries a hold too (128b5496) and is excluded from every lane
-        // this set feeds, so its steps are not fetched: measured
-        // 2026-09-15, 43 of the 44 held runs on record were train gates.
-        // Nor are those of a run whose car settled (`yard::awaits_nothing`).
-        for job in recent_runs.into_iter().chain(open_runs).chain(
-            held_runs
-                .into_iter()
-                .filter(|j| !crate::stranded::is_train_gate(&j.metadata))
-                .filter(|j| !yard::awaits_nothing(j, &claimed, &settled)),
-        ) {
-            if rows.iter().any(|seen| seen.id == job.id) {
-                continue;
-            }
-            // A failed steps read FAILS the request, as it does for the
-            // trains above and for the same reason: a gate-run's steps
-            // ARE its verdict. Read as empty, a green run had no green,
-            // and its stranded car fell out of the stranded lane with a
-            // 200 (backlog f6c97006).
-            rows.push(job);
-        }
-        // Preserve the selected first-seen population and its ordering,
-        // without paying a database round trip for each retained run.
-        rows_with_steps(state.jobs.as_ref(), rows)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("yard: gate-run step batch could not be read: {e}"),
-                )
-                    .into_response()
-            })?
-    };
-
-    lap.mark("gate_runs");
-
-    // The arrived population the in-flight ETA is measured against — a
-    // read of its OWN, narrowed in SQL on `metadata.outcome`.
-    //
-    // WHY IT CANNOT REUSE `closed_trains`. A board the consist check
-    // refuses still opens a pr-train Job and cancels it, so the recent
-    // tail is almost entirely zero-length cancellations: measured
-    // 2026-09-10, 696 of 1,014 pr-trains are `cancelled`, and of the 40
-    // most recent exactly ONE had arrived. Reaching 10 measurable
-    // arrivals from the newest end takes a window 583 trains deep, so no
-    // recency window a page can afford holds enough of them — the filter
-    // has to be in the query, which is the same lesson `closed_since`
-    // carries in its own doc comment on `JobFilter`. No steps are
-    // fetched: every timing the estimate needs is in the Job's metadata,
-    // so this costs one list read and no N+1.
-    let arrived_trains = {
-        let filter = JobFilter {
-            kind: Some("pr-train".to_string()),
-            metadata_contains: Some(serde_json::json!({ "outcome": "arrived" })),
-            scope: scope.clone(),
-            ..Default::default()
-        };
-        state
-            .jobs
-            .list_jobs(&filter, yard::TRAIN_WINDOW, 0)
-            .await
-            .map(|(rows, _)| rows)
-            .unwrap_or_default()
-    };
-
-    // The converge packets each siding's landing is read from (design
-    // c6bd173e, car 3; `crate::landing`): the newest CONVERGE_WINDOW of
-    // the cluster converge and of each host converge, WITH their steps
-    // — the evidence (`build_head`, `unchanged`, `converge_sha`) is on
-    // the `run` step, which is why the web's converge card fetches these
-    // packets with steps too. A read that fails leaves the window empty,
-    // and every row it would have decided says `unread` rather than
-    // "converging" (a limit is not a filter, and an empty read is not a
-    // reading of "not yet"). See [`converge_window`] for why the window
-    // is read whole or not at all.
-    let converges = converge_window(state, &scope).await.unwrap_or_default();
-    lap.mark("arrived_and_converges");
-    let mut gate_acceptances = Vec::new();
-    for (job, submission) in acceptances_read(&gate_runs) {
-        if let Ok(Some(receipt)) = state
-            .jobs
-            .conditional_job_metadata_receipt(&job, &submission.submitted_by, submission.command)
-            .await
-        {
-            gate_acceptances.push(receipt);
-        }
-    }
-    lap.mark("acceptances");
-
-    // Every read that can fail QUIETLY states whether it answered: the
-    // dock from the `Option` `dock_cars` already returns, the cadence
-    // rows from theirs, the firing from its own `Result`. The trains and
-    // the gate-runs are not here because a train read failing returns
-    // 500 rather than an empty board (above) — the posture this seam
-    // exists to extend to the rest.
-    let mut status = yard::build_status_for(
-        yard::YardInputs {
-            open_trains: &open_trains,
-            closed_trains: &closed_trains,
-            dock_cars: dock_read
-                .as_ref()
-                .map_or(&[], |dock| dock.members.as_slice()),
-            rules: &rules,
-            board_firings: yard::BoardFirings {
-                depth: depth_firing.as_ref(),
-                clock: clock_firing.as_ref(),
-            },
-            policy: policy.as_ref(),
-            gate_bays,
-            gate_runs: &gate_runs,
-            gate_acceptances: &gate_acceptances,
-            car_branches: &car_branches,
-            settled_car_branches: &settled_car_branches,
-            arrived_trains: &arrived_trains,
-            now: Some(now),
-            cars: &cars,
-            converges: &converges,
-        },
-        dock_reading,
-        yard::BoardingReadings {
-            cadence: cadence_reading,
-            last_board: last_board_reading,
-        },
-    );
-    if let Some(dock) = dock_read {
-        status.release_phase = dock.release_phase;
-    }
-    lap.mark("build");
-    // The VERB the heartbeat rule runs (`reconcile`), read from its row.
-    // This used to pass the rule's NAME, so `last_verb` said
-    // `train-reconcile` — a label that was not the fact it named.
-    let health = match firings {
-        Firings::Read => yard::conductor_health(
-            last_firing.as_ref().map(|f| f.fired_at),
-            heartbeat_rule.map(|r| r.verb.as_str()),
-            last_firing.as_ref().and_then(|f| f.rc),
-            heartbeat_minutes,
-            Some(now),
-        ),
-        Firings::Withheld => yard::conductor_withheld(heartbeat_minutes),
-    };
-    Ok(YardRead {
-        status,
-        dock_reading,
-        health,
-        gate_runs_truncated,
-        open_trains,
+    CadenceRead {
         rules,
         cadence_reading,
-        lap,
-    })
+        last_firing,
+        depth_firing,
+        clock_firing,
+        last_board_reading,
+        policy,
+        gate_bays,
+    }
 }
 
 /// The gate-runs whose acceptance receipt this pass reads: the OPEN ones

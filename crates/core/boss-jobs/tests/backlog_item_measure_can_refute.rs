@@ -40,6 +40,8 @@ use boss_testing::RecordingEventBus;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use super::backlog_item_build_waits_for_its_cars_proof::park_proven_car_for_item;
+
 struct AdminRoster;
 
 #[async_trait]
@@ -68,6 +70,10 @@ fn admin_header() -> String {
 }
 
 fn app() -> axum::Router {
+    app_with_jobs().0
+}
+
+fn app_with_jobs() -> (axum::Router, Arc<InMemoryJobs>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     for spec in seedable_platform_workflows() {
         kinds.seed(spec).expect("seed platform kind");
@@ -96,14 +102,14 @@ fn app() -> axum::Router {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
         roster: Some(Arc::new(AdminRoster)),
         ..JobsApiState::minimal(
-            jobs,
+            jobs.clone(),
             bus,
             DomainPublisher::new(bus_dyn, "jobs"),
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
     };
-    router(state)
+    (router(state), jobs)
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -363,10 +369,12 @@ async fn a_measurement_with_no_disposition_still_closes_the_item() {
     .await;
     let after = read(&app, &job_id).await;
 
+    // Pending, not skipped, since design 236e5c94: each also reads
+    // `rebuild`, behind the one step that waits on a key of the packet.
     for slug in ["stale", "duplicate", "declined"] {
         assert_eq!(
             status_of(&after, slug),
-            "skipped",
+            "pending",
             "a measurement with no disposition withdraws nothing — `{slug}` is `{}`",
             status_of(&after, slug)
         );
@@ -422,7 +430,7 @@ async fn routing_to_measure_keeps_the_build_and_design_routes_alive() {
 /// `completed` exactly as a triage-routed build does.
 #[tokio::test]
 async fn a_confirming_measurement_routed_to_build_opens_the_build() {
-    let app = app();
+    let (app, jobs) = app_with_jobs();
     let (job_id, after) = routed_to_measure(&app).await;
 
     complete(
@@ -463,6 +471,7 @@ async fn a_confirming_measurement_routed_to_build_opens_the_build() {
         );
     }
 
+    park_proven_car_for_item(&jobs, &job_id).await;
     complete(&app, &job_id, &after, "build", serde_json::json!({})).await;
     let after = read(&app, &job_id).await;
     let done = if actionable(&after, "closed") {

@@ -115,7 +115,7 @@ seat_alarm_open() {
     --arg reset "$reset_at" --argjson code "$code" --argjson turn "$turn" \
     --argjson failures "$seat_alarm_failures" --argjson orders "$orders" \
     --argjson work "$work" --argjson role "$role" '
-    {kind:"factory-seat-alarm", status:"open", priority:"urgent", tags:[],
+    {kind:"factory-seat-alarm", status:"open", priority:"critical", tags:[],
      title:("Factory seat " + $seat + " needs attention: " + $reason),
      subject:{subject_kind:"custom",id:$subject},owner_id:"",
      metadata:{seat:$seat,actor:$actor,cause:$cause,reason:$reason,exit_code:$code,

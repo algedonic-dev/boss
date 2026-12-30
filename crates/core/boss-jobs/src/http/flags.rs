@@ -174,7 +174,8 @@ pub(super) async fn post_job_flag<R: JobsRepository + 'static, B: EventBus + 'st
 /// `POST /api/jobs/{id}/flags/{flag}/answer` — the person answers a flag
 /// (design 59728673 car 3, D6). Body `{kind: approve|choose|reply,
 /// text?}`; 200 with `{job_id, decision_key, decision, flag,
-/// event_published}`.
+/// event_published, event_staged}`. The event is staged for the relay;
+/// this request does not wait for publication.
 ///
 /// A PERSON'S DOOR. The caller must be a person by the one test the
 /// human-only steps and file-an-ops-request use
@@ -191,7 +192,7 @@ pub(super) async fn post_job_flag<R: JobsRepository + 'static, B: EventBus + 'st
 /// raise door asks. The flags list and the decision key are written in
 /// one merge under a compare-and-set on the row judged, retried like the
 /// raise; the job's steps are never read or written. `jobs.flag.cleared`
-/// is published after the write lands.
+/// is staged with the answer so relay delivery can outlive this request.
 pub(super) async fn post_flag_answer<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     Path((id, flag_id)): Path<(String, String)>,
@@ -255,30 +256,35 @@ pub(super) async fn post_flag_answer<R: JobsRepository + 'static, B: EventBus + 
                     return refuse(code, body);
                 }
             };
+        let cleared = stamp.event(
+            flags::CLEARED,
+            serde_json::json!({
+                "job_id": job_id.to_string(),
+                "flag_id": flag_id,
+                "decision_key": answered.key,
+                "decision": answered.decision,
+            }),
+        );
         match state
             .jobs
-            .merge_job_metadata_at(&job_id, &answered.patch, Some(&job), &stamp)
+            .merge_job_metadata_with_event_at(
+                &job_id,
+                &answered.patch,
+                Some(&job),
+                None,
+                &stamp,
+                Some(&cleared),
+            )
             .await
         {
             Ok(_) => {
-                let published = state
-                    .publisher
-                    .publish(stamp.event(
-                        flags::CLEARED,
-                        serde_json::json!({
-                            "job_id": job_id.to_string(),
-                            "flag_id": flag_id,
-                            "decision_key": answered.key,
-                            "decision": answered.decision,
-                        }),
-                    ))
-                    .await;
                 return Json(serde_json::json!({
                     "job_id": job_id.to_string(),
                     "decision_key": answered.key,
                     "decision": answered.decision,
                     "flag": answered.flag,
-                    "event_published": published,
+                    "event_published": false,
+                    "event_staged": true,
                 }))
                 .into_response();
             }

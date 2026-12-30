@@ -49,11 +49,13 @@
 # decided — one `parent` edit. The retired department label is removed
 # with its floor reader (backlog aa82eb11).
 # Version 9 (backlog 928a69ea): the lens names the Design station.
+# Version 10 (backlog 1f646ac3 and 8e2d8f18): show the separate
+# decision-record view alongside reviewed designs.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "design-review"
-version = 9
+version = 10
 id = "202dc00d-c5a7-4cde-81f5-d6a6fcd26e6b"
 parent = "cc856b32-3667-4e70-b6cd-667f6fe89007"
 mode = "standing"
@@ -75,5 +77,5 @@ status_in = ["ready", "active"]
 eyebrow = "Design station"
 title = "Design review"
 subtitle = "Design docs waiting on a decision — the packet is the doc"
-panels = ["queue", "decided"]
+panels = ["queue", "decided", "recorded"]
 with_steps = true

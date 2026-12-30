@@ -17,6 +17,8 @@ mod backlog_item_draft_can_close_stale_or_declined;
 mod backlog_item_draft_can_name_an_answered_design;
 #[path = "../backlog_item_measure_can_refute.rs"]
 mod backlog_item_measure_can_refute;
+#[path = "../backlog_item_observes_when_its_window_ends.rs"]
+mod backlog_item_observes_when_its_window_ends;
 #[path = "../backlog_item_triage_and_measure_are_an_analysts.rs"]
 mod backlog_item_triage_and_measure_are_an_analysts;
 #[path = "../backlog_item_triage_reproduces_from_the_named_file.rs"]

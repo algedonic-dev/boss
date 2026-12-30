@@ -467,3 +467,42 @@ async fn rebuild_handles_vendor_delete() {
         .unwrap();
     assert_eq!(count.0, 0, "rebuild should reproduce post-delete state");
 }
+
+/// Every kind this crate declares is one the rebuild knows, so its warning
+/// about an unknown kind means one (backlog 4ac83a17: it was printed for
+/// every receipt ever recorded). The kinds are read out of the source that
+/// declares them. The payloads are empty, which every arm skips.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rebuild_knows_every_kind_the_crate_declares() {
+    let db = TestDb::new().await;
+    let declared: Vec<&str> = include_str!("../src/events.rs")
+        .lines()
+        .filter(|line| line.starts_with("pub const "))
+        .filter_map(|line| line.split('"').nth(1))
+        .filter(|kind| kind.starts_with("inventory."))
+        .collect();
+    assert!(
+        declared.contains(&boss_inventory::events::ITEM_RECEIVED) && declared.len() > 15,
+        "{declared:?}"
+    );
+    let record = async |kind: &str| {
+        sqlx::query(
+            "INSERT INTO audit_log (event_id, timestamp, source, kind, payload) \
+             VALUES (gen_random_uuid(), now(), 'inventory', $1, '{}')",
+        )
+        .bind(kind)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    };
+    for kind in &declared {
+        record(kind).await;
+    }
+    let report = rebuild_inventory(&db.pool).await.unwrap();
+    assert_eq!(report.events_skipped, declared.len() as u64, "{report:?}");
+    assert_eq!(report.events_unknown, 0, "{report:?}");
+
+    record("inventory.fixture.nobody_declares").await;
+    let report = rebuild_inventory(&db.pool).await.unwrap();
+    assert_eq!(report.events_unknown, 1, "{report:?}");
+}

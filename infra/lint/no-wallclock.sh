@@ -414,6 +414,10 @@ HANDLER_CLOCK_ALLOWED=(
   # The issuer checks real token expiry. The private cache records when
   # the actual provider refresh began and returned.
   "$HANDLERS_SRC/launch_controller/managed_cache/verification.rs"
+  # A broker that restarted judges the same real expiry again before it makes
+  # that issuer's proof again. A login that ran out since is refused. Neither
+  # reading is written anywhere.
+  "$HANDLERS_SRC/launch_controller/managed_cache/files/selection/recovery.rs"
 )
 handler_allow_used=""
 

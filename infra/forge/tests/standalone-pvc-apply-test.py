@@ -26,7 +26,9 @@ class ApplyBoundary(unittest.TestCase):
         stage = root / 'boss'; stage.mkdir()
         (stage / 'boss.yaml').write_text(OTHER + '---\n' + claim)
         if second:
-            (stage/'boss-backup.yaml').write_text(CLAIM.replace('boss-files','boss-backups').replace('20Gi','40Gi'))
+            # A claim the tree declares: the stage binds each one to its own
+            # source declaration by file and name.
+            (stage/'longhorn-durable-pair.yaml').write_text(CLAIM.replace('boss-files','boss-backups-2').replace('20Gi','40Gi'))
         live = {'apiVersion':'v1','kind':'PersistentVolumeClaim',
                 'metadata':{'name':'boss-files','namespace':'boss','uid':'claim-one','resourceVersion':'7'},
                 'spec':{'resources':{'requests':{'storage':'60Gi'}}},
@@ -188,9 +190,9 @@ sys.exit(2)
             self.assertEqual(result.returncode,0,result.stderr)
             rows=json.loads((root/'standalone-pvc-boss.receipt.json').read_text())
             outcomes={r['claim']:r['create_outcome']['exit_code'] for r in rows}
-            self.assertEqual((root/'boss/standalone-new/boss--boss-backups.yaml').read_text(),
-                             CLAIM.replace('boss-files','boss-backups').replace('20Gi','40Gi'))
-            self.assertEqual(outcomes,{'boss-files':19,'boss-backups':0})
+            self.assertEqual((root/'boss/standalone-new/boss--boss-backups-2.yaml').read_text(),
+                             CLAIM.replace('boss-files','boss-backups-2').replace('20Gi','40Gi'))
+            self.assertEqual(outcomes,{'boss-files':19,'boss-backups-2':0})
             self.assertEqual(len([a for a in calls if a[0]=='create']),2)
             self.assertEqual(calls[-1][0],'apply')
 

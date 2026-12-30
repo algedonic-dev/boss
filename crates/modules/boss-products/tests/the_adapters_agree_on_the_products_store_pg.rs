@@ -141,6 +141,7 @@ boss_testing::adapters_agree! {
         a_consume_drains_value_proportionally_and_the_last_unit_takes_the_rest,
         a_consume_past_on_hand_or_on_a_missing_row_is_refused_invalid,
         a_redelivered_consume_changes_nothing_and_records_nothing,
+        a_redelivery_naming_a_location_with_no_row_is_refused_invalid,
         a_non_positive_quantity_is_refused_invalid,
         an_inventory_je_answers_its_canonical_fact_once_and_records_it_once,
         a_non_positive_je_is_refused_invalid,
@@ -728,6 +729,56 @@ async fn a_redelivered_consume_changes_nothing_and_records_nothing<W: World>(w: 
     let replay = consume(w, 1, None, "suite-c1", 72).await.expect("replay");
     assert_eq!(replay.inventory, row("loc-a", 3, 300, 71), "{adapter}");
     assert!(replay.gl_move.is_none(), "{adapter}");
+    assert_eq!(w.facts().await, before, "{adapter}");
+}
+
+/// A `source_id` already applied is never applied again at another
+/// location: one with no row has nothing to answer, so the redelivery is
+/// refused `Invalid`. Until backlog 35bc4209 a produce added its units
+/// there, against the first location's fact.
+async fn a_redelivery_naming_a_location_with_no_row_is_refused_invalid<W: World>(
+    w: &W,
+    adapter: &str,
+) {
+    seed(w, adapter).await;
+    produce(w, 4, Some(400), "suite-p1", 75).await.expect("p1");
+    consume(w, 1, None, "suite-c1", 76).await.expect("c1");
+    let before = w.facts().await;
+    let produced = w
+        .repo()
+        .produce(
+            "suite-ab",
+            "loc-empty",
+            4,
+            Some(400),
+            at(77),
+            "suite-p1".into(),
+            &stamp(77),
+        )
+        .await;
+    let consumed = w
+        .repo()
+        .consume(
+            "suite-ab",
+            "loc-empty",
+            1,
+            None,
+            at(77),
+            "suite-c1".into(),
+            &stamp(77),
+        )
+        .await;
+    for (what, answer) in [("produce", produced), ("consume", consumed)] {
+        match answer {
+            Err(ProductsError::Invalid(_)) => {}
+            other => panic!("{adapter}: {what}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        rows(w, adapter, "suite-ab").await,
+        vec![row("loc-a", 3, 300, 76)],
+        "{adapter}"
+    );
     assert_eq!(w.facts().await, before, "{adapter}");
 }
 

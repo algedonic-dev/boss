@@ -256,9 +256,12 @@ fields = [
 # it, the refused run is ended (design 3425caf6), its work step reads held
 # for resources, and a later dispatch is admitted once the line has room
 # for two (review e779cdb9 F2).
-# Always, not only while reviews queue: the depth reading the item first
-# asked for waits on 22d20e93, and David chose not to wait. A review is
-# either kind: `tenant-reviewer` reviews an ops-request's tenant merge
+# ONLY WHILE A REVIEW WAITS (backlog c39bfeae; David 2026-12-29, in place
+# of the option B above, which kept it always). The claim door keeps the
+# place while a held car is owed a review nobody has claimed, or another
+# packet has a ready step for one of these profiles
+# (boss_jobs::flow_resources::waits_for_kept_slot); otherwise any run may
+# take it. A review is either kind: `tenant-reviewer` reviews an ops-request's tenant merge
 # plan (ops-request.toml's `review` step) and would otherwise wait behind
 # builds exactly as before (review e779cdb9 F4).
 resources = { model = "from-run", vcpu = "2.5", workerless_profiles = ["analyst"], kept_slot_profiles = ["reviewer", "tenant-reviewer"] }

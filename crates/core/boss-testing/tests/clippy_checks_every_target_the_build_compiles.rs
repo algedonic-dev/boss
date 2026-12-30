@@ -15,8 +15,8 @@
 //! noise (boss-jobs after a lib.rs touch: 16-20 s either way).
 //!
 //! CLAUDE.md §9a: the flags are not retyped here. The `--lint` door's
-//! clippy line in `infra/gate.sh` is the definition — its own comment
-//! says it is "the SAME invocation the gate runs in car mode" — and this
+//! clippy line in `infra/gate.sh` is the definition — the gate's flags
+//! over fewer crates (backlog 46e496d6) — and this
 //! test holds the gate's other two clippy lines and rule 2 of the
 //! builder rules to it, so a flag changed in one place fails HERE.
 
@@ -34,7 +34,7 @@ fn gate_clippy_flags() -> Vec<(String, String)> {
                 .split_once("cargo clippy ")
                 .unwrap_or_else(|| panic!("a clippy check runs `cargo clippy`: {l}"));
             // The scope is one word: `--workspace`, `"${SCOPE[@]}"` or
-            // `"${LINT_SCOPE[@]}"`; what follows it is the flag set.
+            // `"${LINT_CLIPPY[@]}"`; what follows it is the flag set.
             let (_, flags) = rest
                 .split_once(' ')
                 .unwrap_or_else(|| panic!("a clippy check names a scope, then flags: {l}"));
@@ -69,7 +69,7 @@ fn every_gate_clippy_runs_the_same_flags() {
         assert_eq!(
             flags, first,
             "`{line}` and `{first_line}` must run clippy with the same flags — the \
-             --lint door predicts the gate only if it is the same invocation"
+             --lint door predicts the gate only if it asks the same of a crate"
         );
     }
 }
@@ -77,10 +77,12 @@ fn every_gate_clippy_runs_the_same_flags() {
 /// A core type's new field breaks a dependent TEST target, not its lib.
 /// Run each actual gate invocation against that tiny offline workspace:
 /// checking only the changed core crate cannot see the missing field.
+/// `--lint` checks only that crate, by choice (backlog 46e496d6): it must
+/// pass here, and every other clippy line, the gate's own, must not.
 /// The repaired fixture is the allowed control, so a broken tool or a
 /// command that always refuses cannot stand in for coverage (4669e9d7).
 #[test]
-fn every_gate_clippy_sees_a_new_core_field_in_a_dependents_test() {
+fn the_gates_clippy_sees_a_new_core_field_in_a_dependents_test() {
     let root = boss_testing::scratch_dir("clippy-dependent-test-field");
     for dir in ["fixture-core/src", "fixture-dependent/src"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -110,7 +112,7 @@ fn every_gate_clippy_sees_a_new_core_field_in_a_dependents_test() {
         std::process::Command::new("bash")
             .arg("-c")
             .arg(format!(
-                "set -e\ncheck() {{ shift; \"$@\"; }}\nSCOPE=(-p fixture-core)\nLINT_SCOPE=(-p fixture-core)\n{line}\n"
+                "set -e\ncheck() {{ shift; \"$@\"; }}\nSCOPE=(-p fixture-core)\nLINT_CLIPPY=(-p fixture-core)\n{line}\n"
             ))
             .current_dir(&root)
             .env("CARGO_TARGET_DIR", root.join("target"))
@@ -119,14 +121,30 @@ fn every_gate_clippy_sees_a_new_core_field_in_a_dependents_test() {
             .output()
             .expect("execute the gate's clippy in an isolated dependency-free workspace")
     };
-    for (line, _) in gate_clippy_flags() {
+    let (lint, gates): (Vec<_>, Vec<_>) = gate_clippy_flags()
+        .into_iter()
+        .map(|(line, _)| line)
+        .partition(|line| line.contains("${LINT_CLIPPY[@]}"));
+    assert_eq!(
+        (lint.len(), gates.len() >= 2),
+        (1, true),
+        "{lint:?} {gates:?}"
+    );
+    for line in lint.iter().chain(&gates) {
         std::fs::write(
             &dependent,
             "#[cfg(test)] mod tests { #[test] fn datum() { let _ = fixture_core::Datum { old: 1 }; } }\n",
         )
         .unwrap();
-        let red = run(&line);
+        let red = run(line);
         let diagnostic = String::from_utf8_lossy(&red.stderr);
+        if lint.contains(line) {
+            assert!(
+                red.status.success(),
+                "`{line}` checks the changed crate alone: {diagnostic}"
+            );
+            continue;
+        }
         assert!(
             !red.status.success() && diagnostic.contains("missing field `added`"),
             "`{line}` must find the dependent test's missing core field, not accept only the core crate or fail for another cause: {diagnostic}"
@@ -136,7 +154,7 @@ fn every_gate_clippy_sees_a_new_core_field_in_a_dependents_test() {
             "#[cfg(test)] mod tests { #[test] fn datum() { let _ = fixture_core::Datum { old: 1, added: 2 }; } }\n",
         )
         .unwrap();
-        let green = run(&line);
+        let green = run(line);
         assert!(
             green.status.success(),
             "`{line}` must accept the corrected dependent fixture: {}",

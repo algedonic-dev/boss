@@ -86,8 +86,9 @@ pub struct ResourceBill {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workerless_profiles: Vec<String>,
     /// The run profiles one claim of this bill's `vcpu` is KEPT for
-    /// (backlog e88ca65c; David 2026-12-08, option B: "always keep one
-    /// host:w-1 worker slot for reviews"). A claim of any other profile —
+    /// (backlog e88ca65c), while ready work of such a profile waits for
+    /// one (backlog c39bfeae;
+    /// [`crate::flow_resources::waits_for_kept_slot`]). A claim of any other profile —
     /// or of none — is placed only where, after it, some host its line
     /// may draw on still has room for one more claim of this `vcpu`, so a
     /// reviewer never waits behind a fourth build. Read at the claim by

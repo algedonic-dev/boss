@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const KEY: &str = "findings_items";
+pub const CLASSES_KEY: &str = "findings_classes";
 pub const PRIOR_KEY: &str = "findings_prior";
 /// Marks a record written since a RELEASE must answer (#2265, 2026-12-10).
 /// It says whether a record's ANSWERS count, never whether its findings
@@ -25,6 +26,9 @@ pub const MAX_TEXT_BYTES: usize = 2048;
 pub struct Finding {
     pub id: String,
     pub severity: Severity,
+    /// Filing input only. Older readers require the field set of `findings_items`.
+    #[serde(skip_serializing)]
+    pub class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +169,13 @@ pub fn validate(items: &[Finding]) -> Result<()> {
         let id = item.id.as_str();
         check_id(id)?;
         ensure!(ids.insert(id), "finding {id}: duplicate id");
+        if let Some(class) = &item.class {
+            // Codes from the measured review corpus on e74b9161. U means unclassified.
+            ensure!(
+                matches!(class.as_bytes(), [b'A'..=b'K' | b'U']),
+                "finding {id}: class must be A–K or U"
+            );
+        }
         let check =
             |field, value| check_text(field, value).with_context(|| format!("finding {id}"));
         check("claim", &item.claim)?;
@@ -536,6 +547,21 @@ reproduce = 'Read the write path'
                     .contains("at least one blocking finding")
             );
         }
+    }
+
+    #[test]
+    fn a_finding_class_is_optional_and_keeps_the_historical_item_shape() {
+        let plain = parse(BLOCKING).unwrap();
+        let classified = parse(&format!("{BLOCKING}\nclass = 'A'")).unwrap();
+        assert_eq!(
+            serde_json::to_value(classified).unwrap(),
+            serde_json::to_value(plain).unwrap(),
+        );
+
+        let error = parse(&format!("{BLOCKING}\nclass = 'Z'"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("finding F1") && error.contains("A–K or U"));
     }
 
     #[test]

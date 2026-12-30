@@ -87,7 +87,7 @@
 # Option 1 (`dev`, the drain the boot owns), 3 and 4 stay menu-only.
 #
 # `--boot` (backlog b513514c, David's morning plan 2026-11-17, item 3)
-# starts EVERY seat of infra/dev/seats.tsv — each executor CLI the pod
+# starts EVERY published factory seat — each executor CLI the pod
 # runs supervised by factory-loop.sh — that is not running, detached,
 # and prints one `seat <name>:` line for each: started, with its
 # `<session> <pane pid>`, or not started and why. The boot runs it
@@ -195,11 +195,10 @@ running() { tmux has-session -t "=$1" 2>/dev/null; }
 
 status() { if running "$1"; then echo running; else echo 'not running'; fi; }
 
-# The seats (infra/dev/seats.tsv, beside this file; BOSS_DEV_SEATS is
-# the hermetic fixture seam): `seat_field <seat>
-# <n>` prints column n of the seat's row, and fails when no row names it.
-# Plain bash: a login runs this with nothing else assumed on PATH.
-seats=${BOSS_DEV_SEATS:-$here/seats.tsv}
+# Supervised starts carry one publication in a local shell variable.
+# Do not let an inherited value become a manual session's seat list.
+unset seat_table
+
 # A seat stopped on purpose stays stopped across rolls only with its
 # own switch (review ce8970ce N3): a file here named after the seat,
 # on the PVC beside drain-on-boot, touched and removed by hand, no
@@ -208,13 +207,12 @@ seat_off=$HOME/.config/boss/seat-off
 seat_rows() {
   local line
   local -a f
-  [ -r "$seats" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     read -r -a f <<<"$line"
     [ "${#f[@]}" -gt 0 ] || continue
     case ${f[0]} in '#'*) continue ;; esac
     echo "${f[*]}"
-  done <"$seats"
+  done <<<"${seat_table:-}"
 }
 seat_field() {
   local row
@@ -240,6 +238,8 @@ seat_rename_peer() {
   case "$1:$2" in
     conductor:claude@algedonic.dev) echo claude-factory ;;
     claude-factory:claude@algedonic.dev) echo conductor ;;
+    conductor:agent-claude) echo claude-factory ;;
+    claude-factory:agent-claude) echo conductor ;;
     *) return 1 ;;
   esac
 }
@@ -340,7 +340,7 @@ offer_install() {
 # a --boot seat tells apart, since only the second is worth another
 # pass (backlog 4be9ef95).
 agent_identity() {
-  local alias=$1 who=$2 mode=$3 requested=${4:-$1} body actor='' unconfirmed=0
+  local alias=$1 who=$2 mode=$3 requested=${4:-$1} body actor='' unconfirmed=0 git_email=$1
   identity_names='[]'
   if [ "$mode" = check ]; then
     # The door's EXIT STATUS is its verdict (1 on a non-2xx; its
@@ -358,6 +358,12 @@ agent_identity() {
          | if length == 1 then .[0] | [.id] + (.aliases // []) else [] end')
       if [ "$(jq -r --arg a "$alias" 'any(.[]; . == $a)' <<<"$identity_names" 2>/dev/null)" = true ]; then
         actor=$requested
+        # The published signer is a registry ID. Reuse the registered
+        # address for Git when the launch selected that ID directly.
+        if [[ $alias != *@* ]]; then
+          git_email=$(jq -r 'first(.[] | select(test("^[^[:space:]@]+@[^[:space:]@]+$"))) // empty' <<<"$identity_names")
+          git_email=${git_email:-$alias}
+        fi
       else
         echo "$requested is not a registered agent matching $alias (GET /api/agents)."
         unconfirmed=1
@@ -374,8 +380,8 @@ agent_identity() {
     fi
   fi
   flags=(-e BOSS_ACTOR_FILE=/dev/null
-    -e "GIT_AUTHOR_NAME=$who" -e "GIT_AUTHOR_EMAIL=$alias"
-    -e "GIT_COMMITTER_NAME=$who" -e "GIT_COMMITTER_EMAIL=$alias"
+    -e "GIT_AUTHOR_NAME=$who" -e "GIT_AUTHOR_EMAIL=$git_email"
+    -e "GIT_COMMITTER_NAME=$who" -e "GIT_COMMITTER_EMAIL=$git_email"
     -e "BOSS_ACTOR=$actor")
   return "$unconfirmed"
 }
@@ -386,8 +392,22 @@ agent_identity() {
 # with the factory's canonical id or an interactive alias. This guards
 # creation; joining an existing session keeps its original identity.
 identity_available() {
-  local name=$1 row other peer candidate
+  local name=$1 row other peer candidate live_actor
   local -a fields
+  # Check the identity of running sessions even when a session started
+  # by hand has no seat list. This also sees arbitrary supervised names.
+  while IFS= read -r other; do
+    [ -n "$other" ] && [ "$other" != "$name" ] || continue
+    live_actor=$(tmux show-environment -t "=$other" BOSS_ACTOR 2>/dev/null) || continue
+    case $live_actor in
+      BOSS_ACTOR=?*) live_actor=${live_actor#BOSS_ACTOR=} ;;
+      *) continue ;;
+    esac
+    if [ "$(jq -r --arg a "$live_actor" 'any(.[]; . == $a)' <<<"$identity_names" 2>/dev/null)" = true ]; then
+      echo "tmux \`$other\` is running and signs as the same agent - nothing started for \`$name\`."
+      return 1
+    fi
+  done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null)
   while IFS= read -r row; do
     read -r -a fields <<<"$row"
     other=${fields[0]}
@@ -547,15 +567,22 @@ join() {
   # read off the flag it would start with, so no path into tmux below
   # can carry one. 75 (try again) when the registry could not be read,
   # 77 when it answered without the alias; boot_seat() reads which.
-  if [ "$detached" = boot ]; then
+  # A seat's loop started any other way is refused too: signed as nobody
+  # it could never read the published list, and would hold the name.
+  if [ "$detached" = boot ] || { [ "$mode" = check ] && seat_field "$name" 1 >/dev/null; }; then
     for flag in "${flags[@]}"; do
       if [ "$flag" = BOSS_ACTOR= ]; then
+        if [ "$detached" != boot ]; then
+          echo "dev-session: \`$name\` not started - identity unconfirmed"
+          return 1
+        fi
         [ "$identity" -eq 2 ] && return 75
         return 77
       fi
     done
   fi
   if seat_field "$name" 1 >/dev/null; then
+    [ -z "${launch_revision:-}" ] || flags+=(-e "BOSS_FACTORY_LAUNCH=$name|$launch_revision")
     if login=$(seat_home "$name"); then
       # --boot starts no seat its CLI says is not logged in, asked in the
       # home it would run in; 76 is boot_seat()'s to read.
@@ -594,7 +621,7 @@ join_twin() {
     echo "tmux \`$other\` is running and signs as the same agent - quit it before starting \`$name\`."
     # A seat comes back on every roll (review ce8970ce N3): name the
     # switch that keeps it off.
-    if seat_field "$other" 1 >/dev/null; then
+    if [ "$other" = codex-factory ] || [ "$other" = claude-b-factory ] || seat_field "$other" 1 >/dev/null; then
       echo "\`$other\` is a supervised seat: stop it (tmux kill-session -t $other) and touch $seat_off/$other so the next pod roll does not start it again."
     fi
     return 1
@@ -602,16 +629,17 @@ join_twin() {
   join "$name" "$@"
 }
 
-# A seat of seats.tsv: its loop, never beside its twin. The list's first
+# A published seat's loop, never beside its twin. The list's first
 # seat is the loop's default, so its command is the bare path option 6
 # has always had (agent-pane.sh proves a factory by it); every other
 # seat names itself.
 start_seat() {
-  local seat=$1 twin first
+  local seat=$1 twin first launch_revision=''
   twin=$(seat_field "$seat" 6) || {
-    echo "dev-session: no seat '$seat' in $seats - nothing started"
+    echo "dev-session: no seat '$seat' in the selected seat list - nothing started"
     return 1
   }
+  [ -n "${BOSS_DEV_SEATS:-}" ] || launch_revision=${seat_table%%$'\n'*}
   first=$(seat_names)
   first=${first%%$'\n'*}
   local -a cmd=("$root/boss/infra/dev/factory-loop.sh")
@@ -628,6 +656,12 @@ start_seat() {
 # David's login start the same thing — and by `--boot`, as the seat it
 # is (b513514c).
 start_factory() {
+  local seat_table=''
+  if [ -z "${BOSS_DEV_SEATS:-}" ] && running codex-factory; then
+    [ -z "$detached" ] || { echo 'dev-session: codex-factory already running - nothing started'; return 1; }
+    exec tmux attach-session -t '=codex-factory'
+  fi
+  read_seat_table "$((SECONDS + boot_identity_wait))" || return 1
   start_seat codex-factory
 }
 
@@ -663,6 +697,64 @@ boot_identity_wait=${BOSS_DEV_BOOT_IDENTITY_WAIT:-150}
 case $boot_identity_wait in '' | *[!0-9]*) boot_identity_wait=150 ;; esac
 boot_identity_pause=${BOSS_DEV_BOOT_IDENTITY_PAUSE:-15}
 case $boot_identity_pause in '' | *[!0-9.]*) boot_identity_pause=15 ;; esac
+
+# Use the startup budget while the publication is unavailable. Only
+# successful stdout fills the supervised caller's local seat_table.
+read_seat_table() {
+  local deadline=$1 status
+  seat_table=''
+  if [ -n "${BOSS_DEV_SEATS:-}" ]; then
+    [ -r "$BOSS_DEV_SEATS" ] || { echo "seats: no seat fixture at $BOSS_DEV_SEATS - nothing started"; return 1; }
+    seat_table=$(<"$BOSS_DEV_SEATS")
+    return
+  fi
+  while :; do
+    if seat_table=$(timeout 15 boss factory seats) && [ -n "$seat_table" ]; then
+      return 0
+    else
+      status=$?
+      seat_table=''
+    fi
+    case $status in
+      3) echo 'dev-session: waiting for factory seats: no published revision' >&2 ;;
+      *) echo 'dev-session: waiting for factory seats: read failed' >&2 ;;
+    esac
+    if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+      echo 'seats: published list unavailable - nothing started'
+      return 1
+    fi
+    sleep "$boot_identity_pause" || return 1
+  done
+}
+
+# The boot's own log. dev-factory.sh sends a --boot there; the waiter
+# outlives that shell, and tmux drops its output when it ends.
+boot_log=$root/ssh/postStart.log
+
+# The pod hook bounds --boot. If publication is still unavailable,
+# one supervised waiter keeps reading under the original caller. The
+# underscore reserves the tmux name outside the published seat slugs.
+# Returns 75 while a waiter holds the start: no seat has started, and
+# the hook logs any status but 0 as a boot to read, never as started.
+defer_seat_boot() {
+  local -a boot=("$0" --boot)
+  [ -z "$boot_except" ] || boot+=(--except "$boot_except")
+  if running seat_boot; then
+    echo 'seats: tmux seat_boot already waits for the published list - no seat started yet'
+    return 75
+  fi
+  # Only the reader process needs the original identity. The tmux
+  # session itself holds no executor identity for the exclusion check.
+  tmux new-session -d -s seat_boot -c "$root/boss" \
+    -e BOSS_ACTOR= -e BOSS_ACTOR_FILE=/dev/null \
+    env "BOSS_ACTOR=${BOSS_ACTOR:-}" "BOSS_ACTOR_FILE=${BOSS_ACTOR_FILE:-$HOME/.config/boss/actor}" \
+    BOSS_DEV_SEAT_BOOT=1 "${boot[@]}" || {
+    echo 'seats: tmux seat_boot did not start - nothing waits for the published list'
+    return 1
+  }
+  echo "seats: tmux seat_boot waits for the published list - no seat started yet; its seat lines follow in $boot_log"
+  return 75
+}
 
 # --boot: one seat, in a subshell (a start execs tmux), one line for
 # its outcome. Returns 75 when the seat waits for another pass: the
@@ -726,14 +818,25 @@ boot_seat() {
 # registry, until none waits or the bound is spent; the pass that starts
 # at or past the bound is the last, and names what it could not start.
 boot_seats() {
-  local seat pass=1 last deadline
+  local seat pass=1 last deadline seat_table=''
   local -a todo again
-  if ! [ -r "$seats" ]; then
-    echo "seats: no seat list at $seats - nothing started"
-    return 0
+  deadline=$((SECONDS + boot_identity_wait))
+  if [ "${BOSS_DEV_SEAT_BOOT:-}" = 1 ]; then
+    read_seat_table '' || return 1
+    # Only from here, so a long wait does not fill the log.
+    if { : >>"$boot_log"; } 2>/dev/null; then
+      exec >>"$boot_log" 2>&1
+    else
+      echo "seats: cannot write $boot_log - the seat lines stay in this session"
+    fi
+    TZ=UTC printf 'seats: %(%Y-%m-%dT%H:%M:%SZ)T tmux seat_boot read the published list; one seat line each below\n' -1
+    deadline=$((SECONDS + boot_identity_wait))
+  elif ! read_seat_table "$deadline"; then
+    [ -z "${BOSS_DEV_SEATS:-}" ] || return 1
+    defer_seat_boot
+    return
   fi
   mapfile -t todo < <(seat_names)
-  deadline=$((SECONDS + boot_identity_wait))
   while [ "${#todo[@]}" -gt 0 ]; do
     last=''
     [ "$SECONDS" -lt "$deadline" ] || last=1
@@ -756,7 +859,7 @@ case $detached in
   6) start_factory ;;
   boot)
     boot_seats
-    exit 0
+    exit
     ;;
 esac
 [ -z "$detached" ] || exit 1

@@ -10,10 +10,8 @@ use uuid::Uuid;
 /// index enforces.
 pub const FACT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x71004230_67f0_5fac_70ad_d11a51141a6c);
 
-/// The one fact-id derivation, shared by every live writer (via
-/// `record_fact_in_tx` and the cross-crate insert paths in
-/// boss-inventory / boss-commerce / boss-products) AND the audit-log
-/// rebuild. A rebuilt fact therefore carries the SAME id as its live
+/// The one fact-id derivation, shared by every live writer (all of them
+/// through `record_fact_in_tx`) AND the audit-log rebuild. A rebuilt fact therefore carries the SAME id as its live
 /// twin: journal entries keyed `(fact_id, rule_version_id)` compare
 /// across live and replay, and any reference to a fact id survives a
 /// rebuild. The previous split — live writers minting random v4, the

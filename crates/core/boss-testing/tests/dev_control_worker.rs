@@ -9,6 +9,7 @@ fn the_dev_controller_preserves_its_worker_and_receipt_contract() {
     for script in [
         "dev-build_test.py",
         "dev-declaration_test.py",
+        "dev-seed_test.py",
         "dev-lifecycle_test.py",
         "worker-observation-outcome_test.py",
         "worker-observation-retention_test.py",

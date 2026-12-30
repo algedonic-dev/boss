@@ -9,6 +9,7 @@
 //! no caller. Every test here drives Postgres, and one drives the real
 //! step door.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
@@ -400,7 +401,10 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
     let repo = PgJobs::new(db.pool.clone());
     let stamp = stamp();
     let none_yet = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
-    assert_eq!(json!(none_yet), json!({"packets": [], "read_whole": true}));
+    assert_eq!(
+        json!(none_yet),
+        json!({"packets": [], "total": 0, "read_whole": true})
+    );
 
     // Returned before the parent had any routes: it stands there.
     let (standing, child) = nested_terminal(&repo).await;
@@ -410,6 +414,15 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
         .unwrap()
         .unwrap();
     assert_eq!(receipt.parent_route, None);
+    // The packet itself says so, with no publication to name.
+    let frames = rebuilt(&db, standing).await;
+    let pop = frames[1].returned.clone().unwrap();
+    assert_eq!(
+        step(&repo, child.step_ids[2]).await.metadata["held_for_parent_route"],
+        json!({"station": ROUTING_PARENT, "child": STATION, "outcome": "refused",
+            "pop_event": pop.event_id, "since": stamp.timestamp.to_rfc3339(),
+            "frame": frames[0].id})
+    );
     // Still at work in the child: it stands at the child, not the parent.
     let (working, _) = nested_terminal(&repo).await;
     let before = (ledger(&db, standing).await, ledger(&db, working).await);
@@ -435,7 +448,7 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
     let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
     assert_eq!(
         json!(read),
-        json!({"read_whole": true, "packets": [{
+        json!({"read_whole": true, "total": 1, "packets": [{
             "job_id": standing, "child": STATION, "frame": returned.id,
             "outcome": "refused", "pop_event": pop.event_id, "since": pop.at,
         }]})
@@ -443,8 +456,46 @@ async fn a_first_publication_moves_no_returned_packet_and_names_each_one() {
     // The read is the parent's: nobody stands at the child station.
     assert_eq!(
         json!(repo.standing_without_route(STATION).await.unwrap()),
-        json!({"packets": [], "read_whole": true})
+        json!({"packets": [], "total": 0, "read_whole": true})
     );
+}
+
+/// The parent's own protocol may still carry the packet on. Its return
+/// ends the wait, so no finished packet keeps saying that it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_with_no_routes_ends_when_the_parent_returns() {
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (job, _) = packet(&repo).await;
+    let parent = repo
+        .admit_station_frame_at(&job, ROUTING_PARENT, Uuid::new_v4(), &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, child) = admit(&repo, job).await;
+    for id in [child.step_ids[0], child.step_ids[2]] {
+        complete_row(&repo, id).await;
+    }
+    repo.return_station_frame_at(&job, child.step_ids[2], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let wait = async || {
+        let terminal = step(&repo, child.step_ids[2]).await;
+        terminal.metadata.get("held_for_parent_route").cloned()
+    };
+    assert_eq!(wait().await.unwrap()["station"], ROUTING_PARENT);
+    for id in &parent.step_ids[..2] {
+        complete_row(&repo, *id).await;
+    }
+    repo.return_station_frame_at(&job, parent.step_ids[1], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wait().await, None);
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    assert_eq!(read.total, 0);
 }
 
 /// A packet whose outcome the live set does not route stands at the
@@ -463,7 +514,7 @@ async fn a_publication_names_an_unrouted_return_and_not_a_routed_one() {
         .unwrap();
     assert_eq!(
         json!(repo.standing_without_route(ROUTING_PARENT).await.unwrap()),
-        json!({"packets": [], "read_whole": true})
+        json!({"packets": [], "total": 0, "read_whole": true})
     );
 
     // v2 drops the `refused` row (the station's protocol drops the outcome
@@ -506,12 +557,253 @@ async fn a_publication_names_an_unrouted_return_and_not_a_routed_one() {
     let pop = frames[1].returned.as_ref().unwrap();
     assert_eq!(
         json!(repo.standing_without_route(ROUTING_PARENT).await.unwrap()),
-        json!({"read_whole": true, "packets": [{
+        json!({"read_whole": true, "total": 1, "packets": [{
             "job_id": unrouted, "child": STATION, "frame": frames[1].id,
             "outcome": "refused", "pop_event": pop.event_id, "since": pop.at,
             "publication": published, "version": 2,
         }]})
     );
+}
+
+/// A child of `ROUTING_PARENT` returned before the parent had any routes.
+async fn stand(repo: &PgJobs) -> JobId {
+    let (job, child) = nested_terminal(repo).await;
+    repo.return_station_frame_at(&job, child.step_ids[2], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    job
+}
+
+/// Packets at work in the parent never crowd out the one that stands
+/// there, and a closed one is not named (e8ff389d, A2).
+#[tokio::test(flavor = "multi_thread")]
+async fn packets_at_work_do_not_hide_the_one_that_stands() {
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let mut jobs = Vec::new();
+    for _ in 0..=boss_jobs::station_frames::STANDING_READ_BOUND {
+        let (job, _) = packet(&repo).await;
+        repo.admit_station_frame_at(&job, ROUTING_PARENT, Uuid::new_v4(), &stamp())
+            .await
+            .unwrap()
+            .unwrap();
+        jobs.push(job);
+    }
+    // The last by id: the read used to stop before reaching it.
+    let last = jobs
+        .into_iter()
+        .max_by_key(|job| *job.inner().as_uuid())
+        .unwrap();
+    let (_, child) = admit(&repo, last).await;
+    complete_row(&repo, child.step_ids[0]).await;
+    complete_row(&repo, child.step_ids[2]).await;
+    repo.return_station_frame_at(&last, child.step_ids[2], &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let closed = stand(&repo).await;
+    sqlx::query("UPDATE jobs SET status = 'cancelled' WHERE id = $1")
+        .bind(*closed.inner().as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let read = json!(repo.standing_without_route(ROUTING_PARENT).await.unwrap());
+    assert_eq!(read["packets"].as_array().unwrap().len(), 1, "{read}");
+    assert_eq!(read["packets"][0]["job_id"], json!(last));
+    assert_eq!(read["total"], 1);
+    assert_eq!(read["read_whole"], true);
+}
+
+/// More standing than one read judges: the answer lists the bound and
+/// counts them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_past_its_bound_says_how_many_stand() {
+    use boss_jobs::station_frames::STANDING_READ_BOUND;
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    for _ in 0..=STANDING_READ_BOUND {
+        stand(&repo).await;
+    }
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    assert_eq!(read.packets.len(), STANDING_READ_BOUND);
+    assert_eq!(read.total, STANDING_READ_BOUND + 1);
+    assert!(!read.read_whole);
+}
+
+/// One packet whose frame evidence is damaged is named as unread, and
+/// the others are still answered (e8ff389d, A4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_packet_is_named_unread_and_hides_no_other() {
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let damaged = stand(&repo).await;
+    let sound = stand(&repo).await;
+    sqlx::query(
+        "UPDATE event_outbox SET dead_lettered_at = now()
+          WHERE kind = 'jobs.job.station_frame_popped' AND payload->>'job_id' = $1",
+    )
+    .bind(damaged.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    let named: Vec<JobId> = read.packets.iter().map(|packet| packet.job_id).collect();
+    assert_eq!(named, [sound]);
+    let [unread] = read.unread.as_slice() else {
+        panic!("the damaged packet must be named: {read:?}");
+    };
+    assert_eq!(unread.job_id, damaged);
+    assert!(unread.why.contains("undeliverable"), "{}", unread.why);
+    assert_eq!((read.total, read.read_whole), (2, false));
+}
+
+/// A hand-off the return resumes leaves nobody standing and no wait while
+/// a step after it is open; one that was skipped resumes nothing, so its
+/// packet stands and says so (e8ff389d, A5). One that resumed and opened
+/// nothing leaves its packet standing too (89723c2c).
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_hand_off_that_resumed_takes_the_packet_on() {
+    use boss_jobs::station_frames::{AT_STATION, HandOff};
+    let db = TestDb::new().await;
+    routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let mut standing: BTreeSet<String> = BTreeSet::new();
+    for (skipped, goes_on) in [(false, true), (true, true), (false, false)] {
+        let (job, _) = packet(&repo).await;
+        repo.admit_station_frame_at(&job, ROUTING_PARENT, Uuid::new_v4(), &stamp())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut own = Step::new(job, AT_STATION, "Hand off", 90);
+        own.spec_slug = Some("hand-off".into());
+        own.status = StepStatus::Ready;
+        own.metadata = json!({"station": STATION});
+        repo.add_step(&own).await.unwrap();
+        let HandOff::Admitted(child) = repo
+            .hand_off_to_station_at(&job, own.id, &stamp())
+            .await
+            .unwrap()
+        else {
+            panic!("the hand-off was refused");
+        };
+        if goes_on {
+            let mut after = Step::new(job, "task", "After the hand-off", 91);
+            after.spec_slug = Some("after".into());
+            after.status = StepStatus::Ready;
+            repo.add_step(&after).await.unwrap();
+        }
+        if skipped {
+            sqlx::query("UPDATE steps SET status = 'skipped' WHERE id = $1")
+                .bind(*own.id.inner().as_uuid())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        complete_row(&repo, child.step_ids[0]).await;
+        complete_row(&repo, child.step_ids[2]).await;
+        repo.return_station_frame_at(&job, child.step_ids[2], &stamp())
+            .await
+            .unwrap()
+            .unwrap();
+        let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+        // Each packet that stands stays named beside the next.
+        if skipped || !goes_on {
+            standing.insert(job.to_string());
+        }
+        let named = read.packets.iter().map(|packet| packet.job_id.to_string());
+        assert_eq!(named.collect::<BTreeSet<_>>(), standing);
+        assert_eq!(read.total, standing.len());
+        let wait = &step(&repo, child.step_ids[2]).await.metadata["held_for_parent_route"];
+        assert_eq!(wait.is_object(), skipped, "{wait}");
+    }
+}
+
+/// A RETURN IN FLIGHT IS NEVER MISSED (e8ff389d, A1). The return read "no
+/// live routes" and has not committed when the publication starts: the
+/// publication waits for it, so its answer names the packet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_waits_for_a_return_that_read_no_routes() {
+    let db = TestDb::new().await;
+    let draft = routing_stations(&db).await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (job, child) = nested_terminal(&repo).await;
+    let stations = PgStations::new(db.pool.clone());
+    let staged = stations
+        .stage_routing_draft(&draft, &stamp())
+        .await
+        .unwrap();
+    // Hold the return open between its read of the routes and its commit.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_the_pop() RETURNS trigger AS $$ BEGIN
+             IF NEW.kind = 'jobs.job.station_frame_popped' THEN
+                 PERFORM pg_advisory_xact_lock(424242);
+             END IF; RETURN NEW; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER aaa_hold_the_pop BEFORE INSERT ON event_outbox
+             FOR EACH ROW EXECUTE FUNCTION hold_the_pop();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(424242)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // Backends of THIS database waiting for an advisory lock.
+    let waiting = async |expected: i64| {
+        for _ in 0..500 {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if now == expected {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+    let popping = tokio::spawn({
+        let repo = PgJobs::new(db.pool.clone());
+        let terminal = child.step_ids[2];
+        async move { repo.return_station_frame_at(&job, terminal, &stamp()).await }
+    });
+    assert!(waiting(1).await, "the return never reached its pop");
+    let publishing = tokio::spawn({
+        let stations = PgStations::new(db.pool.clone());
+        let version = draft.version;
+        async move {
+            stations
+                .publish_routing(ROUTING_PARENT, version, staged, &stamp())
+                .await
+        }
+    });
+    assert!(
+        waiting(2).await,
+        "the publication did not wait for the return"
+    );
+    assert!(
+        stations
+            .live_routing(ROUTING_PARENT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    gate.commit().await.unwrap();
+    let popped = popping.await.unwrap().unwrap().unwrap();
+    publishing.await.unwrap().unwrap();
+    assert_eq!(popped.parent_route, None);
+    let read = repo.standing_without_route(ROUTING_PARENT).await.unwrap();
+    let named: Vec<JobId> = read.packets.iter().map(|packet| packet.job_id).collect();
+    assert_eq!(named, [job]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -735,12 +1027,21 @@ async fn publish_routes(db: &TestDb, parent: &str, version: i32, rules: Value) -
 /// the enclosing station routes those to ABOVE_TARGET. Answers the
 /// parent's publication.
 async fn returning_fixture(db: &TestDb, parent_protocol: WorkflowSpec) -> Uuid {
+    let enclosing = returning_protocol("enclosing-intake", ENCLOSING);
+    returning_fixture_of(db, enclosing, parent_protocol, workflow(None)).await
+}
+
+async fn returning_fixture_of(
+    db: &TestDb,
+    enclosing: WorkflowSpec,
+    parent_protocol: WorkflowSpec,
+    child_protocol: WorkflowSpec,
+) -> Uuid {
     let stations = PgStations::new(db.pool.clone());
     let stamp = stamp();
     let mut above = workflow(None);
     above.kind = "above-target-intake".into();
     above.metadata["owner"] = json!(ABOVE_TARGET);
-    let enclosing = returning_protocol("enclosing-intake", ENCLOSING);
     let seeded = PgWorkflows::for_fixture(db.pool.clone())
         .bootstrap_reconcile(
             &[above.clone(), enclosing.clone(), parent_protocol.clone()],
@@ -773,7 +1074,7 @@ async fn returning_fixture(db: &TestDb, parent_protocol: WorkflowSpec) -> Uuid {
             .await
             .unwrap();
     }
-    station_with_parent(db, workflow(None), Some(ROUTING_PARENT)).await;
+    station_with_parent(db, child_protocol, Some(ROUTING_PARENT)).await;
     publish_routes(
         db,
         ENCLOSING,
@@ -1194,49 +1495,489 @@ async fn a_return_route_reads_a_terminal_already_completed() {
     }
 }
 
-/// One return has one continuation (6faf5509). A hand-off step of the
-/// parent resumes on this return, so a `return` row claiming it too is
-/// refused with nothing popped, until e9f31d01 builds the recorded hold.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_return_route_does_not_take_a_return_its_parents_hand_off_resumes() {
-    use boss_jobs::station_frames::{AT_STATION, HandOff};
+/// A protocol whose first step hands its packet to `station`.
+fn handing_to(mut protocol: WorkflowSpec, station: &str) -> WorkflowSpec {
+    protocol.steps[0].kind = boss_jobs::station_frames::AT_STATION.into();
+    protocol.steps[0].metadata_defaults = json!({"station": station});
+    protocol
+}
 
-    let db = TestDb::new().await;
-    let mut protocol = returning_protocol("returning-intake", ROUTING_PARENT);
-    protocol.steps[0].kind = AT_STATION.into();
-    protocol.steps[0].metadata_defaults = json!({"station": STATION});
-    returning_fixture(&db, protocol).await;
-    let repo = PgJobs::new(db.pool.clone());
-    let (job, _) = packet(&repo).await;
-    let mut parent = None;
-    for station in [ENCLOSING, ROUTING_PARENT] {
-        parent = repo
-            .admit_station_frame_at(&job, station, Uuid::new_v4(), &stamp())
+async fn handed_off(repo: &PgJobs, job: JobId, step: StepId) -> FramePushed {
+    match repo.hand_off_to_station_at(&job, step, &stamp()).await {
+        Ok(boss_jobs::station_frames::HandOff::Admitted(frame)) => frame,
+        other => panic!("the station must admit the hand-off: {other:?}"),
+    }
+}
+
+/// A PACKET IS HELD ONLY WHERE IT WOULD END UP IN TWO PLACES (5ecfe669).
+/// The parent's hand-off resumes on this return and the parent's route
+/// claims it too. A hand-off that would start another step of the parent
+/// holds the return: nothing is popped, admitted, resumed or output, the
+/// child's outcome stays, and its terminal says why. One that starts
+/// nothing resumes, and the route carries the packet on, as the published
+/// change line does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_is_held_only_when_its_hand_off_starts_other_work() {
+    // The parent's terminals wait for a mark the packet does not carry.
+    fn quiet(spec: &mut WorkflowSpec) {
+        for terminal in &mut spec.steps[1..] {
+            terminal.ready_when = "steps.intake.done AND job.metadata.marked = \"yes\"".into();
+        }
+    }
+    fn follows(spec: &mut WorkflowSpec) {
+        for terminal in &mut spec.steps[1..] {
+            terminal.ready_when = "steps.follow.done".into();
+        }
+        spec.steps.push(StepSpec {
+            title: "follow".into(),
+            kind: "task".into(),
+            ready_when: "steps.intake.done".into(),
+            ..Default::default()
+        });
+    }
+    type Change = fn(&mut WorkflowSpec);
+    const ENDS: &str = "a route up, the outcome it names";
+    // Only the ending the route up names (`tested`) can open.
+    fn only_its_own(spec: &mut WorkflowSpec) {
+        quiet(spec);
+        spec.steps[1].ready_when = "steps.intake.done".into();
+    }
+    // The route takes no ending that asks for someone, nor one of two.
+    fn asks_for_a_sign_off(spec: &mut WorkflowSpec) {
+        only_its_own(spec);
+        spec.steps[1].sign_offs_required = vec!["platform-admin".into()];
+    }
+    fn twice(spec: &mut WorkflowSpec) {
+        only_its_own(spec);
+        let mut second = spec.steps[1].clone();
+        second.title = "tested-again".into();
+        spec.steps.push(second);
+    }
+    let cases: [(&str, bool, Change, &[&str]); 10] = [
+        ("a route on, other work", true, follows, &["`follow`"]),
+        (
+            "a route on, the parent's outcomes",
+            true,
+            |_| {},
+            &["`tested`", "`failed`"],
+        ),
+        ("a route on, nothing", true, quiet, &[]),
+        ("a route up, other work", false, follows, &["`follow`"]),
+        (
+            "a route up, another of the parent's outcomes",
+            false,
+            |_| {},
+            &["`failed`"],
+        ),
+        (
+            "a route on, the outcome a route up would name",
+            true,
+            only_its_own,
+            &["`tested`"],
+        ),
+        (ENDS, false, only_its_own, &[]),
+        (
+            "a route up, an outcome that needs a sign-off",
+            false,
+            asks_for_a_sign_off,
+            &["`tested`"],
+        ),
+        (
+            "a route up, two endings of that outcome",
+            false,
+            twice,
+            &["`tested`", "`tested-again`"],
+        ),
+        ("a route up, nothing", false, quiet, &[]),
+    ];
+    for (what, to_child, change, started) in cases {
+        let db = TestDb::new().await;
+        let mut parent_protocol = handing_to(
+            returning_protocol("returning-intake", ROUTING_PARENT),
+            STATION,
+        );
+        change(&mut parent_protocol);
+        let mut child_protocol = workflow(Some("return_output.verdict"));
+        child_protocol.steps[1].fields.push(StepField {
+            required: true,
+            ..StepField::new("verdict", "string")
+        });
+        child_protocol.metadata["packet_outputs"] = json!([
+            {"step": "finish", "field": "verdict", "packet_field": "return_output.verdict"}
+        ]);
+        let enclosing = returning_protocol("enclosing-intake", ENCLOSING);
+        returning_fixture_of(&db, enclosing, parent_protocol, child_protocol).await;
+        if to_child {
+            publish_routes(
+                &db,
+                ROUTING_PARENT,
+                2,
+                json!([
+                    {"from": STATION, "outcome": "done", "to": STATION},
+                    {"from": STATION, "outcome": "refused", "to": STATION},
+                ]),
+            )
+            .await;
+        }
+        let repo = PgJobs::new(db.pool.clone());
+        let (job, _) = packet(&repo).await;
+        let mut parent = None;
+        for station in [ENCLOSING, ROUTING_PARENT] {
+            parent = repo
+                .admit_station_frame_at(&job, station, Uuid::new_v4(), &stamp())
+                .await
+                .unwrap();
+        }
+        let hand_off = parent.unwrap().step_ids[0];
+        let child = handed_off(&repo, job, hand_off).await;
+        let [inspect, terminal, not_taken] = child.step_ids[..] else {
+            panic!("three admitted steps: {:?}", child.step_ids)
+        };
+        complete_row(&repo, inspect).await;
+        let mut finish = step(&repo, terminal).await;
+        finish.status = StepStatus::Completed;
+        finish.metadata = json!({"verdict": "accepted"});
+        repo.update_step(&finish).await.unwrap();
+
+        let before = ledger(&db, job).await;
+        let answer = repo.return_station_frame_at(&job, terminal, &stamp()).await;
+        let returned: Vec<bool> = rebuilt(&db, job)
+            .await
+            .iter()
+            .map(|frame| frame.returned.is_some())
+            .collect();
+        let output =
+            repo.get_job(&job).await.unwrap().unwrap().metadata["return_output.verdict"].clone();
+        let ended = step(&repo, terminal).await;
+        let held = ended.metadata["held_for_return"].clone();
+        assert_eq!(ended.status, StepStatus::Completed, "{what}");
+        assert_eq!(ended.metadata["verdict"], "accepted", "{what}");
+
+        if started.is_empty() {
+            assert_eq!(answer.expect(what).unwrap().outcome, "done", "{what}");
+            // Enclosing, parent and child, and the child again where it is
+            // routed to. A route up waits on the parent's own terminal,
+            // that the return itself can ready; then the parent returns, and
+            // the enclosing station's own route sends the packet on.
+            let ends = what == ENDS;
+            let stack: &[bool] = match (to_child, ends) {
+                (true, _) => &[false, false, true, false],
+                (false, true) => &[false, true, true, false],
+                (false, false) => &[false, false, true],
+            };
+            assert_eq!(returned, stack, "{what}");
+            let waits = ended.metadata["held_for_parent_route"]["missing"].to_string();
+            assert_eq!(
+                waits.contains("ready_when"),
+                !to_child && !ends,
+                "{what}: {waits}"
+            );
+            assert_eq!(step(&repo, hand_off).await.status, StepStatus::Completed);
+            assert_eq!(output, "accepted", "{what}");
+            assert_eq!(held, Value::Null, "{what}");
+            continue;
+        }
+
+        let refused = answer.expect_err(what).to_string();
+        let why = held["why"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{what}: {held}"));
+        assert!(refused.contains(why), "{what}: {refused}");
+        for named in started
+            .iter()
+            .copied()
+            .chain([ROUTING_PARENT, "two places"])
+        {
+            assert!(why.contains(named), "{what}: {why}");
+        }
+        assert!(why.contains(&hand_off.to_string()), "{what}: {why}");
+        assert_eq!(held["station"], STATION, "{what}");
+        assert_eq!(held["outcome"], "done", "{what}");
+        assert_eq!(returned, [false, false, false], "{what}");
+        assert_eq!(output, Value::Null, "{what}: no output is left behind");
+        assert_eq!(step(&repo, hand_off).await.status, StepStatus::Active);
+        assert_eq!(step(&repo, not_taken).await.status, StepStatus::Pending);
+
+        // The reason is the one write, and a re-send repeats neither it
+        // nor the refusal's instant.
+        let recorded = ledger(&db, job).await;
+        assert_eq!(recorded.len(), before.len() + 1, "{what}");
+        let (_, _, kind, payload) = recorded.last().unwrap();
+        assert_eq!(kind, STEP_UPDATED, "{what}");
+        assert_eq!(payload["metadata"]["held_for_return"], held, "{what}");
+        repo.return_station_frame_at(&job, terminal, &stamp())
+            .await
+            .expect_err(what);
+        assert_eq!(ledger(&db, job).await, recorded, "{what}");
+
+        // The step door gives the same answer.
+        let app = app(&db);
+        let (status, body) = complete(&app, job, terminal).await;
+        assert_eq!(status, 409, "{what}: {body}");
+        assert!(body.contains("two places"), "{what}: {body}");
+        assert_eq!(held_for_return(&app, job, terminal).await, held, "{what}");
+    }
+}
+
+/// Wait until some backend is blocked by the one `holder` runs on.
+async fn someone_waits_on(db: &TestDb, holder: i32) {
+    for _ in 0..1_000 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("nobody came to wait on backend {holder}");
+}
+
+/// Complete `terminal` through the step door while another writer sets the
+/// packet's `marked`: the door has read the packet as it was, and the edit
+/// commits before the door's own write and the return it leads to.
+async fn complete_while_marked(
+    db: &TestDb,
+    job: JobId,
+    terminal: StepId,
+    marked: &str,
+) -> (u16, String) {
+    let mut edits = db.pool.begin().await.unwrap();
+    let editor: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *edits)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET metadata = metadata || $2 WHERE id = $1")
+        .bind(*job.inner().as_uuid())
+        .bind(json!({"marked": marked}))
+        .execute(&mut *edits)
+        .await
+        .unwrap();
+    let door = tokio::spawn({
+        let app = app(db);
+        async move { complete(&app, job, terminal).await }
+    });
+    someone_waits_on(db, editor).await;
+    edits.commit().await.unwrap();
+    door.await.unwrap()
+}
+
+/// THE ROUTE AND THE PARENT'S READINESS ARE JUDGED FROM ONE READ (backlog
+/// e5c22ea7). The parent's terminals wait on a mark the packet carries, and
+/// the mark changes after the door read the packet and before the return is
+/// judged. The return judged the packet as it stood and the readiness pass
+/// after it judged the door's older copy, so a change was routed on to the
+/// next station while its parent's terminals opened too: the two places
+/// 5ecfe669 holds a return to prevent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packet_that_moves_before_its_return_is_never_in_two_places() {
+    let mut stood = Vec::new();
+    for (read, now) in [("yes", "no"), ("no", "yes")] {
+        let db = TestDb::new().await;
+        let mut parent_protocol = handing_to(
+            returning_protocol("returning-intake", ROUTING_PARENT),
+            STATION,
+        );
+        for terminal in &mut parent_protocol.steps[1..] {
+            terminal.ready_when = "steps.intake.done AND job.metadata.marked = \"yes\"".into();
+        }
+        returning_fixture(&db, parent_protocol).await;
+        publish_routes(
+            &db,
+            ROUTING_PARENT,
+            2,
+            json!([
+                {"from": STATION, "outcome": "done", "to": STATION},
+                {"from": STATION, "outcome": "refused", "to": STATION},
+            ]),
+        )
+        .await;
+        let repo = PgJobs::new(db.pool.clone());
+        let (job, _) = packet(&repo).await;
+        let mark = json!({"marked": read}).as_object().cloned().unwrap();
+        repo.merge_job_metadata_at(&job, &mark, None, &stamp())
             .await
             .unwrap();
+        let parent = repo
+            .admit_station_frame_at(&job, ROUTING_PARENT, Uuid::new_v4(), &stamp())
+            .await
+            .unwrap()
+            .unwrap();
+        let child = handed_off(&repo, job, parent.step_ids[0]).await;
+        complete_row(&repo, child.step_ids[0]).await;
+        let (status, body) = complete_while_marked(&db, job, child.step_ids[1], now).await;
+        assert_eq!((200..300).contains(&status), now == "no", "{status} {body}");
+
+        let returned: Vec<bool> = rebuilt(&db, job)
+            .await
+            .iter()
+            .map(|frame| frame.returned.is_some())
+            .collect();
+        let mut parents = Vec::new();
+        for id in &parent.step_ids {
+            parents.push(step(&repo, *id).await.status);
+        }
+        stood.push((now, returned, parents));
     }
-    let hand_off = parent.unwrap().step_ids[0];
-    let HandOff::Admitted(child) = repo
-        .hand_off_to_station_at(&job, hand_off, &stamp())
+    use StepStatus::{Active, Completed, Pending};
+    assert_eq!(
+        stood,
+        [
+            // Routed on, so nothing of the parent's starts.
+            (
+                "no",
+                vec![false, true, false],
+                vec![Completed, Pending, Pending]
+            ),
+            // Held, so nothing is routed or started.
+            ("yes", vec![false, false], vec![Active, Pending, Pending]),
+        ]
+    );
+}
+
+/// The other half of the one read: with no route to claim the return, the
+/// steps the resumed hand-off opens are opened by the return itself, with
+/// the events and the ready stamp any promotion leaves. A step whose
+/// condition the packet does not meet stays as it was, and the readiness
+/// pass that follows at the door finds nothing left to move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_opens_what_its_hand_off_started_in_the_same_transaction() {
+    let db = TestDb::new().await;
+    let mut outer = handing_to(workflow(None), ROUTING_TARGET);
+    outer.steps[2].ready_when = "steps.inspect.done AND job.metadata.marked = \"yes\"".into();
+    station_with(&db, outer).await;
+    let mut inner = workflow(None);
+    inner.kind = TARGET_WORKFLOW.into();
+    inner.metadata["owner"] = json!(ROUTING_TARGET);
+    PgWorkflows::for_fixture(db.pool.clone())
+        .bootstrap_reconcile(&[inner], stamp().actor(), stamp().timestamp)
+        .await
+        .unwrap();
+    publish_admission_station(
+        &db,
+        ROUTING_TARGET,
+        ROUTING_TARGET,
+        TARGET_WORKFLOW,
+        Some(STATION),
+    )
+    .await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (job, _) = packet(&repo).await;
+    let (_, outer) = admit(&repo, job).await;
+    let inner = handed_off(&repo, job, outer.step_ids[0]).await;
+    complete_row(&repo, inner.step_ids[0]).await;
+    complete_row(&repo, inner.step_ids[1]).await;
+
+    let at = stamp();
+    repo.return_station_frame_at(&job, inner.step_ids[1], &at)
         .await
         .unwrap()
-    else {
-        panic!("the child must admit the hand-off");
+        .expect("the inner frame returns");
+    let opened = async || {
+        let mut read = Vec::new();
+        for id in &outer.step_ids[1..] {
+            read.push(step(&repo, *id).await.status);
+        }
+        read
     };
+    let stands = [StepStatus::Ready, StepStatus::Pending];
+    assert_eq!(opened().await, stands);
+    let finish = outer.step_ids[1];
+    let since: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT became_ready_at FROM steps WHERE id = $1")
+            .bind(*finish.inner().as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        since.map(|since| since.timestamp_micros()),
+        Some(at.timestamp.timestamp_micros())
+    );
+    let said = async || -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT kind, payload->>'status' FROM event_outbox
+              WHERE COALESCE(payload->>'step_id', payload->>'id') = $1
+                AND kind IN ('jobs.step.updated', 'step.ready.task') ORDER BY id",
+        )
+        .bind(finish.to_string())
+        .fetch_all(&db.pool)
+        .await
+        .map(|rows: Vec<(String, Option<String>)>| {
+            rows.into_iter()
+                .map(|(kind, status)| (kind, status.unwrap_or_default()))
+                .collect()
+        })
+        .unwrap()
+    };
+    let recorded = said().await;
+    assert_eq!(
+        recorded,
+        [
+            ("jobs.step.updated".to_owned(), "ready".to_owned()),
+            ("step.ready.task".to_owned(), String::new()),
+        ]
+    );
+
+    // The same request again reads the recorded return and opens nothing.
+    let (status, body) = complete(&app(&db), job, inner.step_ids[1]).await;
+    assert!((200..300).contains(&status), "{status} {body}");
+    assert_eq!(opened().await, stands);
+    assert_eq!(said().await, recorded);
+}
+
+/// The same hold one station up: the child returns, its parent's own
+/// return would be in two places, and the packet stands at the parent
+/// with that reason on the child's terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_whose_own_return_would_land_in_two_places_stands_with_the_reason() {
+    let db = TestDb::new().await;
+    returning_fixture_of(
+        &db,
+        handing_to(
+            returning_protocol("enclosing-intake", ENCLOSING),
+            ROUTING_PARENT,
+        ),
+        returning_protocol("returning-intake", ROUTING_PARENT),
+        workflow(None),
+    )
+    .await;
+    let repo = PgJobs::new(db.pool.clone());
+    let (job, _) = packet(&repo).await;
+    let enclosing = repo
+        .admit_station_frame_at(&job, ENCLOSING, Uuid::new_v4(), &stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let hand_off = enclosing.step_ids[0];
+    let parent = handed_off(&repo, job, hand_off).await;
+    complete_row(&repo, parent.step_ids[0]).await;
+    let (_, child) = admit(&repo, job).await;
     complete_row(&repo, child.step_ids[0]).await;
     complete_row(&repo, child.step_ids[1]).await;
-    let before = ledger(&db, job).await;
-    let refused = repo
-        .return_station_frame_at(&job, child.step_ids[1], &stamp())
+    repo.return_station_frame_at(&job, child.step_ids[1], &stamp())
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains(&hand_off.to_string()) && refused.contains("e9f31d01"),
-        "{refused}"
-    );
-    assert_eq!(ledger(&db, job).await, before);
+        .unwrap()
+        .expect("the child itself returns");
+
+    let returned: Vec<bool> = rebuilt(&db, job)
+        .await
+        .iter()
+        .map(|frame| frame.returned.is_some())
+        .collect();
+    assert_eq!(returned, [false, false, true]);
     assert_eq!(step(&repo, hand_off).await.status, StepStatus::Active);
+    let held = step(&repo, child.step_ids[1]).await.metadata["held_for_parent_route"].clone();
+    assert_eq!(held["station"], ROUTING_PARENT, "{held}");
+    let missing = held["missing"].to_string();
+    assert!(
+        missing.contains("two places") && missing.contains(&hand_off.to_string()),
+        "{held}"
+    );
 }
 
 /// The ops-request David's passkey approved for releasing `parent`'s held

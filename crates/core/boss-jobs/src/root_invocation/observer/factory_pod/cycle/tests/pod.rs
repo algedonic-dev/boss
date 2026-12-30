@@ -10,8 +10,8 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 
 use super::super::pod::{
-    CredentialSlot, ListNote, Listing, MountedSlot, PRESENTED_SLOT, Served, Unserved,
-    presented_file, serve,
+    CredentialSlot, ListNote, Listing, MountedSlot, PRESENTED_SLOT, Pulse, Served, Unserved, beat,
+    keep_beat, presented_file, serve,
 };
 use super::super::program::{ProgramUnbuilt, Report};
 use super::*;
@@ -88,8 +88,12 @@ async fn nothing_is_built_until_the_slot_holds_a_value() {
     .await;
     assert_eq!(run.ended, Ok(()));
     assert_eq!(run.built, ["minted"]);
-    // Waiting is said once for the stretch, not once a period.
-    assert_eq!(run.said, [Served::Waiting, Served::Started]);
+    // Waiting is said every period, so a stuck process is one that stops
+    // saying it (review 33812434 A2).
+    let (started, waited) = run.said.split_last().unwrap();
+    assert_eq!(*started, Served::Started);
+    assert!(waited.len() >= 5, "{waited:?}");
+    assert!(waited.iter().all(|s| *s == Served::Waiting), "{waited:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -139,9 +143,10 @@ async fn an_emptied_slot_stops_the_program_and_waits() {
     assert_eq!(run.ended, Ok(()));
     assert_eq!(run.built, ["one"]);
     assert_eq!(
-        run.said,
+        run.said[..3],
         [Served::Started, Served::Rotated, Served::Waiting]
     );
+    assert!(run.said[3..].iter().all(|s| *s == Served::Waiting));
 }
 
 #[tokio::test(start_paused = true)]
@@ -253,6 +258,84 @@ fn refusal() -> LaunchRefusal {
 }
 
 #[test]
+fn a_like_report_is_said_once_for_each_heartbeat() {
+    let gap = heartbeat(max_age()).num_seconds();
+    let mut pulse = Pulse::new(max_age());
+    assert!(pulse.due(at(0)), "the first is said");
+    assert!(!pulse.due(at(10)));
+    assert!(!pulse.due(at(gap - 1)));
+    assert!(pulse.due(at(gap)), "and again after a heartbeat");
+    assert!(!pulse.due(at(gap + 10)));
+    pulse.restart();
+    assert!(pulse.due(at(gap + 20)), "news again after something else");
+}
+
+#[tokio::test]
+async fn every_beat_dates_the_file_and_a_failed_one_is_told() {
+    let dir = boss_testing::scratch_dir("factory-observer-keeps-beat");
+    let file = dir.join("beat");
+    beat(&file).await.unwrap();
+    let old = std::time::SystemTime::now() - StdDuration::from_secs(400);
+    let age_it = || {
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(old))
+            .unwrap()
+    };
+    let dated = || std::fs::metadata(&file).and_then(|m| m.modified()).unwrap();
+    age_it();
+    assert!(dated() < old + StdDuration::from_secs(1));
+
+    let (beats, heard) = watch::channel(());
+    let failures = RefCell::new(0);
+    tokio::join!(
+        keep_beat(&file, heard, |_| *failures.borrow_mut() += 1),
+        async {
+            beats.send_replace(());
+            for _ in 0..200 {
+                if dated() > old + StdDuration::from_secs(300) {
+                    break;
+                }
+                sleep(StdDuration::from_millis(10)).await;
+            }
+            assert!(dated() > old + StdDuration::from_secs(300), "no new date");
+            drop(beats);
+        }
+    );
+    assert_eq!(*failures.borrow(), 0);
+
+    let (beats, heard) = watch::channel(());
+    beats.send_replace(());
+    drop(beats);
+    let failures = RefCell::new(0);
+    let nowhere = dir.join("not-there/beat");
+    keep_beat(&nowhere, heard, |_| *failures.borrow_mut() += 1).await;
+    assert_eq!(*failures.borrow(), 1, "a beat that could not be written");
+}
+
+#[test]
+fn a_failed_read_is_told_from_a_reading_that_proves_nothing() {
+    use crate::root_invocation::observer::factory_pod::cycle::NoEvidence;
+    let invocation = Uuid::from_u128(7);
+    for unread in [
+        NoEvidence::LaunchMissing(invocation),
+        NoEvidence::LaunchUnreadable(refusal()),
+        NoEvidence::OtherLaunch(invocation),
+        NoEvidence::Unreadable("403".into()),
+    ] {
+        assert!(unread.is_unread(), "{unread}");
+    }
+    for read in [
+        NoEvidence::Absent,
+        NoEvidence::AnotherPod,
+        NoEvidence::RanAfterStop,
+    ] {
+        assert!(!read.is_unread(), "{read}");
+    }
+}
+
+#[test]
 fn a_whole_list_resets_the_count_and_the_date() {
     let mut listing = Listing::new(max_age(), at(0));
     let why = refusal();
@@ -323,5 +406,29 @@ fn reports_about_roots_are_not_about_the_list() {
     assert_eq!(
         listing.note(&Report::Round(invocation, &CycleOutcome::NotDue), at(3)),
         None
+    );
+}
+
+/// A list still arriving is neither whole nor failed: it moves no date and
+/// no count, and is overdue once the gap is.
+#[test]
+fn a_page_is_progress_and_not_a_whole_list() {
+    let gap = heartbeat(max_age()).num_seconds();
+    let why = refusal();
+    let mut listing = Listing::new(max_age(), at(0));
+    listing.note(&Report::Unlisted(&why), at(10));
+    for (seconds, overdue) in [(20, false), (gap - 1, false), (gap, true)] {
+        assert_eq!(
+            listing.note(&Report::Paged, at(seconds)),
+            Some(ListNote::Underway {
+                since: at(0),
+                overdue
+            }),
+            "{seconds}"
+        );
+    }
+    assert_eq!(
+        listing.note(&Report::Listed(1), at(gap + 1)),
+        Some(ListNote::Whole { after_failed: 1 })
     );
 }

@@ -96,7 +96,7 @@ impl Fixture {
              case \"$*\" in\n\
                *--no-run*)\n\
                  if [ -n \"${STUB_BUILD_FAIL:-}\" ]; then\n\
-                   echo 'error: could not compile'\n\
+                   echo \"${STUB_BUILD_WORDS:-error: could not compile}\"\n\
                    exit \"$STUB_BUILD_FAIL\"\n\
                  fi\n\
                  i=1\n\
@@ -682,6 +682,33 @@ fn a_test_run_says_how_many_binaries_it_must_reach_before_it_starts() {
             == 1,
         "the real run must still happen, once, with the argv it was given: {out}"
     );
+}
+
+/// A test file that is a module of a group is asked for by its own name, and
+/// cargo only says there is no such target: two runs were lost to it on
+/// 2026-12-29.
+#[test]
+fn a_test_file_inside_a_group_is_answered_with_its_groups_target() {
+    let f = Fixture::new("group");
+    let wt = f.worktree("agent-group");
+    let groups = wt.join("crates/core/boss-x/tests/groups");
+    std::fs::create_dir_all(&groups).unwrap();
+    std::fs::write(groups.join("doors_2.rs"), "mod a_door;\nmod a_door_too;\n").unwrap();
+    let ask = |words: &str| {
+        let env = [("STUB_BUILD_FAIL", "101"), ("STUB_BUILD_WORDS", words)];
+        f.run(&wt, &f.root.join("no-such-seed"), &env)
+    };
+    let (rc, out) = ask("error: no test target named `a_door` in `boss-x` package");
+    assert_eq!(rc, 101, "{out}");
+    let answer = "is part of a group: cargo test -p boss-x --test group_doors_2 a_door";
+    assert!(
+        out.lines()
+            .any(|l| l == format!("wt-cargo: a_door {answer}")),
+        "{out}"
+    );
+    let (rc, out) = ask("error: no test target named `nowhere` in `boss-x` package");
+    assert_eq!(rc, 101, "{out}");
+    assert!(!out.contains("is part of a group"), "{out}");
 }
 
 /// The count pass IS the build, so a build that fails must fail there

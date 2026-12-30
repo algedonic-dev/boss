@@ -18,9 +18,8 @@
 # an fsync becomes at the device. Two reads a fixed interval apart give,
 # per device, the interval's writes, flushes and time spent, and from
 # them the MEAN write latency and the MEAN flush latency. The Talos
-# `disks` resource names the drive (model, serial, size, transport), as
-# `talos-get <node> disks` does, so the figure lands beside the drive it
-# describes.
+# `disks` resource supplies model, size and transport, so the figure
+# lands beside the drive it describes. The report omits disk serials.
 #
 # WHAT A FIGURE MEANS, said here so a reader does not over-read it. The
 # kernel's "time spent" is the sum of each request's own time, so
@@ -39,12 +38,14 @@
 # diskstats_show), while the I/O counts are 64-bit. Summed per-request
 # time on a busy device with a deep queue passes 2^32 ms in days, so an
 # interval can span a wrap and read as a negative delta. A time field
-# that fell is taken modulo 2^32, and the line says so, only when both
-# reads fit 32 bits and the requests it accrues with advanced (time
-# accrues only as requests finish; a second wrap inside 30 s would need
-# ~140,000 requests in flight). Any count that fell, or a fallen time
-# with nothing completed, is a reset or a re-created device, and gets no
-# figure.
+# that fell is taken modulo 2^32 only when both reads fit 32 bits, the
+# corresponding completion count advanced, and the increment is less
+# than 2^31 ms. A wrapped request-time delta also needs corroboration
+# from the weighted delta and the complete set of request-time fields.
+# Summed request time may exceed elapsed time because requests overlap
+# and may have started before the interval. Busy time is wall time.
+# The report names and caps overages of up to 10 ms (one tick at 100 Hz)
+# and withholds the percentage for larger overages.
 #
 # THE BOUND. The node is one DNS label the estate registry declares, not
 # retired, with a `talos-*` role (a control plane may be READ); its
@@ -101,11 +102,11 @@ talos_call() {
     fi
 }
 
-# The drives, by kernel name: id, model, serial, size as Talos prints it,
+# The drives, by kernel name: id, model, size as Talos prints it, and
 # transport. A disk Talos does not list is still reported, named so.
 talos_call "$WORK/disks.json" get disks -o json
 jq -rs '.[] | select((.metadata.id // "") != "")
-        | [.metadata.id, (.spec.model // ""), (.spec.serial // ""), (.spec.pretty_size // ""), (.spec.transport // "")]
+        | [.metadata.id, (.spec.model // ""), (.spec.pretty_size // ""), (.spec.transport // "")]
         | map(tostring | gsub("[\t\n]"; " ")) | @tsv' "$WORK/disks.json" > "$WORK/disks.tsv" 2> "$WORK/disks.jq" \
     || node_fail "talosctl -n $NODE_ADDRESS get disks -o json did not answer the disks resource: $(tr '\n' ' ' < "$WORK/disks.jq" | cut -c1-300)"
 
@@ -125,7 +126,6 @@ function skipped(name) { return name ~ /^(loop|ram|zram)[0-9]+$/ }
 function describe(name,    disk, rest, s) {
     if (name in isdisk) {
         s = (model[name] != "" ? model[name] : "no model in the disks resource")
-        if (serial[name] != "") s = s ", serial " serial[name]
         if (psize[name] != "") s = s ", " psize[name]
         if (transport[name] != "") s = s ", " transport[name]
         return s
@@ -142,6 +142,7 @@ BEGIN {
     # The time fields the kernel prints as a 32-bit %u, each with the
     # count it accrues alongside (0: any completion; see the header).
     TWO32 = 4294967296
+    BUSY_SLACK_MS = 10
     timeof[7] = 4;  timename[7] = "read ms (field 7)"
     timeof[11] = 8; timename[11] = "write ms (field 11)"
     timeof[13] = 0; timename[13] = "io ms (field 13)"
@@ -150,7 +151,7 @@ BEGIN {
     timeof[20] = 19; timename[20] = "flush ms (field 20)"
     while ((getline line < dfile) > 0) {
         split(line, f, "\t")
-        isdisk[f[1]] = 1; model[f[1]] = f[2]; serial[f[1]] = f[3]; psize[f[1]] = f[4]; transport[f[1]] = f[5]
+        isdisk[f[1]] = 1; model[f[1]] = f[2]; psize[f[1]] = f[3]; transport[f[1]] = f[4]
     }
     close(dfile)
 }
@@ -181,7 +182,7 @@ END {
             continue
         }
         n = nf[1, name] < nf[2, name] ? nf[1, name] : nf[2, name]
-        back = 0; wrapped = ""
+        back = 0; busy_wrapped = 0; wrapped = ""
         split("", d)
         for (i = 4; i <= n; i++) d[i] = v[2, name, i] - v[1, name, i]
         # A count that fell is a reset; field 12 is the I/O in flight NOW,
@@ -198,6 +199,7 @@ END {
                 # A small backwards jump is not evidence of a wrap: a
                 # re-created device can have larger counts but lower times.
                 if (d[i] >= TWO32 / 2) back = 1
+                else if (i == 13) busy_wrapped = 1
                 else wrapped = wrapped (wrapped == "" ? "" : ", ") timename[i]
             } else back = 1
         }
@@ -205,11 +207,27 @@ END {
             print "    counters went backwards between the two reads (the device was reset or re-created), so no figure is given"
             continue
         }
+        if (wrapped != "") {
+            # Modern diskstats_show sums read, write, discard and flush
+            # nanoseconds before flooring weighted time to milliseconds.
+            # Each snapshot can have 0..3 ms of rounding remainder.
+            skew = d[14] - (d[7] + d[11] + d[18] + d[20])
+            if (n < 20 || skew < -3 || skew > 3) {
+                print "    weighted io ms does not corroborate the wrapped request time, so no figure is given"
+                continue
+            }
+        }
+        ioms = d[13]
+        busy_valid = ioms <= ms + BUSY_SLACK_MS
+        if (busy_wrapped && busy_valid)
+            wrapped = wrapped (wrapped == "" ? "" : ", ") timename[13]
         if (wrapped != "")
             print "    " wrapped " wrapped past 2^32 between the reads: the kernel prints time as a 32-bit count, so each is taken modulo 2^32"
-        reads = d[4]; rms = d[7]; writes = d[8]; wsect = d[10]; wms = d[11]; ioms = d[13]; wq = d[14]
-        # Busy time is wall time, unlike summed request and weighted time.
-        if (ioms > ms) ioms = ms
+        if (busy_valid && ioms > ms) {
+            printf "    busy time %.0f ms capped to %.0f ms within %.0f ms slack\n", ioms, ms, BUSY_SLACK_MS
+            ioms = ms
+        }
+        reads = d[4]; rms = d[7]; writes = d[8]; wsect = d[10]; wms = d[11]; wq = d[14]
         if (writes > 0) {
             printf "    writes %.0f (%.1f/s, %.1f MB/s), %.0f ms spent, mean write %.2f ms\n", writes, writes / secs, wsect * 512 / 1e6 / secs, wms, wms / writes
             if (wms / writes > worst_w) { worst_w = wms / writes; worst_wn = name; worst_wc = writes }
@@ -226,7 +244,9 @@ END {
         }
         if (reads > 0) printf "    reads %.0f, mean read %.2f ms; ", reads, rms / reads
         else printf "    reads 0; "
-        printf "busy %.1f%% of the interval, mean queue %.2f\n", ioms / ms * 100, wq / ms
+        if (busy_valid) printf "busy %.1f%% of the interval, ", ioms / ms * 100
+        else printf "busy unread (io ms %.0f ms exceeds the %.0f ms measured interval plus %.0f ms slack), ", ioms, ms, BUSY_SLACK_MS
+        printf "mean queue %.2f\n", wq / ms
     }
     if (worst_f >= 0) printf "worst mean flush: %s %.2f ms over %.0f flushes\n", worst_fn, worst_f, worst_fc
     else print "worst mean flush: none — no device reported a flush figure for the interval"

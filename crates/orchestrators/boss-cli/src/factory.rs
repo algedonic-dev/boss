@@ -61,9 +61,13 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use crate::session_window;
+
+mod published_seats;
+mod seat_parity;
 
 /// The factory: the actor infra/dev/factory-loop.sh supervises, its
 /// `FACTORY_SESSION_ACTOR` default (a test holds the two equal).
@@ -108,6 +112,23 @@ pub enum Cmd {
 
 #[derive(clap::Subcommand)]
 pub enum FactoryAction {
+    /// Compare the legacy seat file with the exact saved draft identified by its receipt.
+    CompareSeats {
+        /// Revision number on the saved draft's receipt.
+        #[arg(long)]
+        revision: NonZeroU64,
+        /// SHA-256 digest on the saved draft's receipt.
+        #[arg(long)]
+        digest: String,
+        /// Archived seat table to compare with the saved draft.
+        #[arg(long)]
+        seats_file: PathBuf,
+    },
+    /// Print the published factory seats as the seat table's columns, the
+    /// default seat first. Read-only. Exits 3 when no revision is published
+    /// and 1 when that could not be read or the revision is not valid;
+    /// neither prints a table.
+    Seats,
     /// Restart a stalled factory: exactly one bounded act, recorded.
     /// The supervised loop running is left alone; an interactive codex
     /// idle at its prompt is woken with a labelled peer message (a busy
@@ -144,6 +165,17 @@ pub enum PeerAction {
 
 pub async fn dispatch(cmd: Cmd) -> Result<()> {
     match cmd {
+        Cmd::Factory {
+            action:
+                FactoryAction::CompareSeats {
+                    revision,
+                    digest,
+                    seats_file,
+                },
+        } => seat_parity::compare_saved_draft(revision, &digest, &seats_file).await,
+        Cmd::Factory {
+            action: FactoryAction::Seats,
+        } => published_seats::print().await,
         Cmd::Factory {
             action: FactoryAction::Restart { why, why_file },
         } => {
@@ -785,13 +817,9 @@ mod tests {
         assert_eq!(spellings(&json!({"error": "dark"}), FACTORY_ACTOR), None);
     }
 
-    /// CLAUDE.md §9a: the factory actor is the one factory-loop.sh
-    /// supervises with no seat named. Since b513514c the seat is a row of
-    /// infra/dev/seats.tsv, and since review 0d65ef4c B2 (2026-11-20) a
-    /// bare start holds no defaults of its own: its awk takes seats.tsv's
-    /// first row and the actor is that row's third column. So the pin holds
-    /// that mechanism, not a literal, and the first row's actor equal to
-    /// FACTORY_ACTOR (backlog 4485102b: the old literal pin went red).
+    /// A bare start takes the actor from the first published row. The
+    /// recovery path checks that the published default still signs as
+    /// FACTORY_ACTOR (published_seats::tests::launch).
     #[test]
     fn the_factory_actor_is_the_one_the_loop_supervises() {
         let lp = tree("infra/dev/factory-loop.sh");
@@ -805,25 +833,13 @@ mod tests {
         );
         assert!(
             lp.contains(r#"(s == "" || $1 == s) { print $1, $2, $3, $4, $5, $7; exit }"#),
-            "with no seat named, factory-loop.sh must take seats.tsv's first row"
+            "with no seat named, factory-loop.sh takes the first published row"
         );
         assert!(
             lp.contains(
                 r#"read -r seat_name kind seat_actor seat_prompt seat_pause seat_pull <<<"$row""#
             ),
             "the seat's actor must be its row's third column"
-        );
-        let seats = tree("infra/dev/seats.tsv");
-        let first = seats
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
-            .expect("seats.tsv's first seat");
-        let cols: Vec<&str> = first.split_whitespace().collect();
-        assert_eq!(
-            cols.get(2).copied(),
-            Some(FACTORY_ACTOR),
-            "seats.tsv's first seat (the loop's default) must sign as {FACTORY_ACTOR}: {first}"
         );
     }
 
@@ -1118,6 +1134,25 @@ mod tests {
         assert_eq!(v["helper_exit"], 0);
         assert_eq!(v["helper_stderr"], "");
         assert!(!v.to_string().contains("Read your orders"), "{v}");
+    }
+
+    #[test]
+    fn factory_seat_parity_requires_an_exact_saved_revision() {
+        let command = ["boss", "factory", "compare-seats", "--revision", "1"];
+        let digest = "a".repeat(64);
+        assert!(crate::Cli::try_parse_from(command).is_err());
+        assert!(
+            crate::Cli::try_parse_from(command.into_iter().chain(["--digest", &digest])).is_err()
+        );
+        assert!(
+            crate::Cli::try_parse_from(command.into_iter().chain([
+                "--digest",
+                &digest,
+                "--seats-file",
+                "archived-seats.tsv",
+            ]))
+            .is_ok()
+        );
     }
 
     #[test]

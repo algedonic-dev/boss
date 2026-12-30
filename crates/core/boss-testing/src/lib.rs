@@ -77,7 +77,7 @@ pub use signals::with_default_signals;
 pub use test_db::TestDb;
 pub use toolchain::pinned_toolchain;
 pub use tree::{
-    CRATE_PIN_FILE_PATTERN, CRATE_PIN_TEST_PATTERN, LINT_LIB_DIRS, TREE_WIDE_FILE_PATTERN,
-    TREE_WIDE_TEST_PATTERN, copy_gate_sh, copy_lint_libs, dispatcher_rules_dir, repo_root,
-    tree_match, tree_wide_pattern, tunnel_ingress_summary,
+    CRATE_PIN_FILE_PATTERN, CRATE_PIN_TEST_PATTERN, LINT_LIB_DIRS, PREFLIGHT_PIN_FILE_PATTERN,
+    TREE_WIDE_FILE_PATTERN, TREE_WIDE_TEST_PATTERN, copy_gate_sh, copy_lint_libs,
+    dispatcher_rules_dir, repo_root, tree_match, tree_wide_pattern, tunnel_ingress_summary,
 };

@@ -2,6 +2,8 @@
 // Partitions use measured/declared LPT costs; only the FULL gate proves runtime.
 #[path = "../a_volume_df_did_not_answer_refuses_the_floor.rs"]
 mod a_volume_df_did_not_answer_refuses_the_floor;
+#[path = "../audit_log_check_sh.rs"]
+mod audit_log_check_sh;
 #[path = "../dev_build_volume_class.rs"]
 mod dev_build_volume_class;
 #[path = "../every_instance_volume_is_read_from_outside_the_cluster.rs"]
@@ -18,6 +20,8 @@ mod move_volume_replica_to_disk_sh;
 mod node_disk_usage_sh;
 #[path = "../read_longhorn_node_tags_sh.rs"]
 mod read_longhorn_node_tags_sh;
+#[path = "../rebuild_a_damaged_index_sh.rs"]
+mod rebuild_a_damaged_index_sh;
 #[path = "../rebuild_a_failed_replica_sh.rs"]
 mod rebuild_a_failed_replica_sh;
 #[path = "../remove_longhorn_orphan_sh.rs"]

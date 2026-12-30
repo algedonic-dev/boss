@@ -71,6 +71,15 @@ case "$unit" in
         else
             printf 'LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=1\nType=oneshot\n'
         fi ;;
+    estate-observe-host.service)
+        case "${STUB_HOST:-ok}" in
+        tolerated)
+            printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=1\nType=oneshot\n' ;;
+        unread)
+            printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nExecMainStatus=1\nType=oneshot\n' ;;
+        *)
+            printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nType=oneshot\n' ;;
+        esac ;;
     *)
         printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nType=oneshot\n' ;;
 esac
@@ -321,6 +330,55 @@ fn a_dead_waker_on_the_forge_is_a_red_unit_on_the_estate_record() {
         .filter(|u| u["healthy"] != true)
         .count();
     assert_eq!(red, 1, "only the waker is red: {obs}");
+}
+
+/// A DASH LINE SYSTEMD TOLERATED IS NOT A RED UNIT (backlog d08b7903).
+/// The reading this item was filed on, 2026-11-23, and read again at
+/// 03:46Z and 03:51Z on 2026-12-24: estate-observe-host.service
+/// inactive/dead, `Result=success`, `ExecMainStatus=1`, its journal
+/// saying "Deactivated successfully". The status was the exit of its
+/// third, `-`-prefixed ExecStart (observe-volumes.sh, curl exit 7 against
+/// the jobs API) — a line the unit file says "never fails this unit", and
+/// systemd agreed. The observer judged ExecMainStatus on its own, so one
+/// such run stood in three consecutive comparisons and filed an urgent
+/// ESTATE ALARM thirteen times. Systemd's Result is the verdict; the
+/// status still rides the reading as evidence.
+#[test]
+fn a_dash_line_systemd_tolerated_is_not_a_red_unit() {
+    let forge = Forge::new("tolerated");
+    let run = forge.observe(
+        Some("cluster-operator,ops-runner"),
+        &[("STUB_CONVERGE", "ok"), ("STUB_HOST", "tolerated")],
+    );
+    assert_eq!(run.rc, 0, "{}", run.text);
+    let obs = forge.posted();
+    let node = &obs["nodes"][0];
+    let host = unit(node, "estate-observe-host.service");
+    assert_eq!(host["healthy"], true, "{host}");
+    assert_eq!(host["result"], "success", "{host}");
+    assert_eq!(
+        host["exec_main_status"], 1,
+        "the tolerated exit is still recorded: {host}"
+    );
+    assert_eq!(node["healthy"], true, "{obs}");
+}
+
+/// The control for the test above: Result is what makes a nonzero status
+/// tolerable, so a reading that carries no Result is not read as one
+/// that said success (a missing answer is not a pass). The other half —
+/// `Result=exit-code` with status 1 stays red — is the failed converge
+/// in the first test of this file.
+#[test]
+fn a_nonzero_status_with_no_result_stays_a_red_unit() {
+    let forge = Forge::new("unread-result");
+    let run = forge.observe(
+        Some("cluster-operator,ops-runner"),
+        &[("STUB_CONVERGE", "ok"), ("STUB_HOST", "unread")],
+    );
+    assert_eq!(run.rc, 1, "{}", run.text);
+    let obs = forge.posted();
+    let host = unit(&obs["nodes"][0], "estate-observe-host.service");
+    assert_eq!(host["healthy"], false, "{host}");
 }
 
 /// Without the ops-runner role the forge installs no runner, so there is

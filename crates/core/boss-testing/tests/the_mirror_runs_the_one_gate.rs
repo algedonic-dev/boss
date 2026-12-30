@@ -100,6 +100,26 @@ fn the_mirror_ci_runs_the_full_gate() {
     }
 }
 
+/// The gate runs in a process list of its own, as in the cluster's pod, and
+/// as the runner's account, not root (backlog 317074a4): beside another
+/// account's processes the build launcher's tests can say of no robot that
+/// it ended.
+#[test]
+fn the_mirror_gate_sees_no_other_accounts_processes() {
+    let yml = mirror_ci();
+    let step = yml
+        .split("      - name: ")
+        .find(|step| step.starts_with("Gate\n"))
+        .expect("the workflow has a step named Gate");
+    for part in [
+        "sudo -E unshare --pid --fork --kill-child --mount-proc",
+        "setpriv --reuid \"$(id -u)\" --regid \"$(id -g)\" --init-groups",
+        "infra/gate.sh",
+    ] {
+        assert!(step.contains(part), "{MIRROR_CI}: no `{part}` in:\n{step}");
+    }
+}
+
 /// Environment setup stays in the workflow; checks do not. An inline
 /// check beside the script call is the two-definition state §9a names.
 #[test]

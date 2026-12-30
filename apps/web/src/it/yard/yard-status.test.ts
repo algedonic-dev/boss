@@ -183,6 +183,8 @@ describe('parseYardStatus', () => {
         folded_into: null,
         // ...so no spent carrier either (design 2f75d67d D2).
         carrier_spent: null,
+        // ...and no car its work landed in (backlog 36845335).
+        landed_in: null,
       },
     ]);
     expect(parseYardStatus({}).held_cars).toEqual([]);
@@ -207,20 +209,40 @@ describe('parseYardStatus', () => {
         { id: 'same', owed: 'repair', release: { head_matches: true, refusal } },
         { id: 'same-2', owed: 'repair', release: { head_matches: true, refusal } },
         { id: 'legacy', release: { head_matches: false, refusal } },
-        { id: 'unknown', owed: 'first-review' },
+        { id: 'unknown', owed: 'a-later-class' },
+        { id: 'inherited', owed: 'toString' },
       ],
     });
 
     expect(held.map(row => row.owed)).toEqual([
-      're-review', 'repair', 'repair', undefined, undefined,
+      're-review', 'repair', 'repair', undefined, undefined, undefined,
     ]);
     expect(held.map(heldCarOwed)).toEqual([
-      'awaiting re-review', 'awaiting repair', 'awaiting repair', null, null,
+      'awaiting re-review', 'awaiting repair', 'awaiting repair', null, null, null,
     ]);
-    expect(heldCarOwedSummary(held)).toBe('1 awaiting re-review, 2 awaiting repair');
+    expect(heldCarOwedSummary(held)).toBe('2 awaiting repair, 1 awaiting re-review');
     expect(heldCarOwedSummary(held.slice(3))).toBe('');
     expect(held[0]?.release?.refusal).toBe(refusal);
     expect(releasableHeld(held)).toEqual([]);
+  });
+
+  test('the held lane names every class a held car can be owed (backlog 8493ca22)', () => {
+    const { held_cars: held } = parseYardStatus({
+      held_cars: [
+        { id: 'never', owed: 'first-review' },
+        { id: 'released', owed: 'release' },
+        { id: 'named', owed: 'reserved' },
+        { id: 'named-2', owed: 'reserved' },
+      ],
+    });
+
+    expect(held.map(heldCarOwed)).toEqual([
+      'awaiting a first review', 'awaiting release',
+      'reserved for a named releaser', 'reserved for a named releaser',
+    ]);
+    expect(heldCarOwedSummary(held)).toBe(
+      '1 awaiting a first review, 1 awaiting release, 2 reserved for a named releaser',
+    );
   });
 
   // WHAT A HELD CAR'S RELEASE RESTS ON (backlog ed8e5c85). The server
@@ -1552,6 +1574,18 @@ describe('heldCarFold', () => {
     expect(said).toContain('boss car fold c0ffee00-0000-4000-8000-000000000000 --undo --why');
     expect(s.held_cars[1]!.carrier_spent).toBeNull();
     expect(heldCarFold(s.held_cars[1]!)).toContain('lands when that car lands');
+  });
+
+  // Backlog 36845335: a car whose work landed inside another says which,
+  // and whether this viewer may close it; anything else is no landing.
+  test('reads the car a held car’s work landed in, and why it may not be closed here', () => {
+    const at = (landed_in: unknown) =>
+      parseYardStatus({ held_cars: [{ ...row, landed_in }] }).held_cars[0]!.landed_in;
+    expect(at({ carrier: 'a4d3f84e', refusal: null })).toEqual({ carrier: 'a4d3f84e', refusal: null });
+    expect(at({ carrier: 'a4d3f84e', refusal: 'reserved' })).toEqual({ carrier: 'a4d3f84e', refusal: 'reserved' });
+    for (const none of [undefined, null, 'a4d3f84e', { carrier: ' ' }, { refusal: null }]) {
+      expect(at(none)).toBeNull();
+    }
   });
 
   // Review 0ff9804f F1: the REASON CELL printed the stored hold reason

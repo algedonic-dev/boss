@@ -225,6 +225,8 @@ pub(super) fn region(
         // Folded in by the regions read from the moves record
         // (`crate::moves::with_undeclared`); unread until then.
         undeclared: None,
+        // Joined by the handler, last ([`super::plans`]).
+        plan: None,
     }
 }
 

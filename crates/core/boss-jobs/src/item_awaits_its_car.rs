@@ -29,17 +29,18 @@
 //! they were admitted under until `boss job convert` moves them, which
 //! `protocol_conversion` admits because their `build` is not yet done.
 
-use crate::car::{ALSO_ANSWERS, BACKLOG_ITEM};
 use crate::completion_contract::{CompletionContract, Unread};
 use crate::port::{JobFilter, JobsRepository};
 use anyhow::Result;
 use async_trait::async_trait;
 use boss_core::job::{Job, JobId, JobStatus, Step};
+use boss_core::partition::Partition;
 use serde_json::Value;
 use std::sync::Arc;
 
 /// The contract's name, as the `build` row declares it.
 pub const NAME: &str = "item-awaits-its-car-v1";
+pub const BUILD_EVIDENCE: &str = "backlog-build-evidence-v1";
 
 /// One page of the car read. The reads page until the rows held agree
 /// with `total`, so this bounds a page, never the answer.
@@ -50,13 +51,20 @@ pub struct ItemAwaitsItsCar<R: JobsRepository> {
 }
 
 impl<R: JobsRepository> ItemAwaitsItsCar<R> {
-    /// Every open car matching `filter`, paged until the rows agree with
-    /// the total — a limit is not a filter.
-    async fn open_cars(&self, filter: JobFilter) -> Result<Vec<Job>> {
+    /// The cars that answer `item` through the links the arrival rule
+    /// follows, with their steps. Page only the matching cars until the
+    /// number read agrees with the query total.
+    async fn answering(
+        &self,
+        item: &JobId,
+        status: Option<JobStatus>,
+        partition: Option<Partition>,
+    ) -> Result<Vec<(Job, Vec<Step>)>> {
         let filter = JobFilter {
-            kind: Some("ship-a-change".into()),
-            status: Some(JobStatus::Open),
-            ..filter
+            answering_item: Some(*item),
+            status,
+            partition,
+            ..JobFilter::default()
         };
         let mut cars = Vec::new();
         loop {
@@ -68,43 +76,17 @@ impl<R: JobsRepository> ItemAwaitsItsCar<R> {
             let empty = page.is_empty();
             cars.extend(page);
             if cars.len() as i64 >= total {
-                return Ok(cars);
+                break;
             }
             if empty {
                 return Err(Unread::Linked(format!(
-                    "the open cars read {} of {total} rows and then an empty page",
+                    "the answering-car query read {} of {total} rows and then an empty page",
                     cars.len()
                 ))
                 .into());
             }
         }
-    }
-
-    /// The open cars that answer `item`, with their steps: the one whose
-    /// `backlog_item` it is, and each whose `also_answers` lists it —
-    /// exactly the two links the arrival rule follows.
-    async fn answering(&self, item: &JobId) -> Result<Vec<(Job, Vec<Step>)>> {
-        let id = item.to_string();
-        let mut cars = self
-            .open_cars(JobFilter {
-                metadata_contains: Some(serde_json::json!({ BACKLOG_ITEM: id })),
-                ..JobFilter::default()
-            })
-            .await?;
-        let listing = self
-            .open_cars(JobFilter {
-                metadata_has: Some(ALSO_ANSWERS.into()),
-                ..JobFilter::default()
-            })
-            .await?;
-        cars.extend(listing.into_iter().filter(|car| {
-            car.metadata
-                .get(ALSO_ANSWERS)
-                .and_then(Value::as_array)
-                .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id.as_str())))
-        }));
         cars.sort_by_key(|car| *car.id.inner().as_uuid());
-        cars.dedup_by_key(|car| car.id);
         let ids: Vec<JobId> = cars.iter().map(|car| car.id).collect();
         let steps = self
             .jobs
@@ -123,6 +105,26 @@ impl<R: JobsRepository> ItemAwaitsItsCar<R> {
             })
             .collect())
     }
+
+    /// When each landed car that answers `item` was proven.
+    pub(crate) async fn proven_answers(
+        &self,
+        item: &Job,
+    ) -> Result<Vec<chrono::DateTime<chrono::Utc>>> {
+        let cars = self.answering(&item.id, None, Some(item.partition)).await?;
+        Ok(cars
+            .iter()
+            .filter(|(car, _)| landed(car))
+            .filter_map(|(_, steps)| crate::required_observation::proven_at(steps))
+            .collect())
+    }
+}
+
+fn landed(car: &Job) -> bool {
+    matches!(car.status, JobStatus::Open | JobStatus::Closed)
+        && crate::car::is_landed(
+            &serde_json::json!({ "status": car.status, "metadata": car.metadata }),
+        )
 }
 
 /// The refusal, naming the car, where it stands in the shed, and what
@@ -152,10 +154,69 @@ impl<R: JobsRepository + 'static> CompletionContract for ItemAwaitsItsCar<R> {
         _step: &Step,
         _actor: &boss_policy_client::User,
     ) -> Result<()> {
-        let cars = self.answering(&job.id).await?;
+        let cars = self.answering(&job.id, Some(JobStatus::Open), None).await?;
         match crate::regions::awaiting_proof(&cars).first() {
             Some((car, _)) => anyhow::bail!(refusal(car)),
             None => Ok(()),
         }
+    }
+}
+
+/// Backlog-item's new build contract keeps the former shed check for
+/// every route and requires affirmative car evidence for a fieldless
+/// completion. The arrival rule calls after the car's merged terminal,
+/// so its fieldless completion reads that same proof from the record.
+pub struct BuildEvidence<R: JobsRepository> {
+    pub cars: ItemAwaitsItsCar<R>,
+    pub clock: Arc<dyn boss_clock_client::ClockClient>,
+}
+
+#[async_trait]
+impl<R: JobsRepository + 'static> CompletionContract for BuildEvidence<R> {
+    async fn validate(
+        &self,
+        job: &Job,
+        step: &Step,
+        _actor: &boss_policy_client::User,
+    ) -> Result<()> {
+        // The authored field validator checks the explicit disposition
+        // next. Its accepted values route to proof, to a reading over
+        // time (`required_observation`) or to withdrawal.
+        let explicit = step.metadata.get("disposition").is_some();
+        let cars = self
+            .cars
+            .answering(
+                &job.id,
+                explicit.then_some(JobStatus::Open),
+                Some(job.partition),
+            )
+            .await?;
+        if let Some((car, _)) = crate::regions::awaiting_proof(&cars).first() {
+            anyhow::bail!(refusal(car));
+        }
+        if step.metadata.get("disposition").and_then(Value::as_str)
+            == Some(crate::required_observation::DISPOSITION)
+        {
+            return crate::required_observation::admit(
+                self.cars.jobs.as_ref(),
+                step,
+                self.clock.now().await.now,
+            )
+            .await;
+        }
+        if explicit {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            cars.iter().any(|(car, steps)| {
+                landed(car)
+                    && steps.iter().any(|step| {
+                        step.spec_slug.as_deref() == Some("proven")
+                            && step.status == boss_core::job::StepStatus::Completed
+                    })
+            }),
+            "build needs a proven answering car or an explicit disposition leading to proof or withdrawal"
+        );
+        Ok(())
     }
 }

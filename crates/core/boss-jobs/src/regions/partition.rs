@@ -118,6 +118,7 @@ const MARSHALLING_NEEDS_INBOUND: &str = "the inbound packets could not be read, 
 /// own card. A train's own gate, while the train stands at the gates, is
 /// not a gate-run the gates claim: it rides the train ([`carried`]).
 fn claimed(inputs: &RegionInputs<'_>) -> [(&'static str, Option<Ids>); 8] {
+    let answered = answered_gates(inputs);
     fn ids_of<'j>(rows: impl Iterator<Item = &'j Job>) -> Ids {
         rows.map(|j| j.id.to_string()).collect()
     }
@@ -131,15 +132,7 @@ fn claimed(inputs: &RegionInputs<'_>) -> [(&'static str, Option<Ids>); 8] {
             .collect()
     };
     let under_test = trains_at("gates");
-    let garage: Ids = s
-        .held_cars
-        .iter()
-        .map(|h| h.car.id.clone())
-        .chain(s.held.iter().map(|g| g.packet_id.clone()))
-        .chain(s.stranded.iter().map(|g| g.packet_id.clone()))
-        .chain(s.limbo.iter().map(|l| l.packet_id.clone()))
-        .chain(s.garage.iter().map(|g| g.packet_id.clone()))
-        .collect();
+    let garage = in_the_garage(inputs);
     [
         (
             "dock",
@@ -170,6 +163,14 @@ fn claimed(inputs: &RegionInputs<'_>) -> [(&'static str, Option<Ids>); 8] {
                             .iter()
                             .filter(|q| !q.train.as_ref().is_some_and(|t| under_test.contains(t)))
                             .map(|q| q.packet_id.clone()),
+                    )
+                    .chain(
+                        answered
+                            .iter()
+                            .filter(|(_, train)| {
+                                !train.as_ref().is_some_and(|t| under_test.contains(t))
+                            })
+                            .map(|(id, _)| id.clone()),
                     )
                     .chain(under_test.iter().cloned())
                     .collect(),
@@ -219,6 +220,44 @@ fn claimed(inputs: &RegionInputs<'_>) -> [(&'static str, Option<Ids>); 8] {
     ]
 }
 
+/// Every packet a garage lane names.
+fn in_the_garage(inputs: &RegionInputs<'_>) -> Ids {
+    let s = inputs.status;
+    s.held_cars
+        .iter()
+        .map(|h| h.car.id.clone())
+        .chain(s.held.iter().map(|g| g.packet_id.clone()))
+        .chain(s.stranded.iter().map(|g| g.packet_id.clone()))
+        .chain(s.limbo.iter().map(|l| l.packet_id.clone()))
+        .chain(s.garage.iter().map(|g| g.packet_id.clone()))
+        .collect()
+}
+
+/// A GATE-RUN STANDS AT THE GATES UNTIL IT CLOSES: the open ones that hold
+/// no bay and no place in the line, each with the train it gates. Its bay
+/// ends at its verdict and its place in the line at a move to another
+/// host, but the packet closes a moment later. In between, only its ready
+/// step placed it, so it stood in marshalling and its close read as a
+/// route nobody declared (gate-runs 15153c96 and 2ad2d270, 2026-12-29 and
+/// 12-30). One a garage lane names is the garage's.
+fn answered_gates(inputs: &RegionInputs<'_>) -> Vec<(String, Option<String>)> {
+    let g = &inputs.status.gates;
+    let placed: Ids = g
+        .active
+        .iter()
+        .map(|a| a.packet_id.clone())
+        .chain(g.queued.iter().map(|q| q.packet_id.clone()))
+        .chain(in_the_garage(inputs))
+        .collect();
+    inputs
+        .gate_runs
+        .iter()
+        .filter(|run| run.status == JobStatus::Open)
+        .map(|run| (run.id.to_string(), crate::yard::train_of_gate(run)))
+        .filter(|(id, _)| !placed.contains(id))
+        .collect()
+}
+
 /// WHAT EACH OPEN TRAIN CARRIES, packet -> train: the cars it names in
 /// `boarded_jobs`, and — while the train stands at the gates — its own
 /// train gate, which is the train under test rather than a second packet
@@ -249,7 +288,11 @@ fn carried(inputs: &RegionInputs<'_>) -> std::collections::BTreeMap<String, Stri
         let train = train.as_ref().filter(|t| at_gates(t))?;
         Some((packet.clone(), train.clone()))
     });
-    cars.chain(gates).collect()
+    // And one that has its answer rides it until it closes.
+    let answered = answered_gates(inputs)
+        .into_iter()
+        .filter_map(|(packet, train)| Some((packet, train.filter(|t| at_gates(t))?)));
+    cars.chain(gates).chain(answered).collect()
 }
 
 /// WHERE AT THE GATES each packet [`place`] puts there stands — three
@@ -269,7 +312,8 @@ pub(crate) struct AtTheGates {
     /// blocked. It needs no bay and waits in no line, so until this set it
     /// stood in the line and read "0 bays in use, 1 waiting" while the
     /// "N waiting for a slot" text, which counts queued runs only, said
-    /// none. The region's third figure, `judged`.
+    /// none. The region's third figure, `judged`. A gate-run that has its
+    /// answer and has not closed yet stands here too.
     pub judged: Ids,
 }
 
@@ -314,7 +358,10 @@ pub(crate) fn at_the_gates(inputs: &RegionInputs<'_>) -> Option<AtTheGates> {
         .cloned()
         .collect();
     let gate_in_line: Ids = g.queued.iter().filter_map(|q| q.train.clone()).collect();
-    let judged = judged_trains(inputs);
+    let judged: Ids = judged_trains(inputs)
+        .into_iter()
+        .chain(answered_gates(inputs).into_iter().map(|(id, _)| id))
+        .collect();
     let ids = members(inputs)
         .into_iter()
         .find(|(name, _)| *name == "gates")

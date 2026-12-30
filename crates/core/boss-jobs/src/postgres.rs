@@ -4,11 +4,11 @@ use async_trait::async_trait;
 use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus, Subject};
 use boss_core::partition::Partition;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, Row};
 
 use crate::port::{
     Admission, AssignmentRow, DepartmentFilter, JobFilter, JobScope, JobsError, JobsRepository,
-    StepVersion, spent_nonce, validate_job_list_request,
+    JudgedOn, StepVersion, While, spent_nonce, validate_job_list_request,
 };
 
 pub struct PgJobs {
@@ -27,6 +27,10 @@ pub struct PgJobs {
     /// What the lease operations (bind, sweep, discharge) spend: production's
     /// 2 s everywhere but [`PgJobs::for_fixture`] (backlog ebbf38c6).
     lease_budget: crate::resource_leases_pg::LeaseBudget,
+    /// Every open packet, checked against the database on each read.
+    open: crate::open_population::OpenPopulation,
+    /// The packets the station flow windows touched, checked the same way.
+    windowed: crate::open_population::WindowPopulation,
 }
 
 pub(crate) async fn preserve_first_records(
@@ -58,6 +62,8 @@ impl PgJobs {
             db_url: None,
             nats_url: None,
             lease_budget: crate::resource_leases_pg::LeaseBudget::PRODUCTION,
+            open: Default::default(),
+            windowed: Default::default(),
         }
     }
 
@@ -73,6 +79,39 @@ impl PgJobs {
     pub fn for_fixture(pool: PgPool) -> Self {
         Self {
             lease_budget: crate::resource_leases_pg::LeaseBudget::FOLD_FIXTURE,
+            ..Self::new(pool)
+        }
+    }
+
+    /// How often [`JobsRepository::open_packets`] has checked the database,
+    /// and how many packets the last check loaded, for a test that holds an
+    /// unmoved packet to costing no load.
+    #[cfg(feature = "test-support")]
+    pub async fn open_packets_checked(&self) -> (usize, usize) {
+        self.open.checked().await
+    }
+
+    /// How many packets the last [`JobsRepository::station_window_packets`]
+    /// loaded.
+    #[cfg(feature = "test-support")]
+    pub async fn window_packets_loaded(&self) -> usize {
+        self.windowed.checked().await.1
+    }
+
+    /// How often [`JobsRepository::station_window_packets`] has checked the
+    /// database, and how many packets are kept for the next one.
+    #[cfg(feature = "test-support")]
+    pub async fn window_packets_checked(&self) -> (usize, usize) {
+        let (checks, _, kept) = self.windowed.checked().await;
+        (checks, kept)
+    }
+
+    /// An adapter that lets a window packet go once no read has asked for
+    /// it for `unasked`, for a test that cannot wait ten minutes.
+    #[cfg(feature = "test-support")]
+    pub fn letting_window_packets_go_after(pool: PgPool, unasked: std::time::Duration) -> Self {
+        Self {
+            windowed: crate::open_population::WindowPopulation::letting_go_after(unasked),
             ..Self::new(pool)
         }
     }
@@ -103,6 +142,8 @@ impl PgJobs {
             db_url: None,
             nats_url: None,
             lease_budget: crate::resource_leases_pg::LeaseBudget::PRODUCTION,
+            open: Default::default(),
+            windowed: Default::default(),
         }
     }
 
@@ -111,13 +152,15 @@ impl PgJobs {
     /// and [`JobsRepository::update_step_if_unchanged_at`] (`read` = the
     /// version the caller's copy was read at). One UPDATE, so the two
     /// doors cannot disagree about anything but the judgement.
-    /// `while_open` names a step of the same packet that must still be
-    /// open, held `FOR SHARE` in this transaction (backlog 130ecb26).
+    /// `held` is what else must still read so in this transaction: a step
+    /// of the same packet that is open, held `FOR SHARE` (backlog
+    /// 130ecb26), or the record the write was copied from.
     async fn write_step(
         &self,
         step: &Step,
         read: Option<StepVersion>,
-        while_open: Option<&StepId>,
+        held: Option<While<'_>>,
+        retirement: Option<&crate::changes_alarm_retirement::Retirement>,
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
@@ -127,10 +170,19 @@ impl PgJobs {
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
         let outcome=async {
+        // Take the alarm, car and review locks in the guard's shared
+        // sorted order, before the ordinary completion takes its parent.
+        if let Some(guard) = retirement
+            && (step.status != StepStatus::Completed
+                || lock_stale_changes_alarm_in_tx(&mut tx, &step.job_id, &guard.car, &guard.review)
+                    .await? != Some(guard.reason))
+        {
+            return Err(JobsError::StepChanged { id: step.id });
+        }
         // Parent before step: whole-job close and re-pin use that order.
         // Reserve the table write modes before either row lock, as native
         // selection fences the same tables in jobs-then-steps order.
-        let completion_parent: Option<serde_json::Value> = if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) {
+        let completion_parent: Option<serde_json::Value> = if matches!(step.status, StepStatus::Completed | StepStatus::Skipped) || matches!(held, Some(While::Judged(_) | While::PacketReads(_))) {
             sqlx::query("LOCK TABLE jobs IN ROW EXCLUSIVE MODE")
                 .execute(&mut *tx).await.map_err(|e| JobsError::Storage(e.to_string()))?;
             sqlx::query_scalar("SELECT j.metadata FROM jobs j JOIN steps s ON s.job_id=j.id WHERE s.id=$1 FOR UPDATE OF j")
@@ -168,6 +220,13 @@ impl PgJobs {
         };
         let row_version = row.row_version;
         let current = row_to_step(row.step)?;
+        if let Some(guard) = retirement
+            && (current.job_id != step.job_id
+                || current.assignee_id != guard.assignee_id
+                || !crate::changes_alarm_retirement::retirement_step(&current))
+        {
+            return Err(JobsError::StepChanged { id: step.id });
+        }
         if !matches!(current.status, StepStatus::Completed | StepStatus::Skipped)
             && matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
         {
@@ -221,7 +280,7 @@ impl PgJobs {
         // row as committed: so a completion either landed before this
         // judgement (refused here) or lands after this write is on the
         // record. Never the other way round.
-        if let Some(open) = while_open {
+        if let Some(While::Open(open)) = held {
             let watched: Option<String> = sqlx::query_scalar(
                 "SELECT status FROM steps WHERE id = $1 AND job_id = $2 FOR SHARE",
             )
@@ -234,6 +293,31 @@ impl PgJobs {
                 .map(|s| parse_step_status(&s).ok_or_else(|| step_status_err(&s)))
                 .transpose()?;
             crate::while_open::judge(*open, watched)?;
+        }
+        // THE PACKET KEYS JUDGED, on the row held above (backlog 4d416279).
+        if let Some(While::PacketReads(expect)) = held {
+            let packet = completion_parent.as_ref().ok_or(JobsError::NotFound(current.job_id))?;
+            if !crate::step_metadata_write::metadata_still_reads(packet, expect) {
+                return Err(JobsError::JobChanged { id: current.job_id });
+            }
+        }
+        // THE RECORD COPIED FROM, READ AGAIN UNDER THE PACKET'S LOCK. The
+        // parent row is held above, so a packet edit, and a completion
+        // through this write, either committed before this read or waits.
+        if let Some(While::Judged(judged)) = held {
+            let packet = get_job_on(&mut *tx, &current.job_id).await?;
+            let versions = sqlx::query_as::<_, VersionedStepRow>(&format!(
+                "{VERSIONED_STEP_SELECT} WHERE job_id = $1"
+            ))
+            .bind(*current.job_id.inner().as_uuid())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| JobsError::Storage(e.to_string()))?
+            .into_iter()
+            .map(|row| Ok((row_to_step(row.step)?.id, StepVersion::new(row.row_version))))
+            .collect::<Result<_, JobsError>>()?;
+            judged.stands(&step.id, packet.as_ref(), &versions)?;
+            crate::port::admit_copy(events, &current.metadata)?;
         }
         let result = sqlx::query(
             r#"
@@ -683,7 +767,7 @@ async fn signer_job_in(
     guard.check_job(job.as_ref(), stamp)
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, serde::Deserialize)]
 pub(crate) struct StepRow {
     id: uuid::Uuid,
     job_id: uuid::Uuid,
@@ -799,6 +883,13 @@ struct AssignmentRowSql {
     block_metadata: serde_json::Value,
 }
 
+impl AssignmentRowSql {
+    fn deferred(&self) -> Option<String> {
+        let hurried = crate::block::hurried(parse_priority(self.priority));
+        crate::block::deferred(&self.workflow, hurried, &self.block_metadata)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Conversion
 // ---------------------------------------------------------------------------
@@ -909,6 +1000,19 @@ pub(crate) async fn open_job_versions_on<'a>(
         .map_err(|error| JobsError::Storage(error.to_string()))
 }
 
+/// Every open packet's id and row version, in the packet list's order.
+pub(crate) async fn listed_job_versions_on<'a>(
+    executor: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+) -> Result<Vec<(uuid::Uuid, i64)>, JobsError> {
+    sqlx::query_as(
+        "SELECT id, xmin::text::bigint FROM jobs WHERE status = 'open' \
+         ORDER BY opened_on DESC, created_at DESC, id",
+    )
+    .fetch_all(executor)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))
+}
+
 /// Every step of the packets named: its id, its packet and its row version,
 /// in [`steps_for_jobs_on`]'s order.
 pub(crate) async fn step_versions_on<'a>(
@@ -920,6 +1024,40 @@ pub(crate) async fn step_versions_on<'a>(
          ORDER BY job_id, sort_order, id",
     )
     .bind(job_ids)
+    .fetch_all(executor)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))
+}
+
+/// [`step_versions_on`] with each step's recorded ready flip, which is in no
+/// [`Step`].
+pub(crate) async fn step_stamps_on<'a>(
+    executor: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    job_ids: &[uuid::Uuid],
+) -> Result<Vec<(uuid::Uuid, uuid::Uuid, i64, Option<DateTime<Utc>>)>, JobsError> {
+    sqlx::query_as(
+        "SELECT id, job_id, xmin::text::bigint, became_ready_at FROM steps \
+         WHERE job_id = ANY($1) ORDER BY job_id, sort_order, id",
+    )
+    .bind(job_ids)
+    .fetch_all(executor)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))
+}
+
+/// The id and row version of every packet one of whose steps became ready or
+/// completed at or after `since`. Both stamps are indexed (schema
+/// 20261110150000), so it costs what the window holds.
+pub(crate) async fn touched_job_versions_on<'a>(
+    executor: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    since: DateTime<Utc>,
+) -> Result<Vec<(uuid::Uuid, i64)>, JobsError> {
+    sqlx::query_as(
+        "SELECT j.id, j.xmin::text::bigint FROM jobs j WHERE j.id IN ( \
+             SELECT s.job_id FROM steps s \
+             WHERE s.became_ready_at >= $1 OR s.completed_at >= $1)",
+    )
+    .bind(since)
     .fetch_all(executor)
     .await
     .map_err(|error| JobsError::Storage(error.to_string()))
@@ -966,14 +1104,35 @@ pub(crate) async fn steps_for_jobs_on<'a>(
         return Ok(Vec::new());
     }
     let ids: Vec<uuid::Uuid> = job_ids.iter().map(|id| *id.inner().as_uuid()).collect();
-    let rows = sqlx::query_as::<_, VersionedStepRow>(&format!(
-        "{VERSIONED_STEP_SELECT} WHERE job_id = ANY($1) ORDER BY job_id, sort_order, id"
-    ))
-    .bind(&ids)
-    .fetch_all(executor)
-    .await
-    .map_err(|error| JobsError::Storage(error.to_string()))?;
-    rows.into_iter().map(|row| row_to_step(row.step)).collect()
+    let storage = |error: sqlx::Error| JobsError::Storage(error.to_string());
+    let rows = sqlx::query(&format!("{VERSIONED_STEP_SELECT} WHERE job_id = ANY($1)"))
+        .bind(&ids)
+        .fetch_all(executor)
+        .await
+        .map_err(storage)?;
+    let mut steps = Vec::with_capacity(rows.len());
+    for row in rows {
+        let step_id: uuid::Uuid = row.try_get("id").map_err(storage)?;
+        let job_id: uuid::Uuid = row.try_get("job_id").map_err(storage)?;
+        let unreadable = |error| {
+            JobsError::Storage(format!(
+                "unreadable step {step_id} of packet {job_id}: {error}"
+            ))
+        };
+        let decoded =
+            VersionedStepRow::from_row(&row).map_err(|error| unreadable(error.to_string()))?;
+        steps.push(row_to_step(decoded.step).map_err(|error| unreadable(error.to_string()))?);
+    }
+    // Match the former PostgreSQL ordering, including equal sort_order
+    // and UUID order, without sorting wide metadata on the database.
+    steps.sort_unstable_by_key(|step| {
+        (
+            *step.job_id.inner().as_uuid(),
+            step.sort_order,
+            *step.id.inner().as_uuid(),
+        )
+    });
+    Ok(steps)
 }
 
 /// At READ COMMITTED, one statement shares its snapshot across both
@@ -1195,13 +1354,140 @@ fn priority_filter(p: Priority) -> i16 {
     i16::try_from(p.number()).unwrap_or(-1)
 }
 
-fn review_car_sql(bind: usize) -> String {
+pub(crate) fn review_car_sql(bind: usize) -> String {
     format!(
         "(${bind}::text IS NULL \
         OR metadata @> jsonb_build_object('packet', ${bind}::text, 'step', '{review}') \
         OR metadata @> jsonb_build_object('review', jsonb_build_object('car', ${bind}::text)))",
         review = crate::car::REVIEW_SLUG
     )
+}
+
+fn answering_item_sql(bind: usize) -> String {
+    format!(
+        "(${bind}::text IS NULL OR (kind = 'ship-a-change' AND (\
+         metadata @> jsonb_build_object('{primary}', ${bind}::text) OR \
+         metadata @> jsonb_build_object('{secondary}', jsonb_build_array(${bind}::text)))))",
+        primary = crate::car::BACKLOG_ITEM,
+        secondary = crate::car::ALSO_ANSWERS,
+    )
+}
+
+/// `yard::unawaited_on_its_row`, negated, in SQL. The branches are read
+/// as a sub-select, which Postgres hashes under a generic plan too; an
+/// `= ANY` on the bind would compare every run with every car's branch.
+/// Whatever is absent or of another type leaves the condition NULL, and
+/// a NULL keeps the row.
+///
+/// Returns the list's FROM beside its condition. A held run is about
+/// 20 KB of text stored compressed and out of line, and Postgres unpacks
+/// it again for every expression that names the column: four or five
+/// times a row here, for 5909 rows. So the condition reads a copy
+/// unpacked once, as [`kept_metadata_sql`] does (backlog aad6c5db). A
+/// list that does not ask joins no copy.
+fn unawaited_gate_runs_sql(asked: bool, bind: usize) -> (&'static str, String) {
+    if !asked {
+        return ("jobs", format!("${bind}::text[] IS NULL"));
+    }
+    let spent = format!(
+        "status = 'closed' AND jsonb_typeof(unpacked->'branch') = 'string' \
+         AND unpacked->>'branch' IN (SELECT unnest(${bind}::text[]))"
+    );
+    (
+        "jobs, LATERAL (SELECT metadata || '{}'::jsonb AS unpacked OFFSET 0) AS whole",
+        format!(
+            "NOT COALESCE(CASE \
+             WHEN unpacked ? '{submission}' THEN {spent} \
+             AND unpacked #> '{{{submission},source,branch}}' = unpacked->'branch' \
+             ELSE unpacked->'train_gate' = 'true'::jsonb OR ({spent}) END, FALSE)",
+            submission = crate::gate_reservation::SUBMISSION,
+        ),
+    )
+}
+
+/// The default of [`crate::port::JobsRepository::list_jobs_keeping`] in
+/// SQL. A key the row lacks reads as SQL NULL and is left out; a JSON
+/// null is a value and is kept.
+///
+/// Unpacking a long row is what this costs, and each `metadata->key`
+/// unpacks it again. So the row is unpacked once, by a `||` that adds
+/// nothing, and `OFFSET 0` keeps the planner from undoing that: 200 ms
+/// for 4353 cars of 31 KB, where a `->` on the column took 570.
+fn kept_metadata_sql(bind: usize) -> String {
+    format!(
+        "(SELECT COALESCE(jsonb_object_agg(key, value), '{{}}'::jsonb) \
+         FROM (SELECT key, unpacked->key AS value \
+         FROM (SELECT metadata || '{{}}'::jsonb AS unpacked OFFSET 0) AS whole, \
+         unnest(${bind}::text[]) AS key) AS kept \
+         WHERE value IS NOT NULL)"
+    )
+}
+
+async fn car_transfer_history(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    car: JobId,
+    candidate: JobId,
+) -> Result<Vec<crate::car_release::transfer_write::HistoryRow>, JobsError> {
+    use crate::car_release::{
+        ORIGINAL_VERDICT_KEY, REVIEW_HISTORY_LIMIT, transfer_write::HistoryRow,
+    };
+
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        job: JobRow,
+        steps: sqlx::types::Json<Vec<StepRow>>,
+        original: Option<String>,
+    }
+    // At READ COMMITTED one statement gives the population, Building step
+    // and first verdict the same snapshot, inside the paired write
+    // transaction after the car and its candidate review are locked.
+    let rows = sqlx::query_as::<_, Row>(&format!(
+        "WITH history AS (
+            SELECT id, kind, workflow_version, subject_kind, subject_id, title, owner_id,
+                   status, priority_number AS priority, opened_on, opened_at, due_on,
+                   closed_on, metadata, tags, partition
+            FROM jobs WHERE kind = 'agent-run' AND {} ORDER BY id LIMIT $2
+        )
+        SELECT history.*,
+               COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.sort_order, s.id)
+                         FROM steps s WHERE s.job_id = history.id), '[]'::jsonb) AS steps,
+               CASE WHEN history.id <> $4 THEN (
+                   SELECT r.receipt FROM steps s
+                   LEFT JOIN step_first_records r ON r.step_id = s.id AND r.key = $3
+                   WHERE s.job_id = history.id AND s.spec_slug = 'building'
+                   ORDER BY s.sort_order, s.id LIMIT 1
+               ) END AS original
+        FROM history",
+        review_car_sql(1)
+    ))
+    .bind(car.to_string())
+    .bind(REVIEW_HISTORY_LIMIT + 1)
+    .bind(ORIGINAL_VERDICT_KEY)
+    .bind(*candidate.inner().as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))?;
+    rows.into_iter()
+        .map(|row| {
+            let steps = row
+                .steps
+                .0
+                .into_iter()
+                .map(row_to_step)
+                .collect::<Result<_, _>>()?;
+            let original = row
+                .original
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()
+                .map_err(|_| JobsError::Storage("invalid first record projection".into()))?;
+            Ok(HistoryRow {
+                job: row_to_job(row.job),
+                steps,
+                original,
+            })
+        })
+        .collect()
 }
 
 /// `JobFilter::priority_range` as the two SMALLINT bounds a list read
@@ -1261,6 +1547,28 @@ fn job_scope_sql(alias: &str, first: u8) -> String {
               OR ({alias}subject_kind IN ('account', 'employee') \
                   AND {alias}subject_id = ANY(${accounts})))"
     )
+}
+
+/// [`job_scope_sql`] with only the condition `scope` uses, over the same
+/// three binds (an unused one is sent NULL and read by nothing).
+///
+/// For a statement whose plan must not depend on its values. Postgres
+/// may keep ONE plan for a prepared statement, made without them, and
+/// there each unused `$n IS NULL OR …` is a guess that most rows are
+/// refused: three of them made `queue_age` expect one packet and join by
+/// a loop, 8 to 24 s where the other plan took 0.4 (backlog aad6c5db).
+fn job_scope_only_sql(alias: &str, scope: &JobScope, first: u8) -> String {
+    match scope {
+        JobScope::All => "TRUE".into(),
+        JobScope::None => "FALSE".into(),
+        JobScope::OwnerIs(_) => format!("{alias}owner_id = ${first}"),
+        JobScope::OwnerIn(_) => format!("{alias}owner_id = ANY(${})", first + 1),
+        JobScope::AccountIn(_) => format!(
+            "{alias}subject_kind IN ('account', 'employee') \
+             AND {alias}subject_id = ANY(${})",
+            first + 2
+        ),
+    }
 }
 
 /// Strict inverse of [`step_status_str`] — for DB round-trips, where
@@ -1426,6 +1734,8 @@ fn refuse_before_admission(
     steps: &[Step],
     step_events: &[boss_core::event::Event],
 ) -> Result<(), JobsError> {
+    crate::block::preserve_deferral(&serde_json::Value::Null, &job.metadata)
+        .map_err(JobsError::ImmutableMetadata)?;
     if [
         crate::metadata_immutability::KEY,
         crate::metadata_immutability::GUARDED_KEY,
@@ -1464,6 +1774,17 @@ async fn admit_graph_in_tx(
     step_events: &[boss_core::event::Event],
 ) -> Result<Admission, JobsError> {
     let (subj_kind, subj_ref) = subject_parts(&job.subject);
+    let gate_request = crate::gate_admission::request(job);
+    if let Some((branch, _)) = gate_request {
+        // A branch-scoped lock also covers a receipt whose gated head
+        // differs from the requested head. The occupancy read below
+        // runs in a later statement on a fresh READ COMMITTED snapshot.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('jobs.gate_admission'), hashtext($1))")
+            .bind(branch)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| JobsError::Storage(e.to_string()))?;
+    }
     // A PACKET IS NEVER ADMITTED ONTO A VERSION BEING DISCARDED
     // (backlog ce8b7d66, part 4; finding E of the review of car
     // 06973644). The route read the version it pins to in another
@@ -1537,6 +1858,47 @@ async fn admit_graph_in_tx(
             .map_err(|error| JobsError::Storage(error.to_string()))?;
     if existing.is_some() {
         return Ok(Admission::AlreadyAdmitted);
+    }
+    if let Some((branch, head)) = gate_request {
+        use crate::gate_admission::{KIND, VERDICT_SLUG, VERDICT_TITLE, occupies};
+        type Candidate = (
+            uuid::Uuid,
+            serde_json::Value,
+            Option<serde_json::Value>,
+            bool,
+        );
+        let candidates: Vec<Candidate> = sqlx::query_as(
+            "SELECT j.id, j.metadata, v.metadata,
+                    COALESCE(v.status IN ('completed', 'skipped'), false)
+             FROM jobs j
+             LEFT JOIN LATERAL (
+                 SELECT s.metadata, s.status FROM steps s
+                 WHERE s.job_id = j.id AND (s.spec_slug = $3 OR s.title = $4)
+                 ORDER BY COALESCE(s.spec_slug = $3, false) DESC, s.sort_order, s.id
+                 LIMIT 1
+             ) v ON true
+             WHERE j.kind = $1 AND j.status = 'open' AND j.partition = $5
+               AND j.metadata->>'branch' = $2
+             ORDER BY j.opened_at NULLS FIRST, j.id",
+        )
+        .bind(KIND)
+        .bind(branch)
+        .bind(VERDICT_SLUG)
+        .bind(VERDICT_TITLE)
+        .bind(job.partition.as_str())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| JobsError::Storage(e.to_string()))?;
+        for (id, metadata, verdict, done) in candidates {
+            if occupies(
+                &metadata,
+                verdict.as_ref().map(|md| (md, done)),
+                branch,
+                head,
+            ) {
+                return Err(JobsError::GateRunAlreadyOpen(JobId::from_uuid(id)));
+            }
+        }
     }
     let (admitted, events) =
         crate::port::admission_birth(job, steps, now, job_events, step_events)?;
@@ -1948,7 +2310,7 @@ async fn admit_station_frame_in_tx(
     stamp: &boss_core::publisher::EventStamp,
 ) -> Result<Option<crate::station_frames::FramePushed>, JobsError> {
     use crate::events::{STATION_FRAME_PUSHED, STEP_CREATED, step_state_payload};
-    use crate::station_frames::{DEFAULT_ADMISSION_WORKFLOW, FramePushed, plan_admission};
+    use crate::station_frames::{FramePushed, plan_admission};
     use crate::step_registry::{Completion, StepRegistry};
 
     if push_id.is_nil() {
@@ -1996,15 +2358,17 @@ async fn admit_station_frame_in_tx(
             crate::stations::StationError::Storage(message) => JobsError::Storage(message),
             other => JobsError::SelectionConflict(other.to_string()),
         })?;
-    let kind = station
-        .admits_with
-        .as_deref()
-        .unwrap_or(DEFAULT_ADMISSION_WORKFLOW);
-    let workflow = crate::registry::active_workflow_in(&mut **tx, kind, true)
-        .await
-        .map_err(|error| JobsError::Storage(error.to_string()))?;
+    let workflow = match station.admission_kind() {
+        Some(kind) => crate::registry::active_workflow_in(&mut **tx, kind, true)
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?,
+        None => None,
+    };
     let types = StepRegistry::v1();
-    for step in workflow.iter().flat_map(|workflow| &workflow.steps) {
+    for (kind, step) in workflow
+        .iter()
+        .flat_map(|workflow| workflow.steps.iter().map(|step| (&workflow.kind, step)))
+    {
         if types
             .get(&step.kind)
             .is_some_and(|kind| kind.completion == Completion::AutoOnMaterialize)
@@ -2127,14 +2491,125 @@ enum FrameReturn {
     NoTerminal,
     /// Popped now, or by an earlier delivery of the same return.
     Returned(crate::station_frames::FramePopped),
-    /// Its contract's packet fields are missing. Nothing was written.
-    Missing {
+    /// The frame stands, as `why` says: its contract's packet `fields` are
+    /// missing, or, with none named, the packet would be in two places
+    /// (design 5ecfe669). Nothing was written.
+    Held {
         frame: uuid::Uuid,
         station: String,
         terminal: Box<Step>,
         outcome: String,
         fields: Vec<String>,
+        why: String,
     },
+}
+
+/// Write the packet a returning frame's duty named a duplicate onto the
+/// packet it matches ([`crate::duplicate_fold`]), in the return's own
+/// transaction: both stand or neither does, and a retry reads the
+/// recorded pop before it gets here. The match may have closed since the
+/// duty was judged, and is evidence of the same fact then.
+///
+/// The match's row is locked after this packet's. Two packets folded into
+/// each other at once can deadlock; the database ends one return, which
+/// wrote nothing, and its re-send finishes it.
+async fn fold_duplicate_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &Job,
+    frame: &crate::station_frames::StationFrame,
+    spec: &crate::registry::WorkflowSpec,
+    steps: &[Step],
+    stamp: &boss_core::publisher::EventStamp,
+) -> Result<(), JobsError> {
+    use crate::duplicate_fold;
+
+    let refused = |why: String| {
+        JobsError::SelectionConflict(format!(
+            "station frame {} was not returned: {why}",
+            frame.id
+        ))
+    };
+    if !duplicate_fold::declared(spec).map_err(refused)? {
+        return Ok(());
+    }
+    let Some(duty) = steps.iter().find(|step| {
+        frame.admitted.step_ids.contains(&step.id)
+            && step.spec_slug.as_deref() == Some(duplicate_fold::DUTY)
+            && step.status == StepStatus::Completed
+    }) else {
+        return Ok(());
+    };
+    let Some(original) = duplicate_fold::matched(duty).map_err(refused)? else {
+        return Ok(());
+    };
+    let mut original = job_locked(tx, &original, "FOR UPDATE")
+        .await?
+        .ok_or_else(|| refused(format!("no packet {original} holds the evidence")))?;
+    let patch =
+        duplicate_fold::folded_onto(&original.metadata, job, frame, duty).map_err(refused)?;
+    let Some(metadata) = original.metadata.as_object_mut() else {
+        return Err(refused(format!(
+            "packet {}'s metadata is no object",
+            original.id
+        )));
+    };
+    metadata.extend(patch.clone());
+    // The list is bounded, so it is charged to the reserve a packet's
+    // transitions keep: this packet's return does not wait on the size
+    // of another.
+    let event = stamp.event(
+        crate::events::JOB_UPDATED,
+        serde_json::to_value(&original).map_err(|e| JobsError::Storage(e.to_string()))?,
+    );
+    crate::packet_budget::admit(&event, false).map_err(JobsError::OverBudget)?;
+    sqlx::query("UPDATE jobs SET metadata = metadata || $2::jsonb, updated_at = $3 WHERE id = $1")
+        .bind(*original.id.inner().as_uuid())
+        .bind(serde_json::Value::Object(patch))
+        .bind(stamp.timestamp)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| JobsError::Storage(error.to_string()))?;
+    boss_events::outbox::record_event_in_tx(tx, &event)
+        .await
+        .map_err(JobsError::Storage)
+}
+
+/// Write a step readiness moved out of `pending`, with the events a
+/// promotion leaves, in the caller's transaction. A row no longer pending
+/// was settled by a later write of the same transaction, and stands.
+async fn write_promotion_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &Job,
+    step: &Step,
+    stamp: &boss_core::publisher::EventStamp,
+) -> Result<(), JobsError> {
+    use crate::events::{STEP_UPDATED, step_ready_marker, step_state_payload};
+
+    let written = sqlx::query(
+        "UPDATE steps SET status = $2, updated_at = $3,
+                became_ready_at = COALESCE(became_ready_at, CASE WHEN $2 = 'ready' THEN $3 END)
+          WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(*step.id.inner().as_uuid())
+    .bind(step_status_str(step.status))
+    .bind(stamp.timestamp)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| JobsError::Storage(error.to_string()))?;
+    if written.rows_affected() == 0 {
+        return Ok(());
+    }
+    let mut events = vec![stamp.event(STEP_UPDATED, step_state_payload(step))];
+    if step.status == StepStatus::Ready && !step.kind.is_empty() {
+        events.push(step_ready_marker(stamp, job, step));
+    }
+    for event in &events {
+        crate::packet_budget::admit(event, true).map_err(JobsError::OverBudget)?;
+        boss_events::outbox::record_event_in_tx(tx, event)
+            .await
+            .map_err(JobsError::Storage)?;
+    }
+    Ok(())
 }
 
 /// Return the frame `terminal_step_id` completed, and apply its parent's
@@ -2232,9 +2707,9 @@ async fn return_frame_in_tx(
     // names copies its required evidence onto the packet here, under
     // the locks the pop holds, so the planner below judges the packet
     // as it will stand and a refusal takes the write back with it.
-    // The outputs and the judgement run in a SAVEPOINT: a refusal for
-    // missing contract fields takes the outputs back and leaves the
-    // transaction able to record the wait (dbcc0fed clause 4).
+    // The outputs and the judgements run in a SAVEPOINT: a refusal for
+    // missing contract fields, or a hold, takes the outputs back and
+    // leaves the transaction able to record the wait (dbcc0fed clause 4).
     let mut attempt = sqlx::Connection::begin(&mut **tx)
         .await
         .map_err(|error| JobsError::Storage(error.to_string()))?;
@@ -2258,13 +2733,7 @@ async fn return_frame_in_tx(
     let judged =
         crate::station_returns::judge_frame_return(&job, &frames, &spec, &steps, terminal_step_id);
     let mut popped = match judged {
-        Ok(popped) => {
-            attempt
-                .commit()
-                .await
-                .map_err(|error| JobsError::Storage(error.to_string()))?;
-            popped
-        }
+        Ok(popped) => popped,
         // The frame stays, and nothing is skipped, popped or output. The
         // caller says where the wait is recorded.
         Err(crate::station_returns::ReturnRefusal::MissingFields { outcome, fields }) => {
@@ -2272,7 +2741,12 @@ async fn return_frame_in_tx(
                 .rollback()
                 .await
                 .map_err(|error| JobsError::Storage(error.to_string()))?;
-            return Ok(FrameReturn::Missing {
+            let why = crate::station_returns::ReturnRefusal::MissingFields {
+                outcome: outcome.clone(),
+                fields: fields.clone(),
+            }
+            .to_string();
+            return Ok(FrameReturn::Held {
                 frame: frame.id,
                 station: admitted.station.clone(),
                 terminal: steps
@@ -2282,6 +2756,7 @@ async fn return_frame_in_tx(
                     .ok_or(JobsError::StepNotFound(terminal_step_id))?,
                 outcome,
                 fields,
+                why,
             });
         }
         Err(other) => {
@@ -2294,15 +2769,21 @@ async fn return_frame_in_tx(
     // The stack identifies the enclosing station for a nested return
     // (aae79d4d). Pin its verified publication and decision with the
     // pop so a retry does not resolve the same outcome against a
-    // different declaration. A parent without a publication has not
-    // adopted routing and retains the old record shape.
+    // different declaration. The parent's routing lock is held from this
+    // read to the commit, so a publication in flight is either read here
+    // or finds this return's wait already recorded (e8ff389d).
     let enclosing = frames
         .iter()
         .rev()
         .filter(|frame| frame.returned.is_none())
         .nth(1);
+    if let Some(parent) = enclosing.map(|frame| &frame.admitted.station) {
+        crate::stations::lock_routing_for_return(&mut attempt, parent)
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+    }
     if let Some(parent) = enclosing.map(|frame| &frame.admitted.station)
-        && let Some((publication, routes)) = crate::stations::live_routing_in(tx, parent)
+        && let Some((publication, routes)) = crate::stations::live_routing_in(&mut attempt, parent)
             .await
             .map_err(|error| JobsError::Storage(error.to_string()))?
     {
@@ -2351,24 +2832,100 @@ async fn return_frame_in_tx(
             }
             step
         });
-    // ONE RETURN HAS ONE CONTINUATION (6faf5509). The hand-off resumes
-    // the parent on this return, so a `return` row claiming it too is
-    // refused and nothing is popped; the recorded hold and the choice
-    // between the two are e9f31d01's.
-    let returns_parent = popped.parent_route.as_ref().filter(|route| {
-        matches!(
-            route.destination,
-            crate::station_routes::ReturnRoute::ReturnToEnclosingStation { .. }
-        )
-    });
-    if let (Some(route), Some(step)) = (returns_parent, &hand_off) {
-        return Err(JobsError::SelectionConflict(format!(
-            "station frame {} was not returned: `{}` routing v{} returns outcome `{}` to the \
-             enclosing station, and hand-off step {} resumes `{}` on the same return; one \
-             return has one continuation (e9f31d01)",
-            frame.id, route.parent, route.version, popped.outcome, step.id, route.parent
-        )));
+    // HELD ONLY WHERE IT WOULD BE IN TWO PLACES (design 5ecfe669, which
+    // replaces the answer to 6faf5509). The route claims this return and
+    // the hand-off resumes on it. A hand-off that starts no other step of
+    // the parent, but for the ending a `return` route itself takes, leaves
+    // the packet where the route sends it; one that does holds the return,
+    // and the caller records why.
+    //
+    // What the hand-off moves is judged ONCE, here, on the packet, frame
+    // and steps these locks hold, and written below when the return stands
+    // (backlog e5c22ea7). The step door judged it a second time from the
+    // copy of the packet it had read before its own write, so a field that
+    // changed in between was routed on one value and started on the other.
+    let resuming = match (&hand_off, enclosing) {
+        (Some(step), Some(parent)) => {
+            Some((step, parent, frame_protocol_in(&mut attempt, parent).await?))
+        }
+        _ => None,
+    };
+    let left = match &resuming {
+        Some((step, parent, protocol)) => Some((
+            step,
+            protocol,
+            crate::station_returns::moved_by_resuming(
+                &job,
+                parent,
+                protocol,
+                &steps,
+                step,
+                crate::station_frames::LastReturn {
+                    station: admitted.station.clone(),
+                    outcome: popped.outcome.clone(),
+                },
+            )
+            .map_err(JobsError::Storage)?,
+        )),
+        None => None,
+    };
+    if let (Some(route), Some((step, protocol, left))) = (&popped.parent_route, &left) {
+        let moves = match &route.destination {
+            crate::station_routes::ReturnRoute::Child { station } => {
+                Some(format!("sends outcome `{}` to {station}", popped.outcome))
+            }
+            crate::station_routes::ReturnRoute::ReturnToEnclosingStation { returns_as } => {
+                Some(format!(
+                    "returns outcome `{}` to the enclosing station as `{returns_as}`",
+                    popped.outcome
+                ))
+            }
+            crate::station_routes::ReturnRoute::Unrouted => None,
+        };
+        if let Some(moves) = moves {
+            let taken = left
+                .ending_taken(&job, protocol, &route.destination)
+                .map_err(JobsError::Storage)?;
+            let started: Vec<&str> = left
+                .moved
+                .iter()
+                .filter(|step| step.status == StepStatus::Ready && taken != Some(step.id))
+                .map(|step| step.spec_slug.as_deref().unwrap_or(&step.title))
+                .collect();
+            if !started.is_empty() {
+                attempt
+                    .rollback()
+                    .await
+                    .map_err(|error| JobsError::Storage(error.to_string()))?;
+                let why = format!(
+                    "the packet would be in two places: `{}` routing v{} {moves}, and completing \
+                     hand-off step {} on the same return would start `{}` at `{}` (5ecfe669)",
+                    route.parent,
+                    route.version,
+                    step.id,
+                    started.join("`, `"),
+                    route.parent
+                );
+                return Ok(FrameReturn::Held {
+                    frame: frame.id,
+                    station: admitted.station.clone(),
+                    terminal: steps
+                        .iter()
+                        .find(|step| step.id == terminal_step_id)
+                        .cloned()
+                        .map(Box::new)
+                        .ok_or(JobsError::StepNotFound(terminal_step_id))?,
+                    outcome: popped.outcome,
+                    fields: Vec::new(),
+                    why,
+                });
+            }
+        }
     }
+    attempt
+        .commit()
+        .await
+        .map_err(|error| JobsError::Storage(error.to_string()))?;
     // ITS COMPLETION IS A COMPLETION (backlog 7a49a749, the landed
     // review of d12a3b84): the state event, then the markers every
     // completer records — `jobs.step.completed` and
@@ -2411,6 +2968,7 @@ async fn return_frame_in_tx(
     boss_events::outbox::record_event_in_tx(tx, &pop)
         .await
         .map_err(JobsError::Storage)?;
+    fold_duplicate_in(tx, &job, frame, &spec, &steps, &stamp).await?;
     // Replay must see the old frame leave before the next frame arrives.
     // A failed admission rolls the pop, packet outputs and skips back.
     route_return_to_child_in_tx(tx, &popped, pop.id, &stamp).await?;
@@ -2449,10 +3007,18 @@ async fn return_frame_in_tx(
         }
     }
     let held = apply_return_route_in_tx(tx, &popped, &stamp).await?;
+    // After the route: a `return` row may just have returned the parent's
+    // own frame, which skipped whatever it left open.
+    for step in left.iter().flat_map(|(_, _, left)| &left.moved) {
+        write_promotion_in(tx, &job, step, &stamp).await?;
+    }
     // The wait for a return contract ends with the pop. If the
     // parent's published routes did not match, or its `return` row
     // could not return the parent, the completed terminal names that
-    // different wait in the same transaction (aae79d4d).
+    // different wait in the same transaction (aae79d4d). So does one
+    // whose parent has no published routes and which no hand-off resumed:
+    // the packet stands there either way (e8ff389d).
+    let unpublished = enclosing.filter(|_| popped.parent_route.is_none() && hand_off.is_none());
     let standing = popped.parent_route.as_ref().filter(|route| {
         held.is_some()
             || matches!(
@@ -2463,6 +3029,7 @@ async fn return_frame_in_tx(
     if let Some(terminal) = steps.iter().find(|step| {
         step.id == terminal_step_id
             && (standing.is_some()
+                || unpublished.is_some()
                 || step
                     .metadata
                     .get(crate::station_returns::HELD_FOR_RETURN)
@@ -2472,23 +3039,32 @@ async fn return_frame_in_tx(
         if let serde_json::Value::Object(map) = &mut updated.metadata {
             map.remove(crate::station_returns::HELD_FOR_RETURN);
         }
-        if let Some(route) = standing {
+        let stands_at = standing
+            .map(|route| &route.parent)
+            .or(unpublished.map(|frame| &frame.admitted.station));
+        if let Some(parent) = stands_at {
             if !updated.metadata.is_object() {
                 updated.metadata = serde_json::json!({});
             }
             let mut wait = serde_json::json!({
-                "station": route.parent,
+                "station": parent,
                 "child": admitted.station,
                 "outcome": popped.outcome,
                 "pop_event": pop.id,
-                "publication": route.publication,
-                "version": route.version,
                 "since": stamp.timestamp.to_rfc3339(),
             });
+            // The parent's own return ends the wait that names its frame.
+            if let Some(frame) = unpublished {
+                wait["frame"] = serde_json::json!(frame.id);
+            }
+            if let Some(route) = standing {
+                wait["publication"] = serde_json::json!(route.publication);
+                wait["version"] = route.version.into();
+            }
             if let (
                 Some((parent_frame, hold)),
-                crate::station_routes::ReturnRoute::ReturnToEnclosingStation { returns_as },
-            ) = (&held, &route.destination)
+                Some(crate::station_routes::ReturnRoute::ReturnToEnclosingStation { returns_as }),
+            ) = (&held, standing.map(|route| &route.destination))
             {
                 wait["returns_as"] = returns_as.clone().into();
                 wait["frame"] = serde_json::json!(parent_frame);
@@ -2591,7 +3167,8 @@ async fn apply_return_route_in_tx(
                 .map_err(|error| JobsError::Storage(error.to_string()))?;
             return Ok(None);
         }
-        Ok(FrameReturn::Missing { fields, .. }) => fields
+        Ok(FrameReturn::Held { fields, why, .. }) if fields.is_empty() => vec![why],
+        Ok(FrameReturn::Held { fields, .. }) => fields
             .iter()
             .map(|field| format!("packet field `{field}`"))
             .collect(),
@@ -2765,9 +3342,6 @@ async fn station_frame_history_in(
     Ok((events, frames))
 }
 
-const CHANGES_WATCH_FILER: &str =
-    "automation:rule:a-changes-held-car-is-returned-and-alarmed-until-repaired";
-
 /// Judge the repair watch's alarm, car and original review inside the retirement writer's
 /// transaction. `None` leaves an ineligible or unreadable alarm open.
 /// Eligibility supplies evidence only. The writer must still validate its
@@ -2809,7 +3383,8 @@ pub async fn lock_stale_changes_alarm_in_tx(
     // alarm, and the remaining alarm metadata alone does not identify its
     // raiser. Read that admission stamp while still holding the alarm row.
     if alarm.kind != "backlog-item"
-        || alarm.metadata[crate::opened_by::OPENED_BY_KEY].as_str() != Some(CHANGES_WATCH_FILER)
+        || alarm.metadata[crate::opened_by::OPENED_BY_KEY].as_str()
+            != Some(crate::changes_alarm_retirement::FILER)
         || car.kind != "ship-a-change"
         || review.kind != "agent-run"
         || alarm.partition != car.partition
@@ -2819,11 +3394,12 @@ pub async fn lock_stale_changes_alarm_in_tx(
     }
 
     reserve_step_write(tx).await?;
-    let steps = steps_locked(tx, car_id, &["review".into(), "merged".into()], "FOR SHARE").await?;
-    for slug in ["review", "merged"] {
+    let slugs = ["review", "release", "merged", "abandoned"].map(str::to_string);
+    let steps = steps_locked(tx, car_id, &slugs, "FOR SHARE").await?;
+    for slug in &slugs {
         if steps
             .iter()
-            .filter(|step| step.spec_slug.as_deref() == Some(slug))
+            .filter(|step| step.spec_slug.as_deref() == Some(slug.as_str()))
             .count()
             > 1
         {
@@ -3111,6 +3687,7 @@ impl JobsRepository for PgJobs {
             .and_then(serde_json::Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .map(str::to_owned);
+        let mut admits_with_nothing = false;
         let refusal = match station_id.as_deref() {
             None => Some(format!(
                 "step {step_id} names no station (metadata.station)"
@@ -3121,13 +3698,16 @@ impl JobsRepository for PgJobs {
                         return Err(JobsError::Storage(message));
                     }
                     Err(other) => Some(format!("station {station_id}: {other}")),
-                    Ok(row) => row.trust_boundary.map(|mark| {
-                        format!(
-                            "station {station_id} declares trust boundary {mark:?}; a route across \
-                             a trust boundary is held for David until routing rules carry that \
-                             hold (aae79d4d)"
-                        )
-                    }),
+                    Ok(row) => {
+                        admits_with_nothing = row.admission_kind().is_none();
+                        row.trust_boundary.map(|mark| {
+                            format!(
+                                "station {station_id} declares trust boundary {mark:?}; a route \
+                                 across a trust boundary is held for David until routing rules \
+                                 carry that hold (aae79d4d)"
+                            )
+                        })
+                    }
                 }
             }
         };
@@ -3163,6 +3743,9 @@ impl JobsRepository for PgJobs {
                             .map_err(|error| JobsError::Storage(error.to_string()))?;
                         return Ok(HandOff::Admitted(frame));
                     }
+                    Ok(None) if admits_with_nothing => format!(
+                        "station {station_id} declares no admits_with and is not a standing station, so it takes no {DEFAULT_ADMISSION_WORKFLOW} frame"
+                    ),
                     Ok(None) => format!(
                         "station {station_id} declares no admits_with and no {DEFAULT_ADMISSION_WORKFLOW} workflow is active"
                     ),
@@ -3247,19 +3830,20 @@ impl JobsRepository for PgJobs {
             // THE PACKET STANDS AT THE STATION WITH A NAMED WAIT (dbcc0fed
             // clause 4, design ac03ddee D4): the frame stays, nothing is
             // skipped, popped or output, and the completed terminal names
-            // the outcome and every missing field, the frame and its
-            // station — committed, so the served read says why the packet
-            // has not moved. A re-send refused for the same wait writes
-            // nothing new.
-            FrameReturn::Missing {
+            // the outcome and every missing field, or why the packet would
+            // be in two places (5ecfe669), the frame and its station —
+            // committed, so the served read says why the packet has not
+            // moved. A re-send refused for the same wait writes nothing new.
+            FrameReturn::Held {
                 frame,
                 station,
                 terminal,
                 outcome,
                 fields,
+                why,
             } => {
                 let key = crate::station_returns::HELD_FOR_RETURN;
-                let record = crate::station_returns::held_for_return(
+                let mut record = crate::station_returns::held_for_return(
                     frame,
                     &station,
                     &outcome,
@@ -3267,6 +3851,9 @@ impl JobsRepository for PgJobs {
                     terminal.metadata.get(key),
                     &stamp.timestamp.to_rfc3339(),
                 );
+                if fields.is_empty() {
+                    record["why"] = why.clone().into();
+                }
                 if terminal.metadata.get(key) != Some(&record) {
                     let job = job_locked(&mut tx, job_id, "FOR UPDATE")
                         .await?
@@ -3279,7 +3866,6 @@ impl JobsRepository for PgJobs {
                     held.metadata[key] = record;
                     write_terminal_metadata_in(&mut tx, &held, &stamp).await?;
                 }
-                let why = crate::station_returns::ReturnRefusal::MissingFields { outcome, fields };
                 Err(JobsError::SelectionConflict(format!(
                     "station frame {frame} was not returned: {why}"
                 )))
@@ -3315,51 +3901,118 @@ impl JobsRepository for PgJobs {
         &self,
         parent: &str,
     ) -> Result<crate::station_frames::StandingAtParent, JobsError> {
-        use crate::station_frames::{STANDING_READ_BOUND, StandingAtParent};
+        use crate::station_frames::{
+            AT_STATION, HAND_OFF_FRAME_ID, STANDING_READ_BOUND, StandingAtParent, UnreadPacket,
+        };
 
-        // One read-only snapshot. The candidates are the open packets a
-        // frame of `parent` was ever pushed on, in both ledgers, since a
-        // pop committed just now may not have reached audit yet; each is
-        // then judged from its own whole frame history.
+        // One read-only snapshot over both ledgers, since a pop committed
+        // just now may not have reached audit yet. The query selects the
+        // open packets whose LATEST frame event is a return, into an
+        // innermost open frame of `parent`, that no route took on and no
+        // hand-off with a step open after it (89723c2c); a packet still
+        // at work there is never a candidate, so
+        // it cannot crowd out one that stands (e8ff389d). Longest wait
+        // first. Each is then judged from its own whole frame history.
         let mut tx = self
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(|error| JobsError::Storage(error.to_string()))?;
-        let bound = i64::try_from(STANDING_READ_BOUND.saturating_add(1))
+        let bound = i64::try_from(STANDING_READ_BOUND)
             .map_err(|_| JobsError::Storage("standing read bound exceeds bigint".into()))?;
-        let candidates: Vec<uuid::Uuid> = sqlx::query_scalar(
-            "SELECT j.id FROM jobs j
-              WHERE j.status = 'open'
-                AND j.id::text IN (
-                    SELECT payload->>'job_id' FROM audit_log
-                     WHERE kind = 'jobs.job.station_frame_pushed' AND payload->>'station' = $1
-                    UNION
-                    SELECT payload->>'job_id' FROM event_outbox
-                     WHERE kind = 'jobs.job.station_frame_pushed' AND payload->>'station' = $1)
-              ORDER BY j.id LIMIT $2",
+        let candidates: Vec<(uuid::Uuid, i64)> = sqlx::query_as(
+            "WITH moves AS MATERIALIZED (
+                 SELECT 0 AS ledger, id, event_id, timestamp, kind, payload,
+                        payload->>'job_id' AS job_id
+                   FROM audit_log
+                  WHERE kind IN ('jobs.job.station_frame_pushed', 'jobs.job.station_frame_popped')
+                 UNION ALL
+                 SELECT 1, o.id, o.event_id, o.timestamp, o.kind, o.payload,
+                        o.payload->>'job_id'
+                   FROM event_outbox o
+                  WHERE o.kind IN ('jobs.job.station_frame_pushed', 'jobs.job.station_frame_popped')
+                    AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.event_id = o.event_id)
+             ), innermost AS (
+                 SELECT DISTINCT ON (push.job_id) push.job_id, push.payload->>'station' AS station,
+                        push.payload->'step_ids' AS step_ids
+                   FROM moves push
+                  WHERE push.kind = 'jobs.job.station_frame_pushed'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM moves pop
+                         WHERE pop.kind = 'jobs.job.station_frame_popped'
+                           AND pop.payload->>'frame_id' = push.event_id::text)
+                  ORDER BY push.job_id, push.ledger DESC, push.id DESC
+             ), latest AS (
+                 SELECT DISTINCT ON (job_id) job_id, kind, payload, timestamp
+                   FROM moves ORDER BY job_id, ledger DESC, id DESC
+             )
+             SELECT j.id, count(*) OVER ()
+               FROM latest
+               JOIN innermost ON innermost.job_id = latest.job_id AND innermost.station = $1
+               JOIN jobs j ON j.id::text = latest.job_id AND j.status = 'open'
+              WHERE latest.kind = 'jobs.job.station_frame_popped'
+                AND COALESCE(latest.payload #>> '{parent_route,destination,kind}', 'unrouted')
+                    = 'unrouted'
+                AND NOT EXISTS (
+                    SELECT 1 FROM steps s
+                     WHERE s.job_id = j.id AND s.kind = $3 AND s.status = 'completed'
+                       AND s.metadata->>$4 = latest.payload->>'frame_id'
+                       AND EXISTS (
+                           SELECT 1 FROM steps o
+                            WHERE o.job_id = j.id AND o.status IN ('ready', 'active')
+                              AND (innermost.step_ids ? o.id::text)
+                                = (innermost.step_ids ? s.id::text)))
+              ORDER BY latest.timestamp, j.id LIMIT $2",
         )
         .bind(parent)
         .bind(bound)
+        .bind(AT_STATION)
+        .bind(HAND_OFF_FRAME_ID)
         .fetch_all(&mut *tx)
         .await
         .map_err(|error| JobsError::Storage(error.to_string()))?;
-        let read_whole = candidates.len() <= STANDING_READ_BOUND;
+        let total = candidates
+            .first()
+            .map_or(Ok(0), |(_, total)| usize::try_from(*total))
+            .map_err(|_| JobsError::Storage("standing packet count is negative".into()))?;
         let mut packets = Vec::new();
-        for id in candidates.into_iter().take(STANDING_READ_BOUND) {
-            let job = JobId::from_uuid(id);
-            let steps = all_steps_locked(&mut tx, &job, "").await?;
-            let (events, frames) = station_frame_history_in(&mut tx, job, &steps).await?;
-            packets.extend(crate::station_frames::standing_without_route(
-                &events, &frames, &steps, parent,
-            ));
+        let mut unread = Vec::new();
+        for (id, _) in &candidates {
+            let job = JobId::from_uuid(*id);
+            let read = async {
+                let steps = all_steps_locked(&mut tx, &job, "").await?;
+                let (events, frames) = station_frame_history_in(&mut tx, job, &steps).await?;
+                Ok::<_, JobsError>(crate::station_frames::standing_without_route(
+                    &events, &frames, &steps, parent,
+                ))
+            }
+            .await;
+            match read {
+                Ok(standing) => packets.extend(standing),
+                // ONE DAMAGED PACKET HIDES NO OTHER: it is named with why.
+                // A database that stopped answering is not a damaged
+                // packet, and the next statement in the snapshot says
+                // which of the two this was.
+                Err(why) => {
+                    sqlx::query("SELECT 1")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|_| JobsError::Storage(why.to_string()))?;
+                    unread.push(UnreadPacket {
+                        job_id: job,
+                        why: why.to_string(),
+                    });
+                }
+            }
         }
         tx.commit()
             .await
             .map_err(|error| JobsError::Storage(error.to_string()))?;
         Ok(StandingAtParent {
+            read_whole: unread.is_empty() && candidates.len() == total,
             packets,
-            read_whole,
+            total,
+            unread,
         })
     }
 
@@ -3952,6 +4605,32 @@ impl JobsRepository for PgJobs {
             .collect()
     }
 
+    async fn conditional_field_receipts(
+        &self,
+        id: &JobId,
+        actor: &str,
+        field: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::conditional_metadata::Receipt>, JobsError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT receipt FROM job_metadata_receipts WHERE job_id=$1 AND actor=$2
+             AND (receipt::jsonb #> '{command,patch}') ? $3 LIMIT $4",
+        )
+        .bind(*id.inner().as_uuid())
+        .bind(actor)
+        .bind(field)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| JobsError::Storage(error.to_string()))?;
+        rows.into_iter()
+            .map(|receipt| {
+                serde_json::from_str(&receipt)
+                    .map_err(|error| JobsError::Storage(error.to_string()))
+            })
+            .collect()
+    }
+
     async fn conditional_job_metadata_decision_at(
         &self,
         id: &JobId,
@@ -4015,11 +4694,7 @@ impl JobsRepository for PgJobs {
             .await
             .map_err(|error| JobsError::Storage(error.to_string()))?;
             if !step.is_some_and(|(status, metadata)| {
-                status == step_status_str(expected.status)
-                    && crate::conditional_metadata::expectations_match(
-                        &expected.metadata,
-                        &metadata,
-                    )
+                status == step_status_str(expected.status) && expected.matches(&metadata)
             }) {
                 return Err(JobsError::JobChanged { id: *id });
             }
@@ -4109,6 +4784,19 @@ impl JobsRepository for PgJobs {
         judged_on: Option<&Job>,
         expect: Option<&serde_json::Map<String, serde_json::Value>>,
         stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<Job, JobsError> {
+        self.merge_job_metadata_with_event_at(id, patch, judged_on, expect, stamp, None)
+            .await
+    }
+
+    async fn merge_job_metadata_with_event_at(
+        &self,
+        id: &JobId,
+        patch: &serde_json::Map<String, serde_json::Value>,
+        judged_on: Option<&Job>,
+        expect: Option<&serde_json::Map<String, serde_json::Value>>,
+        stamp: &boss_core::publisher::EventStamp,
+        extra_event: Option<&boss_core::event::Event>,
     ) -> Result<Job, JobsError> {
         let mut tx = self
             .pool
@@ -4228,6 +4916,12 @@ impl JobsRepository for PgJobs {
         boss_events::outbox::record_event_in_tx(&mut tx, &event)
             .await
             .map_err(JobsError::Storage)?;
+        if let Some(extra_event) = extra_event {
+            crate::packet_budget::admit(extra_event, false).map_err(JobsError::OverBudget)?;
+            boss_events::outbox::record_event_in_tx(&mut tx, extra_event)
+                .await
+                .map_err(JobsError::Storage)?;
+        }
         tx.commit()
             .await
             .map_err(|e| JobsError::Storage(e.to_string()))?;
@@ -4632,7 +5326,8 @@ impl JobsRepository for PgJobs {
             }
             let run = run.ok_or(JobsError::NotFound(request.run))?;
             let run_steps = all_steps_locked(&mut tx, &request.run, "FOR SHARE").await?;
-            let write = prepare_commit(request, (&car, &steps), (&run, &run_steps), stamp)?;
+            let history = car_transfer_history(&mut tx, request.car, request.run).await?;
+            let write = prepare_commit(request, (&car, &steps), (&run, &run_steps), history, stamp)?;
             for step in [&write.review, &write.release] {
                 preserve_first_records(&mut tx, &step.id, &step.metadata).await?;
                 let stored = sqlx::query_as::<_, VersionedStepRow>(
@@ -5108,6 +5803,55 @@ impl JobsRepository for PgJobs {
             .collect())
     }
 
+    async fn drained_events_for_job(
+        &self,
+        judged: &Job,
+        limit: i64,
+    ) -> Result<Option<Vec<boss_core::event::Event>>, JobsError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        let budget = boss_events::statement_budget::StatementBudget::until(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        );
+        budget.refresh(&mut tx).await.map_err(JobsError::Storage)?;
+        let current = get_job_on(&mut *tx, &judged.id).await?;
+        if current
+            .as_ref()
+            .is_none_or(|job| job.status != judged.status || job.metadata != judged.metadata)
+        {
+            return Ok(None);
+        }
+        let id = judged.id.to_string();
+        budget.refresh(&mut tx).await.map_err(JobsError::Storage)?;
+        if boss_events::outbox::packet_or_step_undrained(&mut *tx, &id)
+            .await
+            .map_err(JobsError::Storage)?
+        {
+            return Ok(None);
+        }
+        budget.refresh(&mut tx).await.map_err(JobsError::Storage)?;
+        let rows = boss_events::tail_http::recent_for_job(&mut *tx, &id, limit)
+            .await
+            .map_err(JobsError::Storage)?;
+        tx.rollback()
+            .await
+            .map_err(|error| JobsError::Storage(error.to_string()))?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|row| boss_core::event::Event {
+                    id: row.event_id,
+                    timestamp: row.timestamp,
+                    source: row.source,
+                    kind: row.kind,
+                    payload: row.payload,
+                })
+                .collect(),
+        ))
+    }
+
     async fn count_builder_history(
         &self,
         kind: &str,
@@ -5267,8 +6011,28 @@ impl JobsRepository for PgJobs {
 
         // The job UPDATE above has already reserved jobs' write mode.
         // Keep native selection's jobs-then-steps order before any step
-        // row lock, including the version compare before shape_under_lock.
+        // row lock, the version compare's included.
         reserve_step_write(&mut tx).await?;
+        // ONLY THE ROWS THE MOVE WAS JUDGED ON ([`RepinPlan::stands`]
+        // says why each kind is held). Read AFTER the UPDATE above: an
+        // admission takes the packet's row first, as that has, so none lands
+        // between this read and the commit. And under each row's own lock,
+        // in id order as `all_steps_locked` takes them: a metadata write
+        // holds its step and not the packet. Returning drops `tx`, so the
+        // UPDATE rolls back with a refusal.
+        let standing: Vec<(i32, uuid::Uuid, i64)> = sqlx::query_as(
+            "SELECT sort_order, id, xmin::text::bigint FROM steps WHERE job_id = $1 \
+             ORDER BY id FOR UPDATE",
+        )
+        .bind(*id.inner().as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| JobsError::Storage(e.to_string()))?;
+        let standing: Vec<_> = standing
+            .into_iter()
+            .map(|(place, step, at)| (place, StepId::from_uuid(step), StepVersion::new(at)))
+            .collect();
+        plan.stands(&standing)?;
         // Each re-projected row. The same freeze `update_step_at`
         // states: a row that is completed or skipped by the time this
         // runs keeps every column the spec projects — it ran under that
@@ -5277,24 +6041,6 @@ impl JobsRepository for PgJobs {
         // must carry.
         for r in &plan.reprojected {
             let s = &r.step;
-            // ONLY THE ROW THE PLAN WAS READ FROM (third review 85c11887
-            // B1, [`crate::repin::Reprojected::read`]): its `xmin`, under
-            // the row's lock, against the version the plan carries — as
-            // `write_step` judges. A claim, a release or any write since
-            // the read refuses the whole move; returning drops `tx`, so
-            // the job UPDATE above rolls back with it.
-            let row_version: Option<i64> =
-                sqlx::query_scalar("SELECT xmin::text::bigint FROM steps WHERE id = $1 FOR UPDATE")
-                    .bind(*s.id.inner().as_uuid())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| JobsError::Storage(e.to_string()))?;
-            let Some(row_version) = row_version else {
-                return Err(JobsError::StepNotFound(s.id));
-            };
-            if r.read != Some(StepVersion::new(row_version)) {
-                return Err(JobsError::StepChanged { id: s.id });
-            }
             // The re-projection moves an open step's text, so it moves
             // its shape; the stamps it leaves behind die as at any edit
             // (design 87329a13), or a move to another version and back
@@ -5428,6 +6174,16 @@ impl JobsRepository for PgJobs {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Job>, i64), JobsError> {
+        self.list_jobs_keeping(filter, None, limit, offset).await
+    }
+
+    async fn list_jobs_keeping(
+        &self,
+        filter: &JobFilter,
+        keys: Option<&[&str]>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Job>, i64), JobsError> {
         validate_job_list_request(filter, limit, offset)?;
         // Short-circuit when policy says "caller sees nothing" — no
         // point taking a DB round-trip.
@@ -5454,6 +6210,25 @@ impl JobsRepository for PgJobs {
             .department
             .as_ref()
             .map(|d| d.declaring_kinds.as_slice());
+        let answering_item = filter.answering_item.map(|item| item.to_string());
+        // The yard reads this filter on every held-run page. Generic plans
+        // cannot infer the partial index predicate from the optional binds.
+        // Repeat these two selected conditions as literals for both the page
+        // and its count (aad6c5db). The bind's own question is then
+        // answered, and `key_stated` spares a generic plan from unpacking
+        // every row to ask it again.
+        // The rules page reads every dead-lettered packet the same way,
+        // and the flags read every flagged one.
+        let (held_gate_runs, key_stated) =
+            match (filter.kind.as_deref(), filter.metadata_has.as_deref()) {
+                (Some("gate-run"), Some("hold")) => {
+                    ("kind = 'gate-run' AND metadata ? 'hold'", "TRUE")
+                }
+                (_, Some("dead_letter")) => ("metadata ? 'dead_letter'", "TRUE"),
+                (_, Some("flags")) => ("metadata ? 'flags'", "TRUE"),
+                _ => ("TRUE", "FALSE"),
+            };
+        let narrowed = filter.unawaited_gate_runs.is_some();
 
         // Translate the scope into three mutually-exclusive parameter
         // sets. Exactly one of scope_owner / scope_owners /
@@ -5473,7 +6248,9 @@ impl JobsRepository for PgJobs {
 
         // Ready-step batches and whole review histories need a count
         // and page from one snapshot, even if a write lands between reads.
-        let mut snapshot = if filter.unassigned_ready_step.is_some() || filter.review_car.is_some()
+        let mut snapshot = if filter.unassigned_ready_step.is_some()
+            || filter.review_car.is_some()
+            || answering_item.is_some()
         {
             Some(
                 self.pool
@@ -5484,6 +6261,7 @@ impl JobsRepository for PgJobs {
         } else {
             None
         };
+        let (from, unawaited_gate_runs) = unawaited_gate_runs_sql(narrowed, 30);
         // $10 is the caller-supplied subject_id filter (asset_id
         // or account_id from the HTTP layer). Before this bind
         // existed, the SQL ignored `filter.subject_id` entirely
@@ -5494,8 +6272,9 @@ impl JobsRepository for PgJobs {
             SELECT id, kind, workflow_version, subject_kind, subject_id, title, owner_id, status,
                    priority_number AS priority, opened_on, opened_at, due_on, closed_on, metadata,
                    tags, partition
-            FROM jobs
+            FROM {from}
             WHERE ($1::text IS NULL OR kind = $1)
+              AND {held_gate_runs}
               -- $13 is the terminal retention window. With it, $2 is
               -- no longer a plain equality: a board wants live packets
               -- OR recently-closed ones, which is an OR across two
@@ -5530,7 +6309,7 @@ impl JobsRepository for PgJobs {
               -- — "the alerts carrying estate_finding" — answered in
               -- the query instead of over a page that may be smaller
               -- than the world (4d9aa761).
-              AND ($15::text IS NULL OR metadata ? $15::text)
+              AND ($15::text IS NULL OR {key_stated} OR metadata ? $15::text)
               -- $14 keeps one partition (real / simulated / shadow).
               -- Pushed into SQL, not applied to the page: 87% of
               -- packets are simulated, so a post-fetch filter returns
@@ -5589,6 +6368,8 @@ impl JobsRepository for PgJobs {
               -- never fetched a 750 (backlog 9ca42fe5).
               AND ($27::smallint IS NULL
                    OR priority_number BETWEEN $27 AND $28::smallint)
+              AND {answering_item}
+              AND {unawaited_gate_runs}
               -- opened_on is a DATE: a busy day is one big tie, and a
               -- LIMIT over an arbitrary order returns an arbitrary
               -- subset (2026-09-07 held 398 closed pr-trains; the
@@ -5604,7 +6385,20 @@ impl JobsRepository for PgJobs {
         "#,
             scope = job_scope_sql("", 7),
             review_car = review_car_sql(26),
+            answering_item = answering_item_sql(29),
         );
+        // The cut is made outside the page. Inside it, every row OFFSET
+        // skips is unpacked and cut too, and then dropped: five pages of
+        // 4353 cars took longer than reading them whole.
+        let list_sql = match keys {
+            Some(_) => format!(
+                "SELECT id, kind, workflow_version, subject_kind, subject_id, title, owner_id, \
+                 status, priority, opened_on, opened_at, due_on, closed_on, \
+                 {kept} AS metadata, tags, partition FROM ({list_sql}) AS page",
+                kept = kept_metadata_sql(31),
+            ),
+            None => list_sql,
+        };
 
         let page = sqlx::query_as::<_, JobRow>(&list_sql)
             .bind(filter.kind.as_deref())
@@ -5634,17 +6428,25 @@ impl JobsRepository for PgJobs {
             .bind(filter.company_outcome.as_deref())
             .bind(filter.review_car.as_deref())
             .bind(priority_floor)
-            .bind(priority_ceiling);
+            .bind(priority_ceiling)
+            .bind(answering_item.as_deref())
+            .bind(filter.unawaited_gate_runs.as_deref());
+        let page = match keys {
+            Some(keys) => page.bind(keys),
+            None => page,
+        };
         let rows = match snapshot.as_mut() {
             Some(transaction) => page.fetch_all(&mut **transaction).await,
             None => page.fetch_all(&self.pool).await,
         }
         .map_err(|e| JobsError::Storage(e.to_string()))?;
 
+        let (from, unawaited_gate_runs) = unawaited_gate_runs_sql(narrowed, 27);
         let count_sql = format!(
             r#"
-            SELECT COUNT(*) FROM jobs
+            SELECT COUNT(*) FROM {from}
             WHERE ($1::text IS NULL OR kind = $1)
+              AND {held_gate_runs}
               AND (
                 CASE WHEN $11::date IS NULL
                      THEN ($2::text IS NULL OR status = $2)
@@ -5668,7 +6470,7 @@ impl JobsRepository for PgJobs {
               AND ($12::text IS NULL OR partition = $12)
               -- Same key-existence clause as the list query, for the
               -- same reason.
-              AND ($13::text IS NULL OR metadata ? $13::text)
+              AND ($13::text IS NULL OR {key_stated} OR metadata ? $13::text)
               -- Same kind-set clause as the list query, for the same
               -- reason.
               AND ($14::text[] IS NULL OR kind = ANY($14))
@@ -5709,9 +6511,12 @@ impl JobsRepository for PgJobs {
               -- reason.
               AND ($24::smallint IS NULL
                    OR priority_number BETWEEN $24 AND $25::smallint)
+              AND {answering_item}
+              AND {unawaited_gate_runs}
             "#,
             scope = job_scope_sql("", 5),
             review_car = review_car_sql(23),
+            answering_item = answering_item_sql(26),
         );
         let count = sqlx::query_scalar(&count_sql)
             .bind(filter.kind.as_deref())
@@ -5738,8 +6543,18 @@ impl JobsRepository for PgJobs {
             .bind(filter.company_outcome.as_deref())
             .bind(filter.review_car.as_deref())
             .bind(priority_floor)
-            .bind(priority_ceiling);
+            .bind(priority_ceiling)
+            .bind(answering_item.as_deref())
+            .bind(filter.unawaited_gate_runs.as_deref());
+        // A page the set ended on has counted it: fewer rows than asked
+        // for, from its start or past some. Only the narrowed gate-run
+        // list takes that answer. Its count reads every held run again,
+        // which was half of what the yard's held read cost (aad6c5db);
+        // every other list keeps asking.
+        let got = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        let ended = got < limit && (got > 0 || offset == 0);
         let total: i64 = match snapshot.as_mut() {
+            _ if narrowed && ended => Ok(offset + got),
             Some(transaction) => count.fetch_one(&mut **transaction).await,
             None => count.fetch_one(&self.pool).await,
         }
@@ -5809,7 +6624,7 @@ impl JobsRepository for PgJobs {
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
-        self.write_step(step, None, None, now, events).await
+        self.write_step(step, None, None, None, now, events).await
     }
 
     async fn update_step_if_unchanged_at(
@@ -5819,7 +6634,20 @@ impl JobsRepository for PgJobs {
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
-        self.write_step(step, Some(read), None, now, events).await
+        self.write_step(step, Some(read), None, None, now, events)
+            .await
+    }
+
+    async fn retire_changes_alarm_step_at(
+        &self,
+        step: &Step,
+        read: StepVersion,
+        guard: &crate::changes_alarm_retirement::Retirement,
+        now: chrono::DateTime<chrono::Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        self.write_step(step, Some(read), None, Some(guard), now, events)
+            .await
     }
 
     async fn update_step_while_open_at(
@@ -5830,8 +6658,41 @@ impl JobsRepository for PgJobs {
         now: chrono::DateTime<chrono::Utc>,
         events: &[boss_core::event::Event],
     ) -> Result<(), JobsError> {
-        self.write_step(step, Some(read), Some(open), now, events)
+        self.write_step(step, Some(read), Some(While::Open(open)), None, now, events)
             .await
+    }
+
+    async fn update_step_while_packet_reads_at(
+        &self,
+        step: &Step,
+        read: StepVersion,
+        expect: &serde_json::Map<String, serde_json::Value>,
+        now: chrono::DateTime<chrono::Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        let held = Some(While::PacketReads(expect));
+        self.write_step(step, Some(read), held, None, now, events)
+            .await
+    }
+
+    async fn complete_step_from_record_at(
+        &self,
+        step: &Step,
+        judged: JudgedOn<'_>,
+        now: chrono::DateTime<chrono::Utc>,
+        events: &[boss_core::event::Event],
+    ) -> Result<(), JobsError> {
+        let read = judged.steps.get(&step.id).copied();
+        let read = read.ok_or(JobsError::StepNotFound(step.id))?;
+        self.write_step(
+            step,
+            Some(read),
+            Some(While::Judged(judged)),
+            None,
+            now,
+            events,
+        )
+        .await
     }
 
     async fn first_step_record(
@@ -6318,7 +7179,9 @@ impl JobsRepository for PgJobs {
         request_id: uuid::Uuid,
         receipt: crate::station_claim::SelectionReceipt,
         event: boss_core::event::Event,
-    ) -> Result<crate::station_claim::SelectionReceipt, JobsError> {
+    ) -> Result<crate::station_claim::EmptyPullWrite, JobsError> {
+        use crate::station_claim::EmptyPullWrite;
+
         let deadline = ingress.map(crate::native_selection_store::SelectionDeadline::from_ingress);
         let budget = deadline.map(|deadline| deadline.sql_budget());
         // Every native claim holds station_claim_receipts under its locks,
@@ -6367,6 +7230,7 @@ impl JobsRepository for PgJobs {
         let Some(tx) = written else {
             return station_claim_receipt_on(&self.pool, request_id)
                 .await?
+                .map(EmptyPullWrite::Replayed)
                 .ok_or_else(|| {
                     JobsError::Storage(format!(
                         "request {request_id} had an original when the Empty receipt was \
@@ -6377,7 +7241,7 @@ impl JobsRepository for PgJobs {
         tx.commit()
             .await
             .map_err(|error| JobsError::Storage(error.to_string()))?;
-        Ok(receipt)
+        Ok(EmptyPullWrite::Recorded(receipt))
     }
 
     fn native_selection_requires_ingress(&self) -> bool {
@@ -6412,6 +7276,13 @@ impl JobsRepository for PgJobs {
                 .map(Some),
             None => Ok(None),
         }
+    }
+
+    async fn open_packets(
+        &self,
+        scope: &JobScope,
+    ) -> Result<Vec<std::sync::Arc<crate::selection_population::Packet>>, JobsError> {
+        self.open.read(&self.pool, scope).await
     }
 
     async fn prepared_population(
@@ -6580,7 +7451,27 @@ impl JobsRepository for PgJobs {
         );
         let packets = population.packets;
         observation.ingress.enter(Phase::LockedJudgement);
-        let population = context.revalidated_evidence(&packets, stamp.timestamp)?;
+        let feed_stop = if let Some(tree) = &context.tree_selection
+            && tree.inputs.feed_stop.is_some()
+        {
+            // jobs, steps, workflows and stations are already fenced.
+            // The open population is reused and the pass is reread here,
+            // before any mutation, from the owning transaction.
+            deadline.constrain_sql(&mut tx).await?;
+            let runs = open_feed_runs_on(&mut *tx).await?;
+            crate::station_feed::confirmed_pull_stop(
+                crate::station_feed::native_pull_constraints(
+                    &context.scope, &stations, &context.active_workflows,
+                ),
+                &stations,
+                &tree.inputs.protocols,
+                &packets,
+                &runs,
+            )
+        } else {
+            None
+        };
+        let population = context.revalidated_evidence_at_feed(&packets, stamp.timestamp, feed_stop.as_ref())?;
         consumption["definitions"] = serde_json::json!({
             "workflows": workflows,
             "stations": stations,
@@ -6845,6 +7736,47 @@ impl JobsRepository for PgJobs {
         crate::operating_rules::postgres::write(&self.pool, name, mutation, stamp).await
     }
 
+    async fn save_factory_seat_draft(
+        &self,
+        input: &str,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .save_draft(input, stamp)
+            .await
+    }
+
+    async fn read_factory_seat_draft(
+        &self,
+        revision: std::num::NonZeroU64,
+        digest: &str,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .read_draft(revision, digest)
+            .await
+    }
+
+    async fn read_published_factory_seats(
+        &self,
+        revision: Option<std::num::NonZeroU64>,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .read_published(revision, &crate::agents::PgAgents::new(self.pool.clone()))
+            .await
+    }
+
+    async fn publish_factory_seat_draft(
+        &self,
+        revision: std::num::NonZeroU64,
+        digest: &str,
+        approval: Option<uuid::Uuid>,
+        stamp: &boss_core::publisher::EventStamp,
+    ) -> Result<crate::factory_seats::FactorySeatDraft, crate::factory_seats::SeatDraftError> {
+        crate::factory_seats::PgFactorySeatRevisions::new(self.pool.clone())
+            .publish_draft(revision, digest, approval, stamp)
+            .await
+    }
+
     async fn record_events(&self, events: &[boss_core::event::Event]) -> Result<(), JobsError> {
         if events.is_empty() {
             return Ok(());
@@ -6948,7 +7880,8 @@ impl JobsRepository for PgJobs {
                     ELSE jsonb_build_object('recovered_at', j.metadata -> 'recovered_at', \
                     'held_days', j.metadata -> 'held_days', 'hold_ended', j.metadata -> 'hold_ended') END AS recovery_metadata, \
                     jsonb_build_object('waiting_on', j.metadata -> 'waiting_on', \
-                    'waiting_on_step', j.metadata -> 'waiting_on_step') AS block_metadata \
+                    'waiting_on_step', j.metadata -> 'waiting_on_step', \
+                    'waiting_until', j.metadata -> 'waiting_until') AS block_metadata \
              FROM steps s \
              JOIN jobs j ON s.job_id = j.id \
              WHERE j.status = 'open' \
@@ -6969,6 +7902,7 @@ impl JobsRepository for PgJobs {
         .map_err(|e| JobsError::Storage(e.to_string()))?;
         rows.into_iter()
             .map(|r| {
+                let deferred = r.deferred();
                 Ok(AssignmentRow {
                     job_id: JobId::from_uuid(r.step.job_id),
                     job_title: r.job_title,
@@ -6988,6 +7922,7 @@ impl JobsRepository for PgJobs {
                     red_trains: crate::yard::red_trains_count(r.red_trains.as_ref()),
                     recovery_window: crate::recovery_hold::observation(&r.recovery_metadata),
                     blocked_on: crate::block::describe(&r.block_metadata),
+                    deferred,
                     step: row_to_step(r.step)?,
                 })
             })
@@ -7012,7 +7947,8 @@ impl JobsRepository for PgJobs {
                     ELSE jsonb_build_object('recovered_at', j.metadata -> 'recovered_at', \
                     'held_days', j.metadata -> 'held_days', 'hold_ended', j.metadata -> 'hold_ended') END AS recovery_metadata, \
                     jsonb_build_object('waiting_on', j.metadata -> 'waiting_on', \
-                    'waiting_on_step', j.metadata -> 'waiting_on_step') AS block_metadata \
+                    'waiting_on_step', j.metadata -> 'waiting_on_step', \
+                    'waiting_until', j.metadata -> 'waiting_until') AS block_metadata \
              FROM steps s \
              JOIN jobs j ON s.job_id = j.id \
              WHERE j.status = 'open' \
@@ -7027,6 +7963,7 @@ impl JobsRepository for PgJobs {
         .map_err(|e| JobsError::Storage(e.to_string()))?;
         rows.into_iter()
             .map(|r| {
+                let deferred = r.deferred();
                 Ok(AssignmentRow {
                     job_id: JobId::from_uuid(r.step.job_id),
                     job_title: r.job_title,
@@ -7046,6 +7983,7 @@ impl JobsRepository for PgJobs {
                     red_trains: crate::yard::red_trains_count(r.red_trains.as_ref()),
                     recovery_window: crate::recovery_hold::observation(&r.recovery_metadata),
                     blocked_on: crate::block::describe(&r.block_metadata),
+                    deferred,
                     step: row_to_step(r.step)?,
                 })
             })
@@ -7367,7 +8305,7 @@ impl JobsRepository for PgJobs {
               AND {scope}
             ORDER BY since ASC, s.id ASC
             "#,
-            scope = job_scope_sql("j.", 1)
+            scope = job_scope_only_sql("j.", scope, 1)
         ))
         .bind(scope_owner)
         .bind(scope_owners.as_deref())
@@ -7414,74 +8352,8 @@ impl JobsRepository for PgJobs {
         &self,
         since: DateTime<Utc>,
         scope: &JobScope,
-    ) -> Result<Vec<crate::station_window::WindowPacket>, JobsError> {
-        if matches!(scope, JobScope::None) {
-            return Ok(Vec::new());
-        }
-        // `queue_age`'s three scope binds, verbatim — one definition of
-        // whose packets these are. The two stamps are indexed
-        // (schema 20261110150000), so the window costs what it holds.
-        let (scope_owner, scope_owners, scope_accounts): (
-            Option<&str>,
-            Option<Vec<String>>,
-            Option<Vec<String>>,
-        ) = match scope {
-            JobScope::All => (None, None, None),
-            JobScope::None => unreachable!("short-circuited above"),
-            JobScope::OwnerIs(u) => (Some(u.as_str()), None, None),
-            JobScope::OwnerIn(us) => (None, Some(us.clone()), None),
-            JobScope::AccountIn(ps) => (None, None, Some(ps.clone())),
-        };
-        let stamps: Vec<(uuid::Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(&format!(
-            r#"
-            WITH touched AS (
-                SELECT DISTINCT s.job_id
-                FROM steps s
-                JOIN jobs j ON j.id = s.job_id
-                WHERE (s.became_ready_at >= $1 OR s.completed_at >= $1)
-                  AND {scope}
-            )
-            SELECT s.id, s.became_ready_at
-            FROM steps s
-            JOIN touched t ON t.job_id = s.job_id
-            "#,
-            scope = job_scope_sql("j.", 2)
-        ))
-        .bind(since)
-        .bind(scope_owner)
-        .bind(scope_owners.as_deref())
-        .bind(scope_accounts.as_deref())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| JobsError::Storage(e.to_string()))?;
-        let ready: std::collections::HashMap<uuid::Uuid, Option<DateTime<Utc>>> =
-            stamps.into_iter().collect();
-        if ready.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<uuid::Uuid> = ready.keys().copied().collect();
-        let steps = sqlx::query_as::<_, VersionedStepRow>(&format!(
-            "{VERSIONED_STEP_SELECT} WHERE id = ANY($1) ORDER BY job_id, sort_order"
-        ))
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| JobsError::Storage(e.to_string()))?
-        .into_iter()
-        .map(|row| row_to_step(row.step))
-        .collect::<Result<Vec<_>, _>>()?;
-        let job_ids: Vec<JobId> = steps
-            .iter()
-            .map(|s| s.job_id)
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        let jobs = self.get_jobs(&job_ids).await?;
-        Ok(crate::station_window::packets_of(
-            jobs,
-            steps,
-            |id: &StepId| ready.get(id.inner().as_uuid()).copied().flatten(),
-        ))
+    ) -> Result<Vec<std::sync::Arc<crate::station_window::WindowPacket>>, JobsError> {
+        self.windowed.read(&self.pool, since, scope).await
     }
 
     async fn count_jobs_by_kind(
@@ -7976,6 +8848,10 @@ pub async fn trim_epoch_audit_log(pool: &PgPool, baseline: i64) -> Result<u64, J
     .execute(&mut *tx)
     .await
     .map_err(|e| JobsError::Storage(format!("trim audit_log: {e}")))?;
+    // The kept count holds the rows just removed (backlog aad6c5db).
+    boss_events::log_counts::forget(&mut tx)
+        .await
+        .map_err(|e| JobsError::Storage(format!("forget the log's row count: {e}")))?;
     sqlx::query("ALTER TABLE audit_log ENABLE TRIGGER audit_log_reject_row_mutation_trg")
         .execute(&mut *tx)
         .await
@@ -8431,6 +9307,7 @@ async fn claim_step_in_transaction(
             .map_err(JobsError::Storage)?;
         crate::qualified_slice::admit(&job, &before, protocol.as_ref())?;
     }
+    crate::block::admit_claim(&job)?;
     // THE BAY IS COUNTED UNDER THE STATION'S LOCK (backlog 5a571b1a):
     // the claim door's count was a read before this transaction, so two
     // claims could both read an equipment station's last bay free. Taken

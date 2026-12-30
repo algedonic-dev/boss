@@ -26,6 +26,8 @@ use crate::regions::{self, RegionInputs, RunnerHost, StationReading};
 use crate::station_window::{WindowPacket, station_window_flow};
 use crate::yard;
 
+use super::yard::rows_with_steps;
+
 /// How many rows each windowed tail may hold. A limit is not a filter:
 /// the reads narrow in the query (`closed_since`, `metadata_contains`)
 /// and this only caps the page. Measured 2026-09-19 at ~17 arrivals a
@@ -72,7 +74,7 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
 ) -> Result<serde_json::Value, Response> {
     let mut map = regions::Regions {
         outranks: rows.outranks(now),
-        next_up: Some(read_next_up(&state, &user, rows, now).await),
+        next_up: Some(read_next_up(&state, rows, now).await),
         ..regions::regions(&rows.inputs(now, window_hours))
     };
     let sensor =
@@ -93,6 +95,9 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
                 if r.name == "gates" && main_overdue.is_some() {
                     r.why.push_str("; ");
                     r.why.push_str(crate::full_gate_on_main::OVERDUE_PLACE);
+                }
+                if r.name == "shop-floor" {
+                    r.kpi.extend_from_slice(&rows.account_slot_measures);
                 }
                 r
             }
@@ -171,8 +176,20 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
         .chain(&verdicts)
         .collect();
     let map = regions::automation::with_automation(map, routes.as_ref(), &stepped, &w);
+    // LAST, over the states as they finally stand (design 1ef7c771). A
+    // caller who reads only some packets gets no plan at all: a zero
+    // would say no plan was found where the packet is only withheld.
+    let planned = read_plans(&state, rows).await;
+    let map = regions::plans::with_plans(map, planned.as_deref());
+    let unplaced = planned
+        .as_deref()
+        .map(|jobs| regions::plans::unplaced_plans(&map, jobs))
+        .unwrap_or_default();
     let mut v = with_now(map, now);
     if let Some(obj) = v.as_object_mut() {
+        if !unplaced.is_empty() {
+            obj.insert("plans_unplaced".to_string(), serde_json::json!(unplaced));
+        }
         obj.insert("flow_as_of".to_string(), serde_json::json!(rows.flow_as_of));
         obj.insert(
             "stranded_builds".to_string(),
@@ -183,6 +200,31 @@ async fn render_regions<R: JobsRepository + 'static, B: EventBus + 'static>(
         );
     }
     Ok(v)
+}
+
+/// EVERY OPEN PACKET CARRYING A PLAN, on inbound work, a car, a gate-run
+/// or a train: a garage alarm is a car's failed gate, so its plan is
+/// written there (a7f94c8e). One read of its own, narrowed to the packets
+/// that carry the key and paged to the total. The rows the map holds are
+/// pages of 400 gate-runs and 1000 cars, and a plan past either read as
+/// no plan at all (review 99f079cd F1). `None` when it was not read.
+async fn read_plans<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    rows: &MapRows,
+) -> Option<Vec<Job>> {
+    if !rows.reads_every_packet {
+        return None;
+    }
+    let mut kinds = rows.inbound_kinds.clone()?;
+    kinds.extend(["ship-a-change", "gate-run", "pr-train"].map(String::from));
+    let filter = JobFilter {
+        kinds: Some(kinds),
+        status: Some(JobStatus::Open),
+        metadata_has: Some(regions::plans::ALARM_REGION.to_string()),
+        partition: Some(boss_core::partition::Partition::Real),
+        ..Default::default()
+    };
+    list_every(state, &filter).await.ok()
 }
 
 async fn main_gate_priority<R: JobsRepository + 'static, B: EventBus + 'static>(
@@ -436,18 +478,12 @@ async fn gate_run_steps<R: JobsRepository + 'static, B: EventBus + 'static>(
     gate_runs: &[Job],
     w: &regions::Windows,
 ) -> Result<Vec<(Job, Vec<Step>)>, Response> {
-    let mut out = Vec::new();
-    for job in gate_runs.iter().filter(|j| {
+    let closed = gate_runs.iter().filter(|j| {
         j.status == JobStatus::Closed && regions::closed_at(j).is_some_and(|at| w.current(at))
-    }) {
-        match state.jobs.list_steps(&job.id).await {
-            Ok(steps) => out.push((job.clone(), steps)),
-            Err(e) => {
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
-            }
-        }
-    }
-    Ok(out)
+    });
+    rows_with_steps(state.jobs.as_ref(), closed.cloned().collect())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
 }
 
 /// Everything ONE pass over the map's rows read, owned. Both
@@ -464,6 +500,9 @@ pub(super) struct MapRows {
     /// Every inbound row, open ones with their steps — see
     /// [`read_inbound`].
     inbound: Option<Vec<(Job, Vec<Step>)>>,
+    /// The kinds those rows were asked for; `None` when the registry was
+    /// not read.
+    inbound_kinds: Option<Vec<String>>,
     stations: Option<Vec<StationReading>>,
     /// THE RUNNERS' EVIDENCE (design d2154293, car 5). A runner leaves
     /// no heartbeat this process can read — only the ops-requests it
@@ -500,6 +539,8 @@ pub(super) struct MapRows {
     agent_runs_whole: bool,
     /// The bound those runs are read against, from the agents registry.
     run_capacity: Option<usize>,
+    /// Display-only capacity by registered model class from account pools.
+    account_slot_measures: Vec<regions::Measure>,
     /// Every id an agent acts as — the agents registry's ids and their
     /// aliases (backlog 8e9d3723): the top board judges a claimed
     /// step's run only where an agent holds it. `None` when the registry
@@ -742,6 +783,7 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
             cars: Vec::new(),
             gate_runs: Vec::new(),
             inbound: Some(Vec::new()),
+            inbound_kinds: Some(Vec::new()),
             stations: Some(Vec::new()),
             ops_requests: Some(Vec::new()),
             runner_hosts: Some(Vec::new()),
@@ -750,6 +792,7 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
             sessions: Some(Vec::new()),
             publish_packets: Some(Vec::new()),
             run_capacity: None,
+            account_slot_measures: Vec::new(),
             agent_ids: None,
             predecessors: Vec::new(),
             outranking: Some(Vec::new()),
@@ -769,7 +812,7 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
     } else {
         EstateRead::Withheld
     };
-    read_map_as(
+    let mut rows = read_map_as(
         state,
         user,
         scope,
@@ -778,7 +821,12 @@ pub(super) async fn read_map<R: JobsRepository + 'static, B: EventBus + 'static>
         window_hours,
         StationFlow::Counted,
     )
-    .await
+    .await?;
+    // The dock counts its held cars by what each is OWED (backlog
+    // 8493ca22), read here and not in `read_map_as`: the mover shares
+    // that pass and reads none of it.
+    super::release::with_owed(state, user, &mut rows.read.status).await;
+    Ok(rows)
 }
 
 /// Whether a map read counts each station's flow. It is counted over the
@@ -811,6 +859,22 @@ pub(super) enum EstateRead {
     /// The policy service could not be asked: which hosts should have a
     /// runner is unknown, and the plant says so.
     Unasked,
+}
+
+/// The open packets without the trains that closed since they were read.
+/// `open_trains` is every open train, read later: a train it does not
+/// hold has closed, and a refused board closes in seconds with no later
+/// read to say so (backlog c7b94734).
+fn trains_still_open(
+    packets: Vec<(Job, Vec<Step>)>,
+    open_trains: &[(Job, Vec<Step>)],
+) -> Vec<(Job, Vec<Step>)> {
+    packets
+        .into_iter()
+        .filter(|(job, _)| {
+            job.kind != "pr-train" || open_trains.iter().any(|(train, _)| train.id == job.id)
+        })
+        .collect()
 }
 
 /// The estate grant, asked as `/api/estate/nodes` asks it — through
@@ -857,9 +921,26 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         super::yard::Firings::Withheld
     };
     let mut lap = Lap::start();
-    let read = read_yard(state, user, scope.clone(), firings, now).await?;
-    lap.mark("yard");
-
+    // THE OPEN PACKETS, WITH THEIR STEPS, READ ONCE (design 62de32ae
+    // decision 4) AND READ FIRST. The stations are judged over them, and
+    // the same steps say which inbound packets have been taken in — the
+    // line between receiving and marshalling — so the partition costs no
+    // second read. Unread → `None`, which the stations report as unread;
+    // the inbound read then fetches its own steps rather than guess.
+    //
+    // FIRST, because marshalling is the remainder: what stands at a
+    // station and in no other region. Every later read is newer and wins
+    // (`regions::Lookups::of`). Read after the yard's own lists, as they
+    // were until backlog c7b94734, a gate-run or train opened in between
+    // stood at a station and in no list, so the map drew it in
+    // marshalling and then crossing to the gates — 20 moves a day that
+    // no protocol declares, each within six seconds of the filing.
+    let active = super::stations::active_rows(state.as_ref()).await;
+    let open_packets =
+        super::stations::resolved_open_packets(state.as_ref(), scope.clone(), &active)
+            .await
+            .ok();
+    lap.mark("open_packets");
     // The tails reach back two windows: this one and the previous.
     let reach = (now - chrono::Duration::hours(2 * window_hours)).date_naive();
     let tail =
@@ -872,148 +953,73 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
             ..Default::default()
         };
 
-    // Closed trains: the arrivals, narrowed on `outcome` in the query
-    // (the recent tail is overwhelmingly refused boards — see
-    // `read_yard`'s arrived read), WITH steps for the time at CI and
-    // the boarding instant; and the cancellations, rows only — the
-    // arrivals region reads `boarded_jobs` and `closed_at` off the
-    // metadata to tell a red train from a refused board.
-    let mut closed_trains: Vec<(Job, Vec<Step>)> = Vec::new();
-    let arrived = match state
-        .jobs
-        .list_jobs(
-            &tail(
-                "pr-train",
-                None,
-                Some(serde_json::json!({ "outcome": "arrived" })),
-            ),
-            TAIL_WINDOW,
-            0,
-        )
-        .await
-    {
-        Ok((rows, _)) => rows,
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+    // THREE LANES SIDE BY SIDE (backlog aad6c5db). Read one after another,
+    // everything below took 5.3 s in the middle on 2026-12-28, and its
+    // longest chain, the yard and then the cars, about 2 s. Nothing in
+    // one lane needs another's answer, and all three start after the open
+    // packets, so every list here is still newer than they are. What needs
+    // two lanes is read when all three are done.
+    //
+    // The yard holds three of the pool's connections at most and each
+    // other lane one, so a pass holds five of the twenty.
+    //
+    // `join!` and not spawned tasks, as the yard's own lanes are: a caller
+    // who goes away drops all three, and all three are waited for, so a
+    // read that failed is answered in the order written here.
+    let unread = |e: crate::port::JobsError| {
+        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
     };
-    for job in arrived
-        .into_iter()
-        .filter(|j| j.status == JobStatus::Closed)
-    {
-        let steps = match state.jobs.list_steps(&job.id).await {
-            Ok(steps) => steps,
-            Err(e) => {
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
-            }
-        };
-        closed_trains.push((job, steps));
-    }
-    let cancelled = match state
-        .jobs
-        .list_jobs(
-            &tail(
-                "pr-train",
-                None,
-                Some(serde_json::json!({ "outcome": "cancelled" })),
-            ),
-            TAIL_WINDOW,
-            0,
-        )
-        .await
-    {
-        Ok((rows, _)) => rows,
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
-    };
-    closed_trains.extend(
-        cancelled
-            .into_iter()
+    let closed = |rows: Vec<Job>| -> Vec<Job> {
+        rows.into_iter()
             .filter(|j| j.status == JobStatus::Closed)
-            .map(|j| (j, Vec::new())),
-    );
-    lap.mark("closed_trains");
-
-    // Cars: live OR closed within reach, in one read (`closed_since`
-    // combines with `status` as OR), with steps — the shed is a step,
-    // and so is the dock wait's start.
-    let (car_rows, cars_total) = match state
-        .jobs
-        .list_jobs(
-            &tail("ship-a-change", Some(JobStatus::Open), None),
-            MAX_LIMIT,
-            0,
-        )
-        .await
-    {
-        Ok(read) => read,
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+            .collect()
     };
-    let car_ids: Vec<_> = car_rows.iter().map(|job| job.id).collect();
-    let car_steps = match state.jobs.list_steps_for_jobs(&car_ids).await {
-        Ok(steps) => steps,
-        Err(e) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
-        }
-    };
-    let mut steps_by_car = std::collections::HashMap::<_, Vec<Step>>::new();
-    for step in car_steps {
-        steps_by_car.entry(step.job_id).or_default().push(step);
-    }
-    let cars: Vec<(Job, Vec<Step>)> = car_rows
-        .into_iter()
-        .map(|job| {
-            let steps = steps_by_car.remove(&job.id).unwrap_or_default();
-            (job, steps)
-        })
-        .collect();
+    let yard_lane = async {
+        let mut lap = Lap::start();
+        let read = read_yard(state, user, scope.clone(), firings, now).await?;
+        lap.mark("yard");
 
-    // THE DOCK'S ORDERING EDGES (backlog 4142d821, design cf820810 Q7):
-    // the predecessor each parked car declares, read by id — the question
-    // the conductor asks before it boards the car, asked here so the dock
-    // stops promising a train the conductor will refuse.
-    let predecessors =
-        read_predecessors(state, &scope, &regions::declared_edges(&read.status, &cars)).await;
-    lap.mark("cars");
-
-    // Gate-runs: rows only. `opened_at`, `closed_at` and `outcome` are
-    // on the metadata, which is all the duration and the reds need.
-    let (gate_runs, gates_total) = match state
-        .jobs
-        .list_jobs(
-            &tail("gate-run", Some(JobStatus::Open), None),
-            TAIL_WINDOW,
-            0,
-        )
-        .await
-    {
-        Ok(read) => read,
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
-    };
-
-    let handoffs_whole = usize::try_from(cars_total) == Ok(cars.len())
-        && usize::try_from(gates_total) == Ok(gate_runs.len());
-
-    // THE OPEN PACKETS, WITH THEIR STEPS, READ ONCE (design 62de32ae
-    // decision 4). The stations are judged over them, and the same steps
-    // say which inbound packets have been taken in — the line between
-    // receiving and marshalling — so the partition costs no second read.
-    // Unread → `None`, which the stations report as unread; the inbound
-    // read then fetches its own steps rather than guess.
-    let active = super::stations::active_rows(state.as_ref()).await;
-    let open_packets =
-        super::stations::resolved_open_packets(state.as_ref(), scope.clone(), &active)
+        // Cars: live OR closed within reach, in one read (`closed_since`
+        // combines with `status` as OR), with steps — the shed is a step,
+        // and so is the dock wait's start.
+        let (car_rows, cars_total) = state
+            .jobs
+            .list_jobs(
+                &tail("ship-a-change", Some(JobStatus::Open), None),
+                MAX_LIMIT,
+                0,
+            )
             .await
-            .ok();
-    lap.mark("gate_runs_and_open_packets");
+            .map_err(unread)?;
+        let cars = rows_with_steps(state.jobs.as_ref(), car_rows)
+            .await
+            .map_err(unread)?;
 
-    // The receiving yard's inbound packets: the kinds come from the
-    // workflow registry (`regions::inbound_kinds`, the receiving page's
-    // own rule), real partition only as that page reads them. No
-    // registry, or a failed read → `None`: the region says it could not
-    // be read rather than counting nothing.
-    let inbound = match state.kind_registry.as_ref() {
-        Some(reg) => match reg.list_active(None).await {
-            Ok(specs) => {
+        // THE DOCK'S ORDERING EDGES (backlog 4142d821, design cf820810 Q7):
+        // the predecessor each parked car declares, read by id — the question
+        // the conductor asks before it boards the car, asked here so the dock
+        // stops promising a train the conductor will refuse.
+        let predecessors =
+            read_predecessors(state, &scope, &regions::declared_edges(&read.status, &cars)).await;
+        lap.mark("cars");
+        Ok::<_, Response>((read, cars, cars_total, predecessors, lap))
+    };
+    let packets_lane = async {
+        let mut lap = Lap::start();
+        // The receiving yard's inbound packets: the kinds come from the
+        // workflow registry (`regions::inbound_kinds`, the receiving page's
+        // own rule), real partition only as that page reads them. No
+        // registry, or a failed read → `None`: the region says it could not
+        // be read rather than counting nothing.
+        let inbound_kinds = match state.kind_registry.as_ref() {
+            Some(reg) => reg.list_active(None).await.ok(),
+            None => None,
+        }
+        .map(|specs| regions::inbound_kinds(&specs));
+        let inbound = match &inbound_kinds {
+            Some(kinds) => {
                 let filter = JobFilter {
-                    kinds: Some(regions::inbound_kinds(&specs)),
+                    kinds: Some(kinds.clone()),
                     status: Some(JobStatus::Open),
                     closed_since: Some(reach),
                     partition: Some(boss_core::partition::Partition::Real),
@@ -1022,50 +1028,233 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
                 };
                 read_inbound(state, &filter, open_packets.as_deref()).await
             }
-            Err(_) => None,
-        },
-        None => None,
-    };
-    lap.mark("inbound");
+            None => None,
+        };
+        lap.mark("inbound");
 
-    // The marshalling stations: every station but the dock (a region of
-    // its own), bound to the caller as `/api/stations/load` binds them,
-    // over the caller's open packets; and each station's counted flow in
-    // this window and the previous, from ONE read of the steps that became
-    // ready or completed in the two (design 7b8ed079, car 1) — or none,
-    // for a reader that places packets only (`flow`). Its steps are
-    // resolved against the active rows as the open packets' are, so a
-    // station counts what it would hold. Unread → `None`.
-    let window = match flow {
-        StationFlow::Counted if state.stations.is_some() => Some(
-            state
-                .jobs
-                .station_window_packets(now - chrono::Duration::hours(2 * window_hours), &scope)
-                .await
-                .map(|packets| resolved_window(packets, &active))
-                .map_err(|e| e.to_string()),
-        ),
-        _ => None,
+        // WHAT OUTRANKS REGULAR ORDER (backlog 74569e94): narrowed in the
+        // query, one priority at a time, every page of each.
+        let outranking =
+            read_outranking(state, scope.clone(), open_packets.as_deref(), &active).await;
+        lap.mark("outranking");
+
+        // The marshalling stations: every station but the dock (a region of
+        // its own), bound to the caller as `/api/stations/load` binds them,
+        // over the caller's open packets; and each station's counted flow in
+        // this window and the previous, from ONE read of the steps that became
+        // ready or completed in the two (design 7b8ed079, car 1) — or none,
+        // for a reader that places packets only (`flow`). Its steps are
+        // resolved against the active rows as the open packets' are, so a
+        // station counts what it would hold. Unread → `None`.
+        let window = match flow {
+            StationFlow::Counted if state.stations.is_some() => Some(
+                state
+                    .jobs
+                    .station_window_packets(now - chrono::Duration::hours(2 * window_hours), &scope)
+                    .await
+                    .map(|packets| resolved_window(packets, &active))
+                    .map_err(|e| e.to_string()),
+            ),
+            _ => None,
+        };
+        //
+        // Each standing step's wait is dated from its RECORDED ready flip —
+        // the queue-age read's exact rows, never its `updated_at` lower bound
+        // — so a station that served nothing can be judged on whether what
+        // stands there is still inside its declared bound (backlog 6254e602).
+        // A failed read keeps its error, so each standing step says the read
+        // failed rather than that the record holds no onset (backlog
+        // 35d29890: this read was `.ok()`, and blamed the record).
+        let ready = state
+            .jobs
+            .queue_age(&scope)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|row| row.exact)
+                    .map(|row| (row.step_id.to_string(), row.since))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+            .map_err(|e| e.to_string());
+        lap.mark("window_and_queue_age");
+        (inbound_kinds, inbound, outranking, window, ready, lap)
     };
-    //
-    // Each standing step's wait is dated from its RECORDED ready flip —
-    // the queue-age read's exact rows, never its `updated_at` lower bound
-    // — so a station that served nothing can be judged on whether what
-    // stands there is still inside its declared bound (backlog 6254e602).
-    // A failed read keeps its error, so each standing step says the read
-    // failed rather than that the record holds no onset (backlog
-    // 35d29890: this read was `.ok()`, and blamed the record).
-    let ready = state
-        .jobs
-        .queue_age(&scope)
-        .await
-        .map(|rows| {
+    let floor_lane = async {
+        let mut lap = Lap::start();
+        // Closed trains: the arrivals, narrowed on `outcome` in the query
+        // (the recent tail is overwhelmingly refused boards — see
+        // `read_yard`'s arrived read), WITH steps for the time at CI and
+        // the boarding instant; and the cancellations, rows only — the
+        // arrivals region reads `boarded_jobs` and `closed_at` off the
+        // metadata to tell a red train from a refused board.
+        let trains = |outcome: &str| {
+            tail(
+                "pr-train",
+                None,
+                Some(serde_json::json!({ "outcome": outcome })),
+            )
+        };
+        let (arrived, _) = state
+            .jobs
+            .list_jobs(&trains("arrived"), TAIL_WINDOW, 0)
+            .await
+            .map_err(unread)?;
+        let mut closed_trains = rows_with_steps(state.jobs.as_ref(), closed(arrived))
+            .await
+            .map_err(unread)?;
+        let (cancelled, _) = state
+            .jobs
+            .list_jobs(&trains("cancelled"), TAIL_WINDOW, 0)
+            .await
+            .map_err(unread)?;
+        closed_trains.extend(closed(cancelled).into_iter().map(|j| (j, Vec::new())));
+        lap.mark("closed_trains");
+
+        // Gate-runs: rows only. `opened_at`, `closed_at` and `outcome` are
+        // on the metadata, which is all the duration and the reds need.
+        let (gate_runs, gates_total) = state
+            .jobs
+            .list_jobs(
+                &tail("gate-run", Some(JobStatus::Open), None),
+                TAIL_WINDOW,
+                0,
+            )
+            .await
+            .map_err(unread)?;
+        lap.mark("gate_runs");
+
+        // THE RUNNERS' EVIDENCE (design d2154293, car 5). A runner leaves
+        // no heartbeat this process can read — only the ops-requests it
+        // answered — so the newest request of each verb the map draws a
+        // runner for is fetched here, with its steps (the `disposition`
+        // rides the `execute` step). A failed read is `None`, which the
+        // machine reports as unknown rather than as an idle runner.
+        //
+        // AND WHICH HOSTS SHOULD HAVE A RUNNER (backlog 49ed87b4): the
+        // estate registry's own rows, so a host that has answered nothing
+        // — including one that died — is still a machine on the map. The
+        // evidence read above is widened to the newest request of each such
+        // host, because ANY verb it answered proves the loop polled.
+        //
+        // ONLY FOR A CALLER WHO READS EVERY PACKET (backlog 0f462796 item 1,
+        // on the car of 070de88c). The registry is not scoped by packet — it
+        // names every host and what it runs — so a narrowed scope is drawn
+        // no host from it, the empty list the empty map already carries:
+        // its plant shows the runners its OWN ops-requests evidence, and
+        // never "the estate could not be read", which would be a failure's
+        // words for a refusal.
+        //
+        // AND ONLY FOR A CALLER THE ESTATE DOOR WOULD ANSWER (backlog
+        // 0964ba80): reading every packet is not Read on `estate`, which
+        // `/api/estate/nodes` asks before it names a host — so a full packet
+        // scope the estate grant refuses is drawn none either.
+        let runner_hosts = match estate {
+            _ if !reads_every_packet => Some(Vec::new()),
+            EstateRead::Withheld => Some(Vec::new()),
+            EstateRead::Unasked => None,
+            EstateRead::Granted => match state.jobs.list_estate_nodes().await {
+                Ok(nodes) => Some(regions::runner_hosts_of(&nodes)),
+                Err(_) => None,
+            },
+        };
+        let host_ids: Vec<String> = runner_hosts
+            .iter()
+            .flatten()
+            .map(|h| h.id.clone())
+            .collect();
+        let ops_requests = newest_ops_requests(state, scope.clone(), reach, &host_ids).await;
+        lap.mark("runners");
+
+        // THE SHOP FLOOR (backlog 94c6ffd0): the runs in flight and the
+        // ones that closed within reach, the sessions that dispatched them,
+        // and the bound the agents registry declares. Each read answers
+        // `None` on failure — the region then says it could not be read,
+        // rather than drawing a shop with nobody in it.
+        let (agent_runs, agent_runs_whole) =
+            match read_agent_runs(state, scope.clone(), reach).await {
+                Some((rows, whole)) => (Some(rows), whole),
+                None => (None, false),
+            };
+        let sessions = state
+            .jobs
+            .list_jobs(
+                &JobFilter {
+                    kind: Some(regions::SESSION_KIND.to_string()),
+                    status: Some(JobStatus::Open),
+                    scope: scope.clone(),
+                    ..Default::default()
+                },
+                TAIL_WINDOW,
+                0,
+            )
+            .await
+            .ok()
+            .map(|(rows, _)| rows);
+        // THE FLOOR'S BOUND IS THE ROBOT POOLS' (backlog 3e927996): a pool
+        // registry that could not be read and one with no robots pool are the
+        // same drawing — no bound on the card — and neither is a number the
+        // map would have to invent. The agents rows say whose runs draw an
+        // account row's slots instead (backlog e97cb864), and which holders
+        // are agents, for the top board (backlog 8e9d3723).
+        let agent_rows = match state.agent_budget.as_ref() {
+            Some(door) => door.agents.list().await.ok(),
+            None => None,
+        };
+        let pool_rows = match state.pools.as_ref() {
+            Some(pools) => pools.list_active().await.ok(),
+            None => None,
+        };
+        let run_capacity = pool_rows
+            .as_deref()
+            .and_then(|pools| regions::run_capacity(pools, agent_rows.as_deref()));
+        let account_slot_measures = match (
+            reads_every_packet,
+            pool_rows.as_deref(),
+            agent_rows.as_deref(),
+        ) {
+            (true, Some(pools), Some(agents)) => regions::account_slot_measures(pools, agents),
+            _ => Vec::new(),
+        };
+        let agent_ids = agent_rows.map(|rows| {
             rows.into_iter()
-                .filter(|row| row.exact)
-                .map(|row| (row.step_id.to_string(), row.since))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        })
-        .map_err(|e| e.to_string());
+                .flat_map(|r| std::iter::once(r.id).chain(r.aliases))
+                .collect::<std::collections::BTreeSet<String>>()
+        });
+        lap.mark("shop_floor");
+
+        // THE PUBLISH REGION (design cb38d806): the newest publish packets,
+        // with steps. No `closed_since` — a pull request nobody merged is
+        // exactly what this region shows, and it outlives any window; the
+        // page cap below is the only bound, and it is generous against a
+        // DAILY cadence.
+        let publish_packets = read_publish_packets(state, scope.clone()).await;
+        lap.mark("publish");
+        Ok::<_, Response>((
+            (closed_trains, gate_runs, gates_total),
+            (runner_hosts, ops_requests),
+            (agent_runs, agent_runs_whole, sessions),
+            (run_capacity, account_slot_measures, agent_ids),
+            publish_packets,
+            lap,
+        ))
+    };
+    let (yard_lane, packets_lane, floor_lane) = tokio::join!(yard_lane, packets_lane, floor_lane);
+    let (read, cars, cars_total, predecessors, yard_lap) = yard_lane?;
+    let (inbound_kinds, inbound, outranking, window, ready, packets_lap) = packets_lane;
+    let (
+        (closed_trains, gate_runs, gates_total),
+        (runner_hosts, ops_requests),
+        (agent_runs, agent_runs_whole, sessions),
+        (run_capacity, account_slot_measures, agent_ids),
+        publish_packets,
+        floor_lap,
+    ) = floor_lane?;
+    lap.take_lanes([yard_lap, packets_lap, floor_lap]);
+
+    let handoffs_whole = usize::try_from(cars_total) == Ok(cars.len())
+        && usize::try_from(gates_total) == Ok(gate_runs.len());
+
+    let open_packets = open_packets.map(|packets| trains_still_open(packets, &read.open_trains));
     let stations = marshalling_stations(
         state,
         user,
@@ -1078,113 +1267,15 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         Some((readings, as_of)) => (Some(readings), as_of),
         None => (None, None),
     };
-    lap.mark("queue_age_and_stations");
+    lap.mark("stations");
 
-    // THE RUNNERS' EVIDENCE (design d2154293, car 5). A runner leaves
-    // no heartbeat this process can read — only the ops-requests it
-    // answered — so the newest request of each verb the map draws a
-    // runner for is fetched here, with its steps (the `disposition`
-    // rides the `execute` step). A failed read is `None`, which the
-    // machine reports as unknown rather than as an idle runner.
-    //
-    // AND WHICH HOSTS SHOULD HAVE A RUNNER (backlog 49ed87b4): the
-    // estate registry's own rows, so a host that has answered nothing
-    // — including one that died — is still a machine on the map. The
-    // evidence read above is widened to the newest request of each such
-    // host, because ANY verb it answered proves the loop polled.
-    //
-    // ONLY FOR A CALLER WHO READS EVERY PACKET (backlog 0f462796 item 1,
-    // on the car of 070de88c). The registry is not scoped by packet — it
-    // names every host and what it runs — so a narrowed scope is drawn
-    // no host from it, the empty list the empty map already carries:
-    // its plant shows the runners its OWN ops-requests evidence, and
-    // never "the estate could not be read", which would be a failure's
-    // words for a refusal.
-    //
-    // AND ONLY FOR A CALLER THE ESTATE DOOR WOULD ANSWER (backlog
-    // 0964ba80): reading every packet is not Read on `estate`, which
-    // `/api/estate/nodes` asks before it names a host — so a full packet
-    // scope the estate grant refuses is drawn none either.
-    let runner_hosts = match estate {
-        _ if !reads_every_packet => Some(Vec::new()),
-        EstateRead::Withheld => Some(Vec::new()),
-        EstateRead::Unasked => None,
-        EstateRead::Granted => match state.jobs.list_estate_nodes().await {
-            Ok(nodes) => Some(regions::runner_hosts_of(&nodes)),
-            Err(_) => None,
-        },
-    };
-    let host_ids: Vec<String> = runner_hosts
-        .iter()
-        .flatten()
-        .map(|h| h.id.clone())
-        .collect();
-    let ops_requests = newest_ops_requests(state, scope.clone(), reach, &host_ids).await;
-    lap.mark("runners");
-
-    // THE SHOP FLOOR (backlog 94c6ffd0): the runs in flight and the
-    // ones that closed within reach, the sessions that dispatched them,
-    // and the bound the agents registry declares. Each read answers
-    // `None` on failure — the region then says it could not be read,
-    // rather than drawing a shop with nobody in it.
-    let (agent_runs, agent_runs_whole) = match read_agent_runs(state, scope.clone(), reach).await {
-        Some((rows, whole)) => (Some(rows), whole),
-        None => (None, false),
-    };
-    let sessions = state
-        .jobs
-        .list_jobs(
-            &JobFilter {
-                kind: Some(regions::SESSION_KIND.to_string()),
-                status: Some(JobStatus::Open),
-                scope: scope.clone(),
-                ..Default::default()
-            },
-            TAIL_WINDOW,
-            0,
-        )
-        .await
-        .ok()
-        .map(|(rows, _)| rows);
-    // THE FLOOR'S BOUND IS THE ROBOT POOLS' (backlog 3e927996): a pool
-    // registry that could not be read and one with no robots pool are the
-    // same drawing — no bound on the card — and neither is a number the
-    // map would have to invent. The agents rows say whose runs draw an
-    // account row's slots instead (backlog e97cb864), and which holders
-    // are agents, for the top board (backlog 8e9d3723).
-    let agent_rows = match state.agent_budget.as_ref() {
-        Some(door) => door.agents.list().await.ok(),
-        None => None,
-    };
-    let run_capacity = match state.pools.as_ref() {
-        Some(pools) => pools.list_active().await.ok(),
-        None => None,
-    }
-    .and_then(|pools| regions::run_capacity(&pools, agent_rows.as_deref()));
-    let agent_ids = agent_rows.map(|rows| {
-        rows.into_iter()
-            .flat_map(|r| std::iter::once(r.id).chain(r.aliases))
-            .collect::<std::collections::BTreeSet<String>>()
-    });
-
-    // THE PUBLISH REGION (design cb38d806): the newest publish packets,
-    // with steps. No `closed_since` — a pull request nobody merged is
-    // exactly what this region shows, and it outlives any window; the
-    // page cap below is the only bound, and it is generous against a
-    // DAILY cadence.
-    lap.mark("shop_floor");
-    let publish_packets = read_publish_packets(state, scope.clone()).await;
-
-    // WHAT OUTRANKS REGULAR ORDER (backlog 74569e94): narrowed in the
-    // query, one priority at a time, every page of each.
-    let outranking = read_outranking(state, scope.clone(), open_packets.as_deref(), &active).await;
     let named_runs = match (&outranking, &agent_runs) {
         (Some(packets), Some(runs)) if agent_runs_whole && reads_every_packet => {
             read_named_runs(state, packets.iter().flat_map(|(_, s)| s), runs).await
         }
         _ => crate::outranks::NamedRuns::default(),
     };
-    lap.mark("publish_and_outranking");
+    lap.mark("named_runs");
 
     // The open packets' pinned versions too: a step standing at a station
     // is judged against the bound ITS packet's protocol declares, never
@@ -1206,6 +1297,7 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         cars,
         gate_runs,
         inbound,
+        inbound_kinds,
         stations,
         ops_requests,
         runner_hosts,
@@ -1214,6 +1306,7 @@ pub(super) async fn read_map_as<R: JobsRepository + 'static, B: EventBus + 'stat
         sessions,
         publish_packets,
         run_capacity,
+        account_slot_measures,
         agent_ids,
         predecessors,
         outranking,
@@ -1254,6 +1347,14 @@ impl Lap {
         self.phases
             .push((phase, now.duration_since(self.last).as_millis()));
         self.last = now;
+    }
+
+    /// The phases of lanes that ran side by side, ended now. Their times
+    /// overlap, so the phases of such a pass add up to more than `total`.
+    pub(super) fn take_lanes<const N: usize>(&mut self, lanes: [Lap; N]) {
+        self.phases
+            .extend(lanes.into_iter().flat_map(|lane| lane.phases));
+        self.last = std::time::Instant::now();
     }
 
     /// The profile as a payload carries it: every phase's milliseconds
@@ -1340,25 +1441,22 @@ async fn read_outranking<R: JobsRepository + 'static, B: EventBus + 'static>(
 }
 
 /// NEXT UP (backlog 74569e94, design ea906603 Q3): the yard status this
-/// pass built — the boarding block, the trains, the gates — plus the two
-/// reads that live elsewhere, folded by [`crate::next_up::next_up`].
+/// pass built — the boarding block and the trains — plus the credentials
+/// registry, folded by [`crate::next_up::next_up`].
 ///
-/// The dispatcher's schedule is read AS THE VIEWER (the dispatcher
-/// judges who may read it) and the credentials registry beside it,
-/// concurrently. Either failing, or not wired, is a row saying so —
-/// never a row missing. A caller whose scope reads no packets gets the
-/// empty map's empty row and neither read is made for it: they are not
-/// scoped by packet, so making them would be half a gate (e5f7b51e).
+/// The registry failing, or not wired, is a row saying so — never a row
+/// missing. A caller whose scope reads no packets gets the empty map's
+/// empty row and the registry is not read for it: it is not scoped by
+/// packet, so reading it would be half a gate (e5f7b51e).
 ///
 /// NOR FOR ONE WHOSE SCOPE READS SOME PACKETS BUT NOT ALL (backlog
 /// 0964ba80) — the rule the crossings and the estate hosts keep
-/// (070de88c). The schedule names every rule the dispatcher runs and the
-/// registry every credential and where it is stored; neither narrows to
-/// a caller's packets. Such a caller keeps the rows its own packets
-/// give, and the two sources each stand as a row saying WITHHELD.
+/// (070de88c). The registry names every credential and where it is
+/// stored, and does not narrow to a caller's packets. Such a caller keeps
+/// the rows its own packets give, and the registry stands as a row saying
+/// WITHHELD.
 async fn read_next_up<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
-    user: &boss_policy_client::User,
     rows: &MapRows,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<crate::next_up::NextEvent> {
@@ -1368,39 +1466,28 @@ async fn read_next_up<R: JobsRepository + 'static, B: EventBus + 'static>(
     if !rows.reads_every_packet {
         return crate::next_up::next_up(&crate::next_up::NextUpInputs {
             yard: &rows.read.status,
-            schedule: &Ok(Vec::new()),
             credentials: &Ok(Vec::new()),
             withheld: Some(NEXT_UP_WITHHELD),
             now,
         });
     }
-    let schedule = async {
-        match state.dispatcher_schedule.as_ref() {
-            Some(reader) => reader.schedule(user).await,
-            None => Err("no dispatcher schedule reader is wired to this jobs API".to_string()),
-        }
+    let credentials = match state.credentials.as_ref() {
+        Some(registry) => registry
+            .list()
+            .await
+            .map_err(|e| format!("reading the credentials registry: {e}")),
+        None => Err("no credentials registry is wired to this jobs API".to_string()),
     };
-    let credentials = async {
-        match state.credentials.as_ref() {
-            Some(registry) => registry
-                .list()
-                .await
-                .map_err(|e| format!("reading the credentials registry: {e}")),
-            None => Err("no credentials registry is wired to this jobs API".to_string()),
-        }
-    };
-    let (schedule, credentials) = tokio::join!(schedule, credentials);
     crate::next_up::next_up(&crate::next_up::NextUpInputs {
         yard: &rows.read.status,
-        schedule: &schedule,
         credentials: &credentials,
         withheld: None,
         now,
     })
 }
 
-/// Why NEXT UP withholds the schedule and the credentials registry from
-/// a narrowed scope (backlog 0964ba80).
+/// Why NEXT UP withholds the credentials registry from a narrowed scope
+/// (backlog 0964ba80).
 const NEXT_UP_WITHHELD: &str = "this caller's policy scope does not read every packet, and \
                                 this source is not scoped by packet";
 
@@ -1471,12 +1558,7 @@ async fn read_publish_packets<R: JobsRepository + 'static, B: EventBus + 'static
         ..Default::default()
     };
     let (rows, _) = state.jobs.list_jobs(&filter, PUBLISH_TAIL, 0).await.ok()?;
-    let mut out = Vec::with_capacity(rows.len());
-    for job in rows {
-        let steps = state.jobs.list_steps(&job.id).await.ok()?;
-        out.push((job, steps));
-    }
-    Some(out)
+    rows_with_steps(state.jobs.as_ref(), rows).await.ok()
 }
 
 /// EVERY ROW A FILTER MATCHES, page after page, each id once — the
@@ -1521,15 +1603,30 @@ async fn read_inbound<R: JobsRepository + 'static, B: EventBus + 'static>(
         .flatten()
         .map(|(j, s)| (j.id.to_string(), s))
         .collect();
-    let mut out = Vec::with_capacity(rows.len());
-    for job in rows {
-        let steps = match steps_of.get(&job.id.to_string()) {
-            Some(steps) if job.status == JobStatus::Open => (*steps).clone(),
-            _ => state.jobs.list_steps(&job.id).await.ok()?,
-        };
-        out.push((job, steps));
-    }
-    Some(out)
+    let carried = |job: &Job| match steps_of.get(&job.id.to_string()) {
+        Some(steps) if job.status == JobStatus::Open => Some((*steps).clone()),
+        _ => None,
+    };
+    // Every row that page did not carry, in one read: asked one at a time,
+    // each packet closed in two windows was a statement (backlog aad6c5db).
+    let missing = rows.iter().filter(|job| carried(job).is_none());
+    let mut read: std::collections::HashMap<_, _> =
+        rows_with_steps(state.jobs.as_ref(), missing.cloned().collect())
+            .await
+            .ok()?
+            .into_iter()
+            .map(|(job, steps)| (job.id, steps))
+            .collect();
+    Some(
+        rows.into_iter()
+            .map(|job| {
+                let steps = carried(&job)
+                    .or_else(|| read.remove(&job.id))
+                    .unwrap_or_default();
+                (job, steps)
+            })
+            .collect(),
+    )
 }
 
 /// The shop floor's runs: open ones WITH their steps (a run that
@@ -1554,6 +1651,35 @@ async fn read_agent_runs<R: JobsRepository + 'static, B: EventBus + 'static>(
     reach: chrono::NaiveDate,
 ) -> Option<(Vec<(Job, Vec<Step>)>, bool)> {
     let (mut out, whole) = read_open_runs(state, scope.clone()).await?;
+    let closed = closed_runs(state.jobs.as_ref(), scope, reach).await.ok()?;
+    out.extend(closed.into_iter().map(|job| (job, Vec::new())));
+    Some((out, whole))
+}
+
+/// What the map reads off a run that has closed: its two instants (the
+/// trend), the packet and step it was opened on, its wait and its
+/// hand-off to a gate (`stranded_builds`), and its review (a claim's
+/// `delivered`). A reader that needs another key adds it here.
+const CLOSED_RUN_KEYS: [&str; 8] = [
+    "opened_at",
+    "closed_at",
+    "packet",
+    "step",
+    crate::block::WAITING_ON,
+    "completion_contract_design",
+    crate::gate_handoff::KEY,
+    crate::car_release::REVIEW_KEY,
+];
+
+/// The runs that closed within reach, cut to [`CLOSED_RUN_KEYS`]. A run
+/// carries the brief it was given: read whole, 400 of them were 45 MB on
+/// 2026-12-29, 2.4 s of every map, and the map reads none of it (backlog
+/// aad6c5db).
+async fn closed_runs<R: JobsRepository>(
+    jobs: &R,
+    scope: crate::port::JobScope,
+    reach: chrono::NaiveDate,
+) -> Result<Vec<Job>, crate::port::JobsError> {
     let departed = JobFilter {
         kind: Some(crate::agent_budget::RUN_KIND.to_string()),
         scope,
@@ -1561,9 +1687,10 @@ async fn read_agent_runs<R: JobsRepository + 'static, B: EventBus + 'static>(
         closed_since: Some(reach),
         ..Default::default()
     };
-    let (closed, _) = state.jobs.list_jobs(&departed, TAIL_WINDOW, 0).await.ok()?;
-    out.extend(closed.into_iter().map(|job| (job, Vec::new())));
-    Some((out, whole))
+    let (closed, _) = jobs
+        .list_jobs_keeping(&departed, Some(&CLOSED_RUN_KEYS), TAIL_WINDOW, 0)
+        .await?;
+    Ok(closed)
 }
 
 /// The OPEN `agent-run` packets with their steps, and whether the page
@@ -1577,7 +1704,10 @@ pub(super) async fn read_open_runs<R: JobsRepository + 'static, B: EventBus + 's
     scope: crate::port::JobScope,
 ) -> Option<(Vec<(Job, Vec<Step>)>, bool)> {
     let (rows, whole) = list_open_runs(state, scope).await?;
-    Some((with_steps(state, rows).await?, whole))
+    Some((
+        rows_with_steps(state.jobs.as_ref(), rows).await.ok()?,
+        whole,
+    ))
 }
 
 /// The OPEN runs with their steps only when the page held every one —
@@ -1596,7 +1726,7 @@ pub(super) async fn read_whole_open_runs<R: JobsRepository + 'static, B: EventBu
     if !whole {
         return None;
     }
-    with_steps(state, rows).await
+    rows_with_steps(state.jobs.as_ref(), rows).await.ok()
 }
 
 /// The runs `steps` name on their `agent_run` edge that `open` does not
@@ -1669,19 +1799,6 @@ async fn list_open_runs<R: JobsRepository + 'static, B: EventBus + 'static>(
     Some((rows, whole))
 }
 
-/// Each run with its steps; `None` when any steps read fails.
-async fn with_steps<R: JobsRepository + 'static, B: EventBus + 'static>(
-    state: &JobsApiState<R, B>,
-    rows: Vec<Job>,
-) -> Option<Vec<(Job, Vec<Step>)>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for job in rows {
-        let steps = state.jobs.list_steps(&job.id).await.ok()?;
-        out.push((job, steps));
-    }
-    Some(out)
-}
-
 /// The empty pass: every read answered, nothing in it.
 fn empty_read() -> super::yard::YardRead {
     super::yard::YardRead {
@@ -1698,10 +1815,8 @@ fn empty_read() -> super::yard::YardRead {
 
 /// The newest ops-request of each verb [`regions::runner_verbs`] names
 /// and of each host the estate registry declares a runner on, with its
-/// steps. One windowed read, then one `list_steps` per verb and per
-/// host — bounded by the runner table and the estate, not by how busy
-/// either has been. `None` on ANY failure: an unread runner is not an
-/// idle one.
+/// steps. One windowed read, then one read of the steps of the requests
+/// it kept. `None` on ANY failure: an unread runner is not an idle one.
 async fn newest_ops_requests<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &JobsApiState<R, B>,
     scope: crate::port::JobScope,
@@ -1722,16 +1837,13 @@ async fn newest_ops_requests<R: JobsRepository + 'static, B: EventBus + 'static>
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     };
-    let mut out = Vec::new();
+    let mut out: Vec<Job> = Vec::new();
     for verb in regions::runner_verbs() {
         let newest = rows
             .iter()
             .filter(|j| j.metadata.get("verb").and_then(serde_json::Value::as_str) == Some(verb))
             .max_by_key(|j| opened(j));
-        if let Some(job) = newest {
-            let steps = state.jobs.list_steps(&job.id).await.ok()?;
-            out.push((job.clone(), steps));
-        }
+        out.extend(newest.cloned());
     }
     // The same rows again, newest per HOST — whatever verb it was. A
     // request already collected for its verb is not fetched twice.
@@ -1742,15 +1854,13 @@ async fn newest_ops_requests<R: JobsRepository + 'static, B: EventBus + 'static>
                 j.metadata.get("host").and_then(serde_json::Value::as_str) == Some(host.as_str())
             })
             .max_by_key(|j| opened(j));
-        if let Some(job) = newest {
-            if out.iter().any(|(j, _): &(Job, Vec<Step>)| j.id == job.id) {
-                continue;
-            }
-            let steps = state.jobs.list_steps(&job.id).await.ok()?;
-            out.push((job.clone(), steps));
-        }
+        out.extend(
+            newest
+                .filter(|job| !out.iter().any(|j| j.id == job.id))
+                .cloned(),
+        );
     }
-    Some(out)
+    rows_with_steps(state.jobs.as_ref(), out).await.ok()
 }
 
 /// The station readings the marshalling region is judged on, or `None`
@@ -1779,7 +1889,7 @@ async fn marshalling_stations<R: JobsRepository + 'static, B: EventBus + 'static
     user: &boss_policy_client::User,
     packets: Option<&[(Job, Vec<Step>)]>,
     ready: Result<&std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>>, &str>,
-    window: Option<Result<(Vec<WindowPacket>, regions::Windows), String>>,
+    window: Option<Result<(Vec<Arc<WindowPacket>>, regions::Windows), String>>,
 ) -> Option<(Vec<StationReading>, Option<chrono::DateTime<chrono::Utc>>)> {
     let reg = state.stations.as_ref()?;
     let specs = effective_stations(state.as_ref(), reg).await.ok()?;
@@ -1837,6 +1947,14 @@ async fn marshalling_stations<R: JobsRepository + 'static, B: EventBus + 'static
                     flow_folded: false,
                     opened,
                     standing: standing_steps(&bound.predicate, &packets_here, ready),
+                    // Each member's recorded block, judged against the
+                    // same open-packet read (backlog 59dfc67e).
+                    blocked: packets_here
+                        .iter()
+                        .filter_map(|(job, _)| {
+                            Some((job.id.to_string(), regions::packet_block(job, packets)?))
+                        })
+                        .collect(),
                 })
             })
             .collect(),
@@ -1870,6 +1988,10 @@ fn standing_steps(
                     version: job.workflow_version,
                     title: job.title.clone(),
                     step: step.spec_slug.clone(),
+                    finished: matches!(
+                        step.status,
+                        boss_core::job::StepStatus::Completed | boss_core::job::StepStatus::Skipped
+                    ),
                     assignee: step.assignee_id.clone(),
                     role: step
                         .metadata
@@ -2249,6 +2371,293 @@ mod station_flow_tests {
             "the fixture places a packet in marshalling, or it proves nothing"
         );
         assert_eq!(snapshot(&placed), snapshot(&counted));
+    }
+
+    /// A cadence registry that files packets when its rules are read,
+    /// which the yard does after it has read the trains.
+    struct FilesDuringTheYardRead {
+        jobs: Arc<InMemoryJobs>,
+        filed: Vec<(Job, Step)>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::cadence::CadenceRepository for FilesDuringTheYardRead {
+        async fn active_rules(
+            &self,
+        ) -> Result<Vec<crate::cadence::CadenceRuleRow>, crate::cadence::CadenceError> {
+            let now = chrono::Utc::now();
+            for (job, step) in &self.filed {
+                self.jobs.create_job_at(job, now, &[]).await.unwrap();
+                self.jobs.add_step_at(step, now, &[]).await.unwrap();
+            }
+            Ok(Vec::new())
+        }
+
+        async fn last_firing(
+            &self,
+            _rule: &str,
+        ) -> Result<Option<crate::cadence::LastFiring>, crate::cadence::CadenceError> {
+            Ok(None)
+        }
+
+        async fn claim_firing(
+            &self,
+            _new: &crate::cadence::NewFiring,
+        ) -> Result<bool, crate::cadence::CadenceError> {
+            Ok(false)
+        }
+
+        async fn record_outcome(
+            &self,
+            _firing_id: &str,
+            _outcome: &crate::cadence::FiringOutcome,
+        ) -> Result<(), crate::cadence::CadenceError> {
+            Ok(())
+        }
+    }
+
+    /// A PACKET FILED WHILE THE MAP IS READ IS NEVER DRAWN IN MARSHALLING
+    /// (backlog c7b94734). A train filed after the trains were read is on
+    /// no list yet, so this reading does not place it; a gate-run filed
+    /// before the gate lists were read stands at the gates.
+    #[tokio::test]
+    async fn a_packet_filed_while_the_map_is_read_is_not_drawn_in_marshalling() {
+        let jobs = Arc::new(InMemoryJobs::new());
+        let train = packet("pr-train", JobStatus::Open);
+        let mut gate = packet("gate-run", JobStatus::Open);
+        gate.metadata = serde_json::json!({ "branch": "fix/x" });
+        let filed: Vec<(Job, Step)> = [&train, &gate]
+            .into_iter()
+            .map(|job| (job.clone(), step(job, "run", "task", StepStatus::Ready)))
+            .collect();
+        let kinds = Arc::new(crate::registry::InMemoryWorkflows::for_fixture());
+        for spec in crate::registry::seedable_platform_workflows() {
+            kinds.seed(spec).unwrap();
+        }
+        let stations = Arc::new(crate::stations::InMemoryStations::new());
+        stations.seed(task_station()).unwrap();
+        let bus = boss_testing::RecordingEventBus::new();
+        let publisher = DomainPublisher::new(bus.clone() as Arc<dyn EventBus>, "jobs");
+        let state = Arc::new(JobsApiState {
+            stations: Some(stations),
+            kind_registry: Some(kinds as Arc<dyn crate::registry::WorkflowRegistry>),
+            cadence: Some(Arc::new(FilesDuringTheYardRead {
+                jobs: jobs.clone(),
+                filed,
+            })),
+            ..JobsApiState::minimal(
+                jobs.clone(),
+                bus,
+                publisher,
+                Arc::new(boss_policy_client::FakePolicyClient::builder().build()),
+                Arc::new(boss_clock_client::WallClockClient),
+            )
+        });
+        let actor = boss_policy_client::User {
+            id: super::super::moves::MOVER_ACTOR.into(),
+            role: "automation".into(),
+            access_tier: boss_policy_client::AccessTier::User,
+            territory_account_ids: Vec::new(),
+            direct_report_ids: Vec::new(),
+            department: None,
+        };
+        let now = chrono::Utc::now();
+        let rows = read_map_as(
+            &state,
+            &actor,
+            crate::port::JobScope::All,
+            EstateRead::Granted,
+            now,
+            regions::DEFAULT_WINDOW_HOURS,
+            StationFlow::NotRead,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let snapshot = crate::moves::Snapshot::of(&rows.inputs(now, regions::DEFAULT_WINDOW_HOURS));
+        let marshalling = crate::moves::Where::At("marshalling");
+        assert_ne!(snapshot.place(&train.id.to_string()), marshalling);
+        assert_eq!(
+            snapshot.place(&gate.id.to_string()),
+            crate::moves::Where::At("gates")
+        );
+    }
+
+    /// A train the later read no longer holds open has closed, and every
+    /// other packet is kept as it was read.
+    #[test]
+    fn a_train_that_closed_since_the_open_packets_were_read_is_dropped() {
+        let (kept, closed) = (
+            packet("pr-train", JobStatus::Open),
+            packet("pr-train", JobStatus::Open),
+        );
+        let item = packet("backlog-item", JobStatus::Open);
+        let with_none = |job: &Job| (job.clone(), Vec::new());
+        let left: Vec<_> = trains_still_open(
+            vec![with_none(&kept), with_none(&closed), with_none(&item)],
+            &[with_none(&kept)],
+        )
+        .into_iter()
+        .map(|(job, _)| job.id)
+        .collect();
+        assert_eq!(left, vec![kept.id, item.id]);
+    }
+
+    /// EACH MEMBER'S BLOCK RIDES ITS STATION READING (backlog 59dfc67e),
+    /// judged against the same open-packet read the members came from:
+    /// a block on an open packet holds, naming it; one on a closed packet
+    /// holds nothing; a member with no block is absent.
+    #[tokio::test]
+    async fn a_station_reading_carries_each_members_block_judged_against_the_open_read() {
+        let jobs = Arc::new(InMemoryJobs::new());
+        let now = chrono::Utc::now();
+        let at = now - chrono::Duration::hours(72);
+        let blocker = packet("design-doc", JobStatus::Open);
+        let closed = packet("design-doc", JobStatus::Closed);
+        let mut held = packet("backlog-item", JobStatus::Open);
+        held.metadata =
+            crate::block::block_patch(&blocker.id.to_string(), None, "seats first", "a", "t");
+        let mut stale = packet("backlog-item", JobStatus::Open);
+        stale.metadata = crate::block::block_patch(&closed.id.to_string(), None, "gone", "a", "t");
+        let free = packet("backlog-item", JobStatus::Open);
+        for job in [&blocker, &closed, &held, &stale, &free] {
+            jobs.create_job_at(job, at, &[]).await.unwrap();
+        }
+        for job in [&held, &stale, &free] {
+            let ready = step(job, "build", "task", StepStatus::Ready);
+            jobs.add_step_at(&ready, at, &[]).await.unwrap();
+        }
+        let kinds = Arc::new(crate::registry::InMemoryWorkflows::for_fixture());
+        for spec in crate::registry::seedable_platform_workflows() {
+            kinds.seed(spec).unwrap();
+        }
+        let stations = Arc::new(crate::stations::InMemoryStations::new());
+        stations.seed(task_station()).unwrap();
+        let bus = boss_testing::RecordingEventBus::new();
+        let publisher = DomainPublisher::new(bus.clone() as Arc<dyn EventBus>, "jobs");
+        let state = Arc::new(JobsApiState {
+            stations: Some(stations),
+            kind_registry: Some(kinds as Arc<dyn crate::registry::WorkflowRegistry>),
+            ..JobsApiState::minimal(
+                jobs,
+                bus,
+                publisher,
+                Arc::new(boss_policy_client::FakePolicyClient::builder().build()),
+                Arc::new(boss_clock_client::WallClockClient),
+            )
+        });
+        let actor = boss_policy_client::User {
+            id: super::super::moves::MOVER_ACTOR.into(),
+            role: "automation".into(),
+            access_tier: boss_policy_client::AccessTier::User,
+            territory_account_ids: Vec::new(),
+            direct_report_ids: Vec::new(),
+            department: None,
+        };
+        let rows = read_map_as(
+            &state,
+            &actor,
+            crate::port::JobScope::All,
+            EstateRead::Granted,
+            now,
+            regions::DEFAULT_WINDOW_HOURS,
+            StationFlow::Counted,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let task = rows
+            .stations
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "q.platform-admin.task")
+            .unwrap()
+            .clone();
+        assert_eq!(task.members.len(), 3, "{task:?}");
+        assert_eq!(
+            task.blocked[&held.id.to_string()].blocker,
+            Ok("open packet design-doc “a packet”".to_string())
+        );
+        assert_eq!(
+            task.blocked[&held.id.to_string()].why.as_deref(),
+            Some("seats first")
+        );
+        assert!(task.blocked[&stale.id.to_string()].blocker.is_err());
+        assert!(!task.blocked.contains_key(&free.id.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod closed_run_tests {
+    use super::*;
+    use crate::{InMemoryJobs, gate_handoff};
+    use serde_json::json;
+
+    /// A finished run is read without its brief, and every judgement the
+    /// map makes of one comes out as it does over the whole run (backlog
+    /// aad6c5db).
+    #[tokio::test]
+    async fn a_closed_run_is_read_without_its_brief_and_judged_the_same() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let id = |n: u128| uuid::Uuid::from_u128(n).to_string();
+        let mut whole = Job::new(
+            crate::agent_budget::RUN_KIND,
+            boss_core::job::Subject::new("custom", "s"),
+            "a finished run",
+            "emp-1",
+            boss_core::job::Priority::Standard,
+            day,
+        );
+        whole.status = JobStatus::Closed;
+        whole.closed_on = Some(day);
+        whole.metadata = json!({
+            "brief": "long",
+            "claim_receipt": {"id": id(9)},
+            "opened_at": "2026-12-28T09:00:00Z",
+            "closed_at": "2026-12-28T10:00:00Z",
+            "packet": id(1),
+            "step": "review",
+            "waiting_on": id(2),
+            "completion_contract_design": {"design": id(3)},
+            "review": {"car": id(1), "verdict": "changes", "reviewed_sha": "abc"},
+            "handed_to_gate": {
+                "schema": gate_handoff::SCHEMA, "run": whole.id.to_string(),
+                "gate_run": id(4), "command": id(5), "event_id": id(6),
+                "receipt_event_id": id(7), "accepted_at": "2026-12-28T09:30:00Z",
+                "accepted_by": "agent-claude",
+            },
+        });
+        let jobs = InMemoryJobs::new();
+        jobs.create_job(&whole).await.unwrap();
+
+        let rows = closed_runs(&jobs, crate::port::JobScope::All, day)
+            .await
+            .unwrap();
+        let [read] = rows.as_slice() else {
+            panic!("one run closed: {rows:?}");
+        };
+        for left_out in ["brief", "claim_receipt"] {
+            assert!(read.metadata.get(left_out).is_none(), "{left_out} is read");
+        }
+        assert_eq!((read.id, read.status), (whole.id, whole.status));
+
+        let run = whole.id.to_string();
+        let stamp = gate_handoff::stamp_for(&whole.metadata, &run);
+        assert!(stamp.is_some(), "case error: the hand-off is malformed");
+        assert_eq!(gate_handoff::stamp_for(&read.metadata, &run), stamp);
+        for key in ["opened_at", "closed_at", "packet", "step", "review"] {
+            assert_eq!(read.metadata[key], whole.metadata[key], "{key}");
+        }
+        // Either wait alone stands for one.
+        for (wait, other) in [
+            ("waiting_on", "completion_contract_design"),
+            ("completion_contract_design", "waiting_on"),
+        ] {
+            let mut alone = read.metadata.clone();
+            alone[other] = serde_json::Value::Null;
+            assert!(build_wait_declared(&alone), "{wait} is a declared wait");
+        }
     }
 }
 

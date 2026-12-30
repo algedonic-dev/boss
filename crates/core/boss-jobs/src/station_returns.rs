@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::registry::{StepSpec, WorkflowSpec};
-use crate::station_frames::{FramePopped, StationFrame};
+use crate::station_frames::{FramePopped, LastReturn, StationFrame};
+use crate::station_routes::ReturnRoute;
 use crate::step_registry::StepRegistry;
 
 const MAX_CONTRACT_BYTES: usize = 16_384;
@@ -48,6 +49,37 @@ impl ReturnContract {
                             .all(|field| next.required_fields.contains(field))
                 })
             })
+    }
+
+    /// PURE: the first field this contract withdraws from an outcome name,
+    /// as `(outcome, field)`. Each name is judged by the newest of
+    /// `published`, the versions of one protocol that went live, which
+    /// returns it, not by the last version alone: one version could drop
+    /// the outcome and the next bring it back without the field, under the
+    /// same live routes of the parent (backlog c9627c3a).
+    pub(crate) fn withdrawn_field(
+        &self,
+        published: &[WorkflowSpec],
+    ) -> Result<Option<(String, String)>, String> {
+        let mut newest_first: Vec<&WorkflowSpec> = published.iter().collect();
+        newest_first.sort_by_key(|row| std::cmp::Reverse(row.version));
+        let mut returned = std::collections::BTreeMap::new();
+        for row in newest_first {
+            let contract = Self::read(row)
+                .map_err(|why| format!("published version {}: {why}", row.version))?;
+            for prior in contract.into_iter().flat_map(|contract| contract.outcomes) {
+                returned
+                    .entry(prior.outcome)
+                    .or_insert(prior.required_fields);
+            }
+        }
+        Ok(self.outcomes.iter().find_map(|own| {
+            let lost = returned
+                .get(&own.outcome)?
+                .iter()
+                .find(|field| !own.required_fields.contains(field))?;
+            Some((own.outcome.clone(), lost.clone()))
+        }))
     }
 
     pub fn read(spec: &WorkflowSpec) -> Result<Option<Self>, String> {
@@ -702,7 +734,9 @@ fn pinned_frame<'a>(
 /// design ac03ddee D4): a completed terminal whose frame the return
 /// contract refuses for missing packet fields says so on ITSELF, as a
 /// ready step that cannot get its resources does (`held_for_resources`):
-/// `{outcome, missing, frame, station, since}`.
+/// `{outcome, missing, frame, station, since}`. A return held because it
+/// would leave the packet in two places misses no field and says `why`
+/// instead ([`moved_by_resuming`], design 5ecfe669).
 pub const HELD_FOR_RETURN: &str = "held_for_return";
 
 /// Evidence written on the returned terminal when the packet stands at
@@ -712,6 +746,73 @@ pub const HELD_FOR_RETURN: &str = "held_for_return";
 /// `frame`, its `terminal` and what is `missing`, and goes when that
 /// frame returns.
 pub const HELD_FOR_PARENT_ROUTE: &str = "held_for_parent_route";
+
+/// PURE: the steps of the parent's open `frame` that move once `hand_off`
+/// is completed and `returned` is the frame's last return, by the readiness
+/// the engine runs, each as it moves to. `steps` are the packet's as the
+/// return leaves them. The ready ones are the work this return would start
+/// besides its route (design 5ecfe669), but for the ending the route itself
+/// takes ([`Resumed::ending_taken`]), and a return that is not held writes
+/// them all, so its hold and the parent's readiness are one judgement
+/// (backlog e5c22ea7).
+pub(crate) fn moved_by_resuming(
+    job: &Job,
+    frame: &StationFrame,
+    spec: &WorkflowSpec,
+    steps: &[Step],
+    hand_off: &Step,
+    returned: LastReturn,
+) -> Result<Resumed, String> {
+    let frame = StationFrame {
+        last_return: Some(returned),
+        ..frame.clone()
+    };
+    let mut steps = steps.to_vec();
+    if let Some(step) = steps.iter_mut().find(|step| step.id == hand_off.id) {
+        *step = hand_off.clone();
+    }
+    let moved = crate::registry::reevaluate_station_frame(job, &frame, spec, &mut steps)
+        .map_err(|error| error.to_string())?;
+    Ok(Resumed {
+        moved: moved.into_iter().map(|at| steps[at].clone()).collect(),
+        frame,
+        steps,
+    })
+}
+
+/// The parent's frame and the packet's steps as a completed hand-off leaves
+/// them, and the steps that moved to get there.
+pub(crate) struct Resumed {
+    pub(crate) moved: Vec<Step>,
+    frame: StationFrame,
+    steps: Vec<Step>,
+}
+
+impl Resumed {
+    /// PURE: THE ENDING THE ROUTE TAKES IS NOT OTHER WORK (backlog
+    /// 4d416279). The parent's terminal a `return` route goes through is
+    /// where the packet is sent and no second place. It is the one the
+    /// route's own judge selects here ([`judge_return_route`]), never one
+    /// that only carries the outcome's name: a terminal that asks someone
+    /// for a sign-off, or one of two for the same outcome, is work the
+    /// hand-off would start. A route to a child takes none.
+    pub(crate) fn ending_taken(
+        &self,
+        job: &Job,
+        spec: &WorkflowSpec,
+        route: &ReturnRoute,
+    ) -> Result<Option<StepId>, String> {
+        let ReturnRoute::ReturnToEnclosingStation { returns_as } = route else {
+            return Ok(None);
+        };
+        Ok(
+            match judge_return_route(job, &self.frame, spec, &self.steps, returns_as)? {
+                RouteReturn::Through { terminal, .. } => Some(terminal),
+                RouteReturn::Held(_) => None,
+            },
+        )
+    }
+}
 
 /// What a `return` route may do with the parent's own frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -975,6 +1076,7 @@ mod tests {
                 workflow_kind: spec.kind.clone(),
                 workflow_version: spec.version,
                 step_ids: steps.iter().map(|s| s.id).collect(),
+                packet: Default::default(),
             },
             returned: None,
             last_return: None,
@@ -1139,6 +1241,7 @@ mod tests {
                 workflow_kind: spec.kind.clone(),
                 workflow_version: spec.version,
                 step_ids: vec![prepare.id, finish.id],
+                packet: Default::default(),
             },
             returned: None,
             last_return: None,

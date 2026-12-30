@@ -132,11 +132,18 @@ spec:
                 nodeSelectorTerms:
                   - matchExpressions:
                       - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+                      # Nor on a build host, which it preferred until
+                      # 2026-12-25 (review 3c9c026b F2): no station row
+                      # counts it there, and beside a full w-1 it cost a
+                      # check its room. w-2 and w-3 can hold it; pinned by
+                      # a_build_host_holds_what_its_rows_admit.rs.
+                      - {key: boss.dev/purpose, operator: NotIn, values: ["build"]}
+              # The utility worker first: the other is the data node.
               preferredDuringSchedulingIgnoredDuringExecution:
                 - weight: 100
                   preference:
                     matchExpressions:
-                      - {key: boss.dev/purpose, operator: In, values: ["build"]}
+                      - {key: boss.dev/purpose, operator: In, values: ["utility"]}
           imagePullSecrets:
             - {name: forgejo-registry}
           restartPolicy: Never

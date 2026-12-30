@@ -496,7 +496,7 @@ impl Handler for JobsReceiptOverdue {
                 format!("{HANDLER}/{key}").as_bytes(),
             )
             .to_string();
-            let body = json!({"id":id,"kind":"backlog-item","status":"open","priority":"urgent",
+            let body = json!({"id":id,"kind":"backlog-item","status":"open","priority":"critical",
                 "title":format!("Overdue receipt: {} {} ({} minute bound)",d.kind,o.packet,o.bound_minutes),
                 "owner_id":owner,"subject":{"subject_kind":"custom","id":o.packet},"tags":[],
                 "metadata":with_lane(json!({"area":"platform","scope":"overdue-receipt",ALARM_KEY:key,
@@ -1014,7 +1014,7 @@ mod tests {
                 .unwrap()
                 .contains("receipt")
         );
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
     }
 
     #[tokio::test]

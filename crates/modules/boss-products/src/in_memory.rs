@@ -15,8 +15,8 @@ use boss_core::publisher::EventStamp;
 
 use crate::delta;
 use crate::port::{
-    InventoryDeltaResult, ProductsError, ProductsRepository, refuse_nul, refuse_nul_in_product,
-    unregistered,
+    InventoryDeltaResult, ProductsError, ProductsRepository, applied_elsewhere, refuse_nul,
+    refuse_nul_in_product, unregistered,
 };
 use crate::types::{JeRecorded, Product, ProductInventory};
 
@@ -270,18 +270,21 @@ impl ProductsRepository for InMemoryProducts {
         let mut state = self.state()?;
         let key = (sku.to_string(), location_id.to_string());
         let proof = fact_key(delta::TRANSFER_FACT, delta::PRODUCE_SOURCE, &source_id);
-        // Idempotency guard, as Postgres's: the fact is the proof of
-        // application.
-        if state.facts.contains(&proof)
-            && let Some(row) = state.inventory.get(&key)
-        {
-            return Ok(InventoryDeltaResult {
-                inventory: row.clone(),
-                gl_move: None,
-            });
-        }
         if !state.products.contains_key(sku) {
             return Err(unregistered(sku));
+        }
+        // Idempotency guard, as Postgres's: the fact is the proof of
+        // application.
+        if state.facts.contains(&proof) {
+            let inventory = state
+                .inventory
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| applied_elsewhere(sku, location_id, &source_id))?;
+            return Ok(InventoryDeltaResult {
+                inventory,
+                gl_move: None,
+            });
         }
         let costed = total_cost_cents.filter(|t| *t > 0);
         let mut row = state
@@ -346,11 +349,14 @@ impl ProductsRepository for InMemoryProducts {
         let mut state = self.state()?;
         let key = (sku.to_string(), location_id.to_string());
         let proof = fact_key(delta::COGS_FACT, delta::CONSUME_SOURCE, &source_id);
-        if state.facts.contains(&proof)
-            && let Some(row) = state.inventory.get(&key)
-        {
+        if state.facts.contains(&proof) {
+            let inventory = state
+                .inventory
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| applied_elsewhere(sku, location_id, &source_id))?;
             return Ok(InventoryDeltaResult {
-                inventory: row.clone(),
+                inventory,
                 gl_move: None,
             });
         }

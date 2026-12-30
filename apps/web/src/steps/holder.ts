@@ -153,8 +153,8 @@ export function releaseMetadata(
 /// refuses a blank `--why`.
 export const RELEASE_QUESTION =
   'Why are you releasing this step? The reason is recorded on it for the next holder.';
-export function askReleaseReason(): string | null {
-  return window.prompt(RELEASE_QUESTION);
+export function askReleaseReason(question: string = RELEASE_QUESTION): string | null {
+  return window.prompt(question);
 }
 
 type ReadBack = Readonly<{

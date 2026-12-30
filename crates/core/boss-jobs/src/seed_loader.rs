@@ -709,6 +709,10 @@ struct StationToml {
     /// minutes (design ecc45bb1 Q1, item 2ae53ee2).
     #[serde(default)]
     empty_recheck_minutes: Option<u32>,
+    /// How long a gate request waits on a full host before it may move, in
+    /// minutes (design ba7d80d1); a row that declares none moves nothing.
+    #[serde(default)]
+    gate_move_after_minutes: Option<u32>,
     /// The Design token code the station's rail draws, declared on the
     /// root and its departments and inherited below (design c4854fd4).
     #[serde(default)]
@@ -1043,6 +1047,7 @@ fn station_toml_to_spec(toml: StationToml, source: &str) -> Result<StationSpec, 
         flow: toml.flow,
         still_bound: toml.still_bound,
         empty_recheck_minutes: toml.empty_recheck_minutes,
+        gate_move_after_minutes: toml.gate_move_after_minutes,
         line: toml.line,
         placement: toml.placement,
         lens: toml.lens,

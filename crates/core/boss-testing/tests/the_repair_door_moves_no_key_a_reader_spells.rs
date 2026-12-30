@@ -23,6 +23,9 @@
 //!
 //! tree-wide pin — it scans a tree no changed-file map can attribute to
 //! this crate, so every scoped gate runs it whatever its scope.
+//!
+//! pre-flight pin — red in 2 of the 595 builder pre-flights read on
+//! 2026-12-29, so `infra/gate.sh --lint` runs it too (backlog 46e496d6).
 
 use boss_jobs::read_in_place::{FAMILIES, KEYS, is_one_off, is_read};
 use boss_testing::production_source::{production_text, whole_file_test_modules, without_comments};
@@ -53,6 +56,7 @@ const NOT_READ: &[(&str, &str)] = &[
         "peer_message_",
         "a note boss factory writes and nothing reads back",
     ),
+    ("pg_", "how Postgres names its own schemas"),
     ("policy_floor_", "a fact a converge writes on its run"),
     ("postgres_", "a fact a converge writes on its run"),
     (
@@ -63,6 +67,7 @@ const NOT_READ: &[(&str, &str)] = &[
     ("recovered_", "an entry's kind in a launch journal on disk"),
     ("render_", "a credential render's record"),
     ("reoffer_receipt_", "a step's mark"),
+    ("requisitions_", "how Postgres names a table's constraints"),
     ("roll_", "a fact a converge writes on its run"),
     (
         "session_start_",

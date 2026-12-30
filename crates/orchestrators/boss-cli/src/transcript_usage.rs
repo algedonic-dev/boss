@@ -708,19 +708,70 @@ pub(crate) struct Layout {
     pub home: PathBuf,
     /// Relative to `home`; `*` matches within one path segment.
     pub glob: String,
+    /// The transcript of the session this process runs in, when its shell
+    /// says which one that is and exactly one file is it ([`session_file`]).
+    pub session: Option<PathBuf>,
+}
+
+/// THE SESSION'S OWN TRANSCRIPT, by its exact name (feedback a4e440f3). A
+/// run worked in the main session is in no subagent file. Claude Code puts
+/// a session's subagents in `<session>/subagents/` and the session itself
+/// beside that directory, in `<session>.jsonl`, so the harness's one glob
+/// places both. It is never searched for by what it holds: it is hundreds
+/// of megabytes, and it names every run the session ever spoke of. A
+/// harness with no subagent files has no such pair.
+fn session_file(home: &Path, glob: &str, session: &str) -> Option<PathBuf> {
+    let (projects, _) = glob.split_once("/*/subagents/")?;
+    // The id goes into a path pattern: only a plain token may.
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if session.is_empty() || !session.chars().all(plain) {
+        return None;
+    }
+    let mut found = crate::harness::glob_files(home, &format!("{projects}/{session}.jsonl"));
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+/// `path` resolved, when it is the file it says it is under `root`, the
+/// directory a harness keeps its transcripts in. Only `root` itself may be
+/// reached through a link (one Claude seat's is a link to the other's).
+/// One below it could lead out, or to another session's file, so then
+/// there is no answer (review d1b5706e F1).
+pub(crate) fn confined(root: &Path, path: &Path) -> Option<PathBuf> {
+    let real_root = std::fs::canonicalize(root).ok()?;
+    let below = path
+        .strip_prefix(root)
+        .or_else(|_| path.strip_prefix(&real_root))
+        .ok()?;
+    let real = std::fs::canonicalize(path).ok()?;
+    (real == real_root.join(below)).then_some(real)
 }
 
 impl Layout {
+    /// The directory every transcript of this harness is under: its glob
+    /// up to the first segment that is a pattern.
+    pub(crate) fn root(&self) -> PathBuf {
+        let fixed = self.glob.split('/').take_while(|s| !s.contains('*'));
+        fixed.fold(self.home.clone(), |dir, segment| dir.join(segment))
+    }
+
     /// The layout of `harness` in this process's environment, or `None`
     /// when neither its home variable nor `HOME` is set.
     pub(crate) fn of(
         harness: &crate::harness::Harness,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Option<Layout> {
+        let home = harness.home(&env)?;
+        let glob = harness.transcript.glob.clone();
+        let session = harness
+            .session
+            .as_ref()
+            .and_then(|s| env(&s.env)?.into_string().ok())
+            .and_then(|id| session_file(&home, &glob, &id));
         Some(Layout {
             harness: harness.id.clone(),
-            home: harness.home(env)?,
-            glob: harness.transcript.glob.clone(),
+            home,
+            glob,
+            session,
         })
     }
 }
@@ -1269,19 +1320,21 @@ pub(crate) fn locate(
     })
 }
 
-/// The run's metered usage: the turns of `path` inside `slice`.
+/// The run's metered usage from the text of `path` inside `slice`.
 ///
 /// A ZERO IS A READING. When the file holds billed turns but none of
 /// this run's — the slice is empty, or a transcript named outright
 /// never names the run — the count is a metered zero with its reason
 /// on the record, not a missing count and not the file's whole spend.
-/// `Err` is kept for a file that could not be read or holds no billed
-/// turn at all, where nothing was measured.
-pub(crate) fn meter(path: &Path, run_id: &str, slice: &Slice) -> Result<Metered, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("could not read transcript {}: {e}", path.display()))?;
-    let text =
-        transcript_turns(&text).map_err(|e| format!("transcript {}: {e}", path.display()))?;
+/// `Err` is a usage refusal when attribution is uncertain or the text
+/// holds no billed turn at all.
+pub(crate) fn meter_text(
+    path: &Path,
+    text: &str,
+    run_id: &str,
+    slice: &Slice,
+) -> Result<Metered, String> {
+    let text = transcript_turns(text).map_err(|e| format!("transcript {}: {e}", path.display()))?;
     if sum_usage(&text).is_none() {
         return Err(format!("transcript {} holds no turn usage", path.display()));
     }
@@ -1332,6 +1385,13 @@ pub(crate) fn meter(path: &Path, run_id: &str, slice: &Slice) -> Result<Metered,
             zero_reason,
         },
     })
+}
+
+#[cfg(test)]
+pub(crate) fn meter(path: &Path, run_id: &str, slice: &Slice) -> Result<Metered, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read transcript {}: {e}", path.display()))?;
+    meter_text(path, &text, run_id, slice)
 }
 
 #[cfg(test)]
@@ -2529,6 +2589,7 @@ mod tests {
             harness: "claude-code".into(),
             home: root.clone(),
             glob: "*/*/subagents/agent-*.jsonl".into(),
+            session: None,
         };
         let root = &layout;
         assert_eq!(find_transcripts(root, "r-1", epoch), vec![mine.clone()]);
@@ -2571,6 +2632,80 @@ mod tests {
                 .output,
             466
         );
+    }
+
+    /// The shell's session is its own file beside its subagents', through
+    /// the SHIPPED harness files, and only under that harness's home.
+    #[test]
+    fn a_shells_session_is_its_one_transcript_by_name() {
+        let home = boss_testing::scratch_dir("transcript-usage-session");
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let harnesses = crate::harness::read_all(&repo).unwrap();
+        let of = |actor: &str, id: &str| {
+            let h = harnesses.iter().find(|h| h.actor == actor).unwrap();
+            let env = |name: &str| match name {
+                "HOME" => Some(home.clone().into_os_string()),
+                "CLAUDE_CODE_SESSION_ID" | "CODEX_THREAD_ID" => Some(id.into()),
+                _ => None,
+            };
+            Layout::of(h, env).unwrap().session
+        };
+        let mine = write(&home, ".claude/projects/-work-boss/s-1.jsonl", "");
+        write(
+            &home,
+            ".claude/projects/-work-boss/s-1/subagents/agent-a1.jsonl",
+            "",
+        );
+        write(&home, ".claude/projects/-work-boss/s-2.jsonl", "");
+        assert_eq!(of("agent-claude", "s-1"), Some(mine));
+        for (actor, id) in [
+            ("agent-claude", "s-3"),
+            ("agent-claude", "*"),
+            ("agent-claude", "*-1"),
+            ("agent-claude", ""),
+            ("agent-claude-b", "s-1"),
+            ("agent-codex", "s-1"),
+        ] {
+            assert_eq!(of(actor, id), None, "{actor} {id:?}");
+        }
+        // Two of the name: neither is known to be the shell's.
+        write(&home, ".claude/projects/-work-other/s-1.jsonl", "");
+        assert_eq!(of("agent-claude", "s-1"), None);
+    }
+
+    /// A link below the transcript directory names no transcript, whether
+    /// it leads out of it or to another session (review d1b5706e F1).
+    #[test]
+    fn a_transcript_is_read_only_where_it_says_it_is() {
+        use std::os::unix::fs::symlink;
+        let home = boss_testing::scratch_dir("transcript-usage-confined");
+        let other = write(&home, "elsewhere/x.jsonl", "");
+        let mine = write(&home, "real/projects/p/s-1.jsonl", "");
+        let layout = |home: PathBuf| Layout {
+            harness: "claude-code".into(),
+            home,
+            glob: "projects/*/*/subagents/agent-*.jsonl".into(),
+            session: None,
+        };
+        let root = layout(home.join("real")).root();
+        assert_eq!(root, home.join("real/projects"));
+        let real = std::fs::canonicalize(&mine).unwrap();
+        assert_eq!(confined(&root, &mine), Some(real.clone()));
+        // The directory itself may be a link, as Claude B's is.
+        std::fs::create_dir_all(home.join("linked")).unwrap();
+        symlink(&root, home.join("linked/projects")).unwrap();
+        let linked = layout(home.join("linked")).root();
+        assert_eq!(confined(&linked, &linked.join("p/s-1.jsonl")), Some(real));
+
+        symlink(&other, root.join("p/out.jsonl")).unwrap();
+        symlink(&mine, root.join("p/s-2.jsonl")).unwrap();
+        symlink(home.join("elsewhere"), root.join("q")).unwrap();
+        for bad in ["p/out.jsonl", "p/s-2.jsonl", "q/x.jsonl", "p/none.jsonl"] {
+            assert_eq!(confined(&root, &root.join(bad)), None, "{bad}");
+        }
+        let up = root.join("../../elsewhere/x.jsonl");
+        assert_eq!(confined(&root, &up), None);
+        assert_eq!(confined(&root, &other), None);
     }
 
     /// THE 1-OF-86 CAUSE, as a test (backlog 2f7b8c00). A Codex run's

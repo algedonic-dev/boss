@@ -413,7 +413,11 @@ async fn load_facts(
         let source_table: Option<String> = row.get("source_table");
         let source_id: Option<String> = row.get("source_id");
         let created_by: String = row.get("created_by");
-        let payload: serde_json::Value = row.get("payload");
+        // Without the event's envelope, on both sides: a live fact posted
+        // from the log before the rebuild stripped a key still holds it, and
+        // says the same thing (backlog 95381528).
+        let payload =
+            boss_core::publisher::strip_envelope(&row.get::<serde_json::Value, _>("payload"));
         let key = (
             kind.clone(),
             source_table.clone().unwrap_or_default(),

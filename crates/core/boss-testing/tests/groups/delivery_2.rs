@@ -22,6 +22,8 @@ mod builder_rules_do_not_restate_the_forge_toolset;
 mod builder_rules_keep_the_worker_the_receipt_bound;
 #[path = "../builder_rules_run_every_compound_command_as_a_script.rs"]
 mod builder_rules_run_every_compound_command_as_a_script;
+#[path = "../builder_rules_say_what_the_check_lane_covers.rs"]
+mod builder_rules_say_what_the_check_lane_covers;
 #[path = "../builder_rules_sweep_a_tightened_probe_rule.rs"]
 mod builder_rules_sweep_a_tightened_probe_rule;
 #[path = "../ci_image_report_sh.rs"]

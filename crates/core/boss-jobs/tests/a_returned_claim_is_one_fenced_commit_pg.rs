@@ -7,6 +7,11 @@
 //! step ACTIVE, still held, and naming no run, and every rule that returns
 //! a step finds it BY the run it names, so nothing ever offered it again.
 //!
+//! A review going back takes the same door (review a966ff88 F1 of car
+//! bed7275c), keeping the run edge that names its last verdict. It states
+//! every fact of the step its writer judged, and the door refuses one left
+//! out as it does one that moved (review a3ecf73f F2).
+//!
 //! Every case runs on both adapters, through the real router.
 #![cfg(feature = "postgres")]
 
@@ -17,13 +22,14 @@ use axum::{
 };
 use boss_core::{
     event::Event,
-    job::{Job, Priority, Step, StepStatus, Subject},
+    job::{Job, Priority, Step, StepId, StepStatus, Subject},
     port::EventBus,
     publisher::DomainPublisher,
 };
 use boss_jobs::{
     InMemoryJobs, JobsRepository, PgJobs,
     http::{JobsApiState, router},
+    step_release::ReviewJudged,
 };
 use boss_policy_client::{
     AccessTier, Action, FakePolicyClient, PolicyClient, Resource, Scope, User,
@@ -94,6 +100,17 @@ fn returned(run: &str) -> Value {
 }
 
 async fn send(app: &Router, method: &str, uri: String, body: &Value) -> (StatusCode, Value) {
+    send_judged(app, method, uri, body, None).await
+}
+
+/// [`send`], carrying the step metadata the writer judged.
+async fn send_judged(
+    app: &Router,
+    method: &str,
+    uri: String,
+    body: &Value,
+    judged: Option<&Value>,
+) -> (StatusCode, Value) {
     let user = User {
         id: "automation:rule:a-closed-run-releases-its-unfinished-claims".into(),
         role: "platform-admin".into(),
@@ -102,17 +119,17 @@ async fn send(app: &Router, method: &str, uri: String, body: &Value) -> (StatusC
         direct_report_ids: vec![],
         department: None,
     };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("x-boss-user", serde_json::to_string(&user).unwrap());
+    if let Some(judged) = judged {
+        request = request.header("x-boss-expect-metadata", judged.to_string());
+    }
     let response = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(uri)
-                .header("content-type", "application/json")
-                .header("x-boss-user", serde_json::to_string(&user).unwrap())
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -311,4 +328,341 @@ async fn a_return_whose_event_is_not_recorded_leaves_the_whole_claim() {
         .unwrap();
     let (status, answer) = give_back(&app, &job, &step, &returned(RUN)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+}
+
+const CAR: &str = "ship-a-change";
+
+/// A step of a packet of `kind` as `status`, held by or named to
+/// agent-claude-b, carrying `metadata`.
+async fn seed_held<R: JobsRepository>(
+    jobs: &R,
+    kind: &str,
+    status: StepStatus,
+    metadata: Value,
+) -> (Job, Step) {
+    let job = Job::new(
+        kind,
+        Subject::new("custom", "bosspipeline"),
+        "A car waiting for its review",
+        "emp-owner",
+        Priority::Urgent,
+        NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(),
+    );
+    jobs.create_job(&job).await.unwrap();
+    let mut step = Step::new(job.id, "task", "Review the change", 1);
+    step.status = status;
+    step.assignee_id = Some("agent-claude-b".into());
+    step.metadata = metadata;
+    jobs.add_step(&step).await.unwrap();
+    (job, step)
+}
+
+/// A review carrying none of the metadata a return is judged on.
+fn bare() -> Value {
+    json!({ "agent_profile": "reviewer" })
+}
+
+/// A held car's review as a repaired round leaves it, on the run whose
+/// verdict the release door reads.
+fn repaired() -> Value {
+    json!({
+        "agent_profile": "reviewer", "agent_run": RUN, "hold": "trust boundary",
+        "hold_sha": "b",
+        "nomination_requested": { "assignee_id": "agent-claude-b", "at": "2026-12-25T09:00:00Z" },
+        "verdict_marked": { "run": RUN, "verdict": "changes" },
+    })
+}
+
+/// A review carrying every one of them.
+fn full() -> Value {
+    let mut all = repaired();
+    all["releaser"] = json!("agent-codex");
+    all["operator_stop"] = json!({ "why": "look first" });
+    all["returned_to_station"] = json!({ "reason": "unclaimed" });
+    all["resource_claim"] = json!({ "id": "held" });
+    all
+}
+
+/// Every fact a return states of its step, as this reader sees it.
+fn judged(step: &Step) -> Value {
+    let read = |pointer: &str| step.metadata.pointer(pointer).cloned();
+    json!({
+        "status": step.status, "holder": step.assignee_id,
+        "nomination_requested": read("/nomination_requested"),
+        "agent_run": read("/agent_run"), "verdict_marked": read("/verdict_marked"),
+        "hold_sha": read("/hold_sha"), "hold": read("/hold"),
+        "releaser": read("/releaser"), "operator_stop": read("/operator_stop"),
+        "returned_to_station": read("/returned_to_station"),
+        "resource_claim_id": read("/resource_claim/id"),
+    })
+}
+
+fn review_return(judged: Value) -> Value {
+    json!({
+        "judged": judged, "returned_to_station": { "reason": "repaired" },
+        "lapsed": { "rule": "changes-repaired" },
+    })
+}
+
+/// `step` after another writer moved `fact`; to nothing, when `gone`.
+fn moved(step: &Step, fact: &str, gone: bool) -> Step {
+    let mut step = step.clone();
+    let metadata = step.metadata.as_object_mut().unwrap();
+    match fact {
+        "status" if step.status == StepStatus::Active => step.status = StepStatus::Ready,
+        "status" => step.status = StepStatus::Active,
+        "holder" => step.assignee_id = Some("agent-claude".into()),
+        "resource_claim_id" if gone => drop(metadata.remove("resource_claim")),
+        "resource_claim_id" => {
+            metadata.insert("resource_claim".into(), json!({ "id": "newer" }));
+        }
+        key if gone => drop(metadata.remove(key)),
+        key => {
+            metadata.insert(key.into(), json!("moved"));
+        }
+    }
+    step
+}
+
+/// The return of `step` with this body is answered `expected`, naming
+/// `why`, and the step stands as `stored`.
+async fn refused<R: JobsRepository + 'static>(
+    jobs: &Arc<R>,
+    stored: &Step,
+    body: &Value,
+    expected: StatusCode,
+    why: &str,
+) {
+    let uri = format!(
+        "/api/jobs/{}/steps/{}/return-claim",
+        stored.job_id, stored.id
+    );
+    let (sent, answer) = send(&app(jobs.clone()), "POST", uri, body).await;
+    assert_eq!(sent, expected, "{why}: {answer} to {body}");
+    assert!(answer.to_string().contains(why), "names {why}: {answer}");
+    let race = expected == StatusCode::CONFLICT;
+    assert_eq!(answer["code"] == "step_changed", race, "{why}: {answer}");
+    let now = jobs.get_step(&stored.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now.status, &now.assignee_id, &now.metadata),
+        (stored.status, &stored.assignee_id, &stored.metadata),
+        "{why}: nothing is written"
+    );
+}
+
+/// THE FENCE, FACT BY FACT (review a3ecf73f F2). Each is refused by name
+/// when it is left out, when it is stated absent and is not, when it moved
+/// after it was read, and when it went away. The rows are the type's own
+/// fields, so a fact added to it is judged here.
+async fn each_fact<R: JobsRepository + 'static>(jobs: Arc<R>) {
+    let omitted = StatusCode::UNPROCESSABLE_ENTITY;
+    let changed = StatusCode::CONFLICT;
+    let fields = json!(ReviewJudged::read(StepStatus::Ready, None, &json!({})));
+    let facts: Vec<&String> = fields.as_object().unwrap().keys().collect();
+    assert_eq!(facts.len(), 11, "{facts:?}");
+    for (metadata, status) in [
+        (full(), StepStatus::Active),
+        (full(), StepStatus::Ready),
+        (bare(), StepStatus::Active),
+        (bare(), StepStatus::Ready),
+    ] {
+        let (_, step) = seed_held(jobs.as_ref(), CAR, status, metadata).await;
+        let read = judged(&step);
+        for fact in &facts {
+            let fact = fact.as_str();
+            let mut without = read.clone();
+            assert!(without.as_object_mut().unwrap().remove(fact).is_some());
+            refused(&jobs, &step, &review_return(without), omitted, fact).await;
+
+            if !read[fact].is_null() {
+                let mut absent = read.clone();
+                absent[fact] = Value::Null;
+                // A step is always in some state and held by somebody.
+                let answer = match fact {
+                    "status" | "holder" => omitted,
+                    _ => changed,
+                };
+                refused(&jobs, &step, &review_return(absent), answer, fact).await;
+            }
+
+            let carried = !matches!(fact, "status" | "holder") && !read[fact].is_null();
+            for gone in [false, true].into_iter().take(1 + usize::from(carried)) {
+                let mut newer = moved(&step, fact, gone);
+                if fact == "resource_claim_id" {
+                    // Only the server's own claim and exit move that key on
+                    // a stored row, so the moved row is another step.
+                    newer.id = StepId::new();
+                    jobs.add_step(&newer).await.unwrap();
+                } else {
+                    jobs.update_step(&newer).await.unwrap();
+                }
+                refused(&jobs, &newer, &review_return(read.clone()), changed, fact).await;
+            }
+            jobs.update_step(&step).await.unwrap();
+        }
+    }
+}
+
+/// A body that is no whole return is refused by the part that is wrong:
+/// no judgement, one under another name, the shape that stated only the
+/// holder and left the rest to a header, or a record that is none.
+async fn no_return<R: JobsRepository + 'static>(jobs: Arc<R>) {
+    let (_, step) = seed_held(jobs.as_ref(), CAR, StepStatus::Active, repaired()).await;
+    let whole = review_return(judged(&step));
+    let with = |pointer: &str, key: &str, to: Option<Value>| {
+        let mut body = whole.clone();
+        let part = body.pointer_mut(pointer).unwrap().as_object_mut().unwrap();
+        match to {
+            Some(value) => part.insert(key.into(), value),
+            None => part.remove(key),
+        };
+        body
+    };
+    let huge = json!({ "reason": "x".repeat(33 * 1024) });
+    for (body, why) in [
+        (with("", "judged", None), "judged"),
+        (with("", "judged", Some(json!({}))), "status"),
+        (with("/judged", "station", Some(Value::Null)), "station"),
+        (
+            with("/judged", "status", Some(json!("completed"))),
+            "judged.status",
+        ),
+        (with("/judged", "holder", Some(json!(" "))), "judged.holder"),
+        (with("", "lapsed", None), "lapsed"),
+        (with("", "lapsed", Some(json!("freed"))), "lapsed"),
+        (
+            with("", "returned_to_station", Some(huge)),
+            "returned_to_station",
+        ),
+        (with("", "record_key", Some(json!(KEY))), "judged"),
+    ] {
+        refused(&jobs, &step, &body, StatusCode::UNPROCESSABLE_ENTITY, why).await;
+    }
+    let older = json!({
+        "status": "active", "holder": "agent-claude-b",
+        "returned_to_station": {}, "lapsed": {},
+    });
+    let header = json!({ "agent_run": RUN });
+    let uri = format!("/api/jobs/{}/steps/{}/return-claim", step.job_id, step.id);
+    let (sent, answer) = send_judged(&app(jobs.clone()), "POST", uri, &older, Some(&header)).await;
+    assert_eq!(sent, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let now = jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!((now.status, now.metadata), (step.status, step.metadata));
+}
+
+/// Only a car's review goes back so. Another packet's reviewer step, and
+/// a car's other steps, are refused though every fact agrees; its review
+/// before it lands, the one owed after, and one that only declares the
+/// predicate are each returned.
+async fn only_a_review<R: JobsRepository + 'static>(jobs: Arc<R>) {
+    let reviewer = || json!({ "agent_profile": "reviewer" });
+    for (kind, slug, metadata, is_one) in [
+        ("backlog-item", "review", reviewer(), false),
+        (CAR, "build", json!({ "agent_profile": "builder" }), false),
+        (
+            CAR,
+            "release",
+            json!({ "eligibility": ["not-the-reviewer"] }),
+            false,
+        ),
+        (CAR, "proven", json!({}), false),
+        (CAR, "review", reviewer(), true),
+        (CAR, "landed-review", reviewer(), true),
+        (
+            CAR,
+            "review",
+            json!({ "eligibility": ["not-latest-editor"] }),
+            true,
+        ),
+    ] {
+        for status in [StepStatus::Active, StepStatus::Ready] {
+            let (_, mut step) = seed_held(jobs.as_ref(), kind, status, metadata.clone()).await;
+            step.spec_slug = Some(slug.into());
+            jobs.update_step(&step).await.unwrap();
+            let body = review_return(judged(&step));
+            if is_one {
+                let uri = format!("/api/jobs/{}/steps/{}/return-claim", step.job_id, step.id);
+                let (sent, answer) = send(&app(jobs.clone()), "POST", uri, &body).await;
+                assert_eq!(sent, StatusCode::NO_CONTENT, "{kind} {slug}: {answer}");
+            } else {
+                let why = "not a car's review";
+                refused(&jobs, &step, &body, StatusCode::UNPROCESSABLE_ENTITY, why).await;
+            }
+        }
+    }
+}
+
+/// A claimed or a named review goes back in one commit: nobody's, its
+/// nomination off, its run edge, mark and hold kept. Sent again it is
+/// refused, for the step is no longer the one judged.
+async fn a_review<R: JobsRepository + 'static>(jobs: Arc<R>, pool: Option<&sqlx::PgPool>) {
+    let app = app(jobs.clone());
+    for status in [StepStatus::Active, StepStatus::Ready] {
+        let (job, step) = seed_held(jobs.as_ref(), CAR, status, repaired()).await;
+        let before = events(jobs.as_ref(), pool, &job).await.len();
+        let body = review_return(judged(&step));
+        let (sent, answer) = give_back(&app, &job, &step, &body).await;
+        assert_eq!(sent, StatusCode::NO_CONTENT, "{answer}");
+        let stored = jobs.get_step(&step.id).await.unwrap().unwrap();
+        assert_eq!(
+            (stored.status, &stored.assignee_id),
+            (StepStatus::Ready, &None)
+        );
+        let mut left = repaired();
+        left.as_object_mut().unwrap().remove("nomination_requested");
+        left["returned_to_station"] = body["returned_to_station"].clone();
+        left["lapsed"] = body["lapsed"].clone();
+        assert_eq!(stored.metadata, left);
+        let log = events(jobs.as_ref(), pool, &job).await;
+        let moved: Vec<_> = log[before..]
+            .iter()
+            .filter(|event| event.kind == "jobs.step.updated")
+            .collect();
+        assert_eq!(moved.len(), 1, "one commit: {moved:?}");
+        assert_eq!(moved[0].payload["metadata"], stored.metadata);
+
+        let (sent, answer) = give_back(&app, &job, &step, &body).await;
+        assert_eq!(sent, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["code"], "step_changed", "{answer}");
+        assert_eq!(events(jobs.as_ref(), pool, &job).await.len(), log.len());
+    }
+
+    // The acquisition stated is the one the exit gives up: a claim holding
+    // pool units passes the refusal a write that names none meets.
+    let mut billed = repaired();
+    billed["resource_claim"] = json!({ "id": "held" });
+    let (job, step) = seed_held(jobs.as_ref(), CAR, StepStatus::Active, billed).await;
+    let (_, answer) = give_back(&app, &job, &step, &review_return(judged(&step))).await;
+    let exit = json!({ "text": boss_jobs::flow_resources::EXIT_REFUSAL });
+    assert!(
+        answer != exit && answer["code"] != "step_changed",
+        "{answer}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_goes_back_in_one_commit_and_keeps_its_run() {
+    let db = TestDb::new().await;
+    a_review(Arc::new(InMemoryJobs::new()), None).await;
+    a_review(
+        Arc::new(PgJobs::for_fixture(db.pool.clone())),
+        Some(&db.pool),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviews_return_states_every_fact_it_was_judged_on() {
+    let db = TestDb::new().await;
+    each_fact(Arc::new(InMemoryJobs::new())).await;
+    each_fact(Arc::new(PgJobs::for_fixture(db.pool.clone()))).await;
+    no_return(Arc::new(InMemoryJobs::new())).await;
+    no_return(Arc::new(PgJobs::for_fixture(db.pool.clone()))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_cars_review_takes_a_reviews_return() {
+    let db = TestDb::new().await;
+    only_a_review(Arc::new(InMemoryJobs::new())).await;
+    only_a_review(Arc::new(PgJobs::for_fixture(db.pool.clone()))).await;
 }

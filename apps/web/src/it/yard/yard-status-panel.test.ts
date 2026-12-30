@@ -44,8 +44,11 @@ describe('the yard status panel draws the held-cars lane', () => {
   // row shows what that release rests on. The button is offered on the
   // server's own `releasable`, never on a rule of the page's.
   it('offers Release on the server’s decision, through the one release door', () => {
-    expect(src).toContain('/release`');
-    expect(src).toContain("method: 'POST'");
+    // The door is asked in one place for every page that offers it.
+    expect(src).toContain('await postRelease(h)');
+    const asks = readFileSync(join(import.meta.dir, 'yard-status.ts'), 'utf8');
+    expect(asks).toContain('/release`');
+    expect(asks).toContain("method: 'POST'");
     const lane = markup.slice(markup.indexOf('{#each s.held_cars as'));
     for (const cell of ['d.verdict', 'd.reviewed_sha', 'd.head', 'd.safe_line', 'd.model', 'd.refusal']) {
       expect(lane, `the held-cars row shows ${cell}`).toContain(cell);
@@ -53,6 +56,16 @@ describe('the yard status panel draws the held-cars lane', () => {
     expect(lane).toContain('d?.releasable');
     expect(markup).toContain('Release every reviewed car');
     expect(markup).toContain('releasableHeld(s.held_cars)');
+  });
+
+  // Backlog 36845335: a car whose work landed inside another is closed on
+  // its row, never released, and only where the server names no refusal.
+  it('offers the close, before any release, on a car whose work landed', () => {
+    expect(src).toContain('h.landed_in ? await postCloseTwin(h) : await postRelease(h)');
+    const lane = markup.slice(markup.indexOf('{#each s.held_cars as'));
+    const close = lane.indexOf('{:else if h.landed_in && !h.landed_in.refusal}');
+    expect(close).toBeGreaterThan(0);
+    expect(close).toBeLessThan(lane.indexOf('{:else if privileged && d?.releasable}'));
   });
 
   // Backlog 60993cda: a held car the release rule tried and the door

@@ -1,0 +1,28 @@
+# A required reading becomes ready work when its window has ended, and not
+# before (design 236e5c94, backlog c1203e84). David, 2026-12-29: "Use the
+# observation protocol and its recorded start receipt to withhold the
+# observation until it can be made, at every priority."
+#
+# THE CASE. On 2026-12-29 item aad6c5db owed one day of readings of a
+# change already live. Its `build` stood ready for that day, three pulls
+# gave it to a builder who had nothing to build, and because it is urgent
+# it refused ordinary builds asked for by name.
+#
+# WHAT IT DOES. It reads the open items that carry a window
+# (`metadata_has=observation`; none is the usual answer), derives the end
+# again from the completed build, and past it writes `observation_open`.
+# `observe` reads that key and stands ready at the item's own priority.
+[[rule]]
+name = "a-required-observation-opens-when-its-window-ends"
+why = """
+A TIMER over a STATE, the standing exemption: no event says that a day
+has passed, and a predicate cannot compare two instants. No authority
+widened: its only write is one key on the item whose own build recorded
+the window, and the step's own contract still refuses an answer given
+before the end.
+"""
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+schedule = { cadence = "every-5-minutes", anchor_date = "2026-12-29" }
+[[rule.do]]
+handler = "jobs.open_due_observations"

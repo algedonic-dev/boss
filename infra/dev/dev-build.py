@@ -9,6 +9,7 @@ import base64
 import contextlib
 from dataclasses import asdict, dataclass
 import datetime
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -50,12 +51,10 @@ from urllib.parse import urlsplit
 # targeted boss-testing test (10.1 GB), then `gate.sh --lint` complete
 # (its workspace clippy and 80 tree-wide pins, into a second target)
 # peaked at 17.9 GB (16.7 GiB): wt-cargo's target 9.6 GB, the pre-flight's
-# 7.4 GB, cargo home 0.4 GB, source 0.14 GB. 40Gi is that peak twice over,
-# and still holds the largest single builder target ever read (22.7 GB,
-# boss-dev.yaml) beside a pre-flight's own target and its 12 GB start
-# floor (GATE_MIN_FREE_GB). A worker that outgrows it is not silent: a
-# failed command is followed by a read of the volume, and a full one is
-# named DISK FULL IN THE WORKER (full_volume_note).
+# 7.4 GB, cargo home 0.4 GB, source 0.14 GB. That measured sequence fits
+# in 40Gi. A full test target plus pre-flight can exceed the budget:
+# gate.sh checks its 12 GiB free-space floor before every phase
+# (e3ec2d95, measured on runs 2e458a4d, 2b3a214e and ce167bae).
 #
 # Backlog a4f981e4 step 6 (David approved 2026-12-05T21:38Z): 6 -> 8, so
 # each of the eight worker claims engineering floats (four on w-1, four on
@@ -67,10 +66,8 @@ from urllib.parse import urlsplit
 WORKER_VOLUME_GIB = 40
 WORKER_VOLUME = "%dGi" % WORKER_VOLUME_GIB
 WORKER_VOLUME_LIMIT = 8
-# Where the worker mounts that volume, and how little free space names a
-# failed command's cause as the volume being full (full_volume_note):
-# under 2 GiB a link of one test binary no longer fits, and ENOSPC is
-# what a cargo failure there most likely was.
+# Where the worker mounts its volume. Below 2 GiB a test binary link can
+# run out of space, so a failed command gets a low-space observation.
 WORKER_VOLUME_PATH = "/workspace"
 WORKER_FULL_BYTES = 2 * 2 ** 30
 # Backlog e14a472d (option C, David 2026-10-29): the class a worker
@@ -276,8 +273,16 @@ HOST_POOL_PREFIX = "host:"
 def job_node(pod):
     """The node a worker's Pod spec is required onto by its run's claim, or None."""
     terms = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
-    pinned = [e.get("values") for t in terms for e in t.get("matchExpressions", []) if e.get("key") == NODE_LABEL]
+    pinned = [e.get("values") for t in terms for e in t.get("matchExpressions", [])
+              if e.get("key") == NODE_LABEL and e.get("operator") != "NotIn"]
     return pinned[0][0] if len(pinned) == 1 and isinstance(pinned[0], list) and len(pinned[0]) == 1 else None
+
+
+def job_off(pod):
+    """The hosts a worker's Pod spec is kept off (`check_hosts`), or none."""
+    terms = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+    return tuple(node for t in terms for e in t.get("matchExpressions", [])
+                 if e.get("key") == NODE_LABEL and e.get("operator") == "NotIn" for node in e.get("values") or [])
 
 
 def claimed_node(run):
@@ -345,9 +350,218 @@ def run_claimed_node(run, read=None):
     return claimed_node(answer)
 
 
-def worker_job(name, head, image, forge_url, postgres_image=None, admitted_bootstrap=None, node=None):
+# NO WORKER JOINS A CHECK'S HOST BESIDE A POD NO CLAIM ACCOUNTS FOR (item
+# 0ce148fc, reviews e6938d44 F3 and 4627c18d F4). The rows seat the check
+# lane's one pod on a build host beside three gates and two worker claims,
+# and that is all the host holds. A claim is given back when its step ends
+# and its Pod can outlive it (145 of 159 went inside 67 s), while the claim
+# door grants the same room again. A third worker there is 33.91 of w-1's
+# 31.95 vCPU and 66.40 of its 62.22 GiB with everything else the rows let
+# on, so the third gate takes the check's room.
+#
+# HERE, AND NOT IN A CLIENT. Until 2026-12-25 the `boss` CLI asked this
+# before it called `ensure-run`, so a CLI built before that asked nothing.
+# Every client, whatever its age, execs the ONE published generation of
+# this file (control-tools.py), so what is refused here is refused to all.
+#
+# A GENERATION WITHOUT THIS IS HELD FROM THE OTHER SIDE. The receipt of a
+# worker admitted here carries BESIDE_A_CHECK, every client copies the
+# receipt whole onto its run, and `boss check` creates no check while the
+# newest worker on the record has none (check_host.rs). So the lane opens by
+# itself after the first worker this generation admits, and nobody has to
+# order the two. It is recorded beside the worker, never said of an older
+# generation's: a client refuses a second receipt that is not the first.
+#
+# TWO READS DO NOT ORDER TWO CREATES (review 33e54743 F6). `judge_room` and
+# `boss check` each read and then create, so both can pass before either Job
+# exists. What closes that is not a third read here:
+#   - A worker under NO claim is never let on the lane's host, check or no
+#     check (`check_hosts`), so there is nothing to order. All of the 78
+#     newest workers on 2026-12-25 had a claim, so this costs almost nobody.
+#   - A CLAIMED worker is announced by its claim, which stood before this
+#     controller was asked. `boss check` makes its Job and THEN reads the
+#     claims again, and withdraws that Job if the host no longer holds only
+#     what they account for (check_host.rs, `launched`). So a worker whose
+#     read here came before the check's Job is seen by the check, and one
+#     whose read came after sees the check.
+# Neither side holds a lock, so neither can leave one behind.
+CHECK_STATION = "checks"
+CHECK_JOBS = "app=check-lane"
+WORKER_PODS = "boss.dev/purpose=isolated-build"
+BESIDE_A_CHECK = "claimed-workers-only"
+# A hand-off's Pod is gone inside the bound; one that stays is a refusal.
+ROOM_BOUND_SECONDS = 90
+ROOM_POLL_SECONDS = 10
+
+
+class RoomHeld(RuntimeError):
+    """Worker Pods, OBSERVED, stand beside a check under no standing claim.
+
+    The one outcome here that waiting mends, so the one that is waited on
+    and the one called capacity (review 4627c18d F5). A read that failed, was
+    refused or did not answer whole is any other error, raised at once.
+    """
+
+
+def may_stand_on(spec, node):
+    """Whether a Pod of `spec` holds, or may yet take, room on `node`.
+
+    Bound, it is where it is bound. Not yet bound, it is elsewhere only when
+    every alternative it requires names hosts and none of them is `node`, or
+    keeps it off `node`.
+    """
+    if spec.get("nodeName"):
+        return spec["nodeName"] == node
+    required = ((spec.get("affinity") or {}).get("nodeAffinity") or {}).get("requiredDuringSchedulingIgnoredDuringExecution") or {}
+    terms = required.get("nodeSelectorTerms") or []
+    elsewhere = lambda term: any(e.get("key") == NODE_LABEL and (node in (e.get("values") or [])) == (e["operator"] == "NotIn")
+                                 for e in term.get("matchExpressions") or [] if e.get("operator") in ("In", "NotIn"))
+    return not (terms and all(elsewhere(term) for term in terms))
+
+
+def job_ended(job):
+    """A Job with a terminal condition and no Pod left, active or terminating."""
+    status = job.get("status") or {}
+    return not status.get("active") and not status.get("terminating") and any(
+        c.get("type") in ("Complete", "Failed") and c.get("status") == "True" for c in status.get("conditions") or [])
+
+
+def listed(answer, what):
+    items = answer.get("items") if isinstance(answer, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeError("%s did not list, so what stands beside a check is unread; nothing created" % what)
+    return items
+
+
+def check_hosts(door):
+    """The hosts the active `checks` row seats the lane on: where no worker without a claim may stand.
+
+    `boss check` starts nothing until that row has stood ten minutes
+    (SETTLE, check_host.rs), and then counts every worker Pod there. So a
+    worker made off the row before it is seen, not missed.
+    """
+    path = "/api/stations/%s/versions" % CHECK_STATION
+    result = door(path)
+    if result.returncode:
+        raise RuntimeError("the check lane's host could not be read through the door (boss-api GET %s exit %d: %s); nothing created"
+                           % (path, result.returncode, (result.stderr or b"").decode("utf-8", "replace").strip()[-2000:]))
+    try:
+        rows = json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("the check lane's host could not be read: the door's answer is not JSON; nothing created") from None
+    rows = rows.get("data") if isinstance(rows, dict) else rows
+    active = [row for row in rows if isinstance(row, dict) and row.get("status") == "active"] if isinstance(rows, list) else []
+    if len(active) != 1:
+        raise RuntimeError("`%s` has no one active row (%d read), so the check lane's host is unread; nothing created" % (CHECK_STATION, len(active)))
+    shares = active[0].get("allocation")
+    hosts = tuple(sorted(p[len(HOST_POOL_PREFIX):] for p in shares if p.startswith(HOST_POOL_PREFIX))) if isinstance(shares, dict) else None
+    if hosts is None or not all(NODE_NAME.fullmatch(host) for host in hosts):
+        raise RuntimeError("the active `%s` row's allocation names no readable host (%r); nothing created" % (CHECK_STATION, shares))
+    return hosts
+
+
+def runs_claiming(node, door):
+    """The runs whose standing claims draw on `node`, off one whole read of the claim ledger."""
+    path = "/api/claims/capacity?station=" + CHECK_STATION
+    result = door(path)
+    if result.returncode:
+        raise RuntimeError("the claim ledger could not be read through the door (boss-api GET %s exit %d: %s); nothing created"
+                           % (path, result.returncode, (result.stderr or b"").decode("utf-8", "replace").strip()[-2000:]))
+    try:
+        ledger = json.loads(result.stdout)
+        claims = ledger["claims"]
+        whole = (ledger["basis"] == "current-reservation-ledger" and ledger["complete"] is True
+                 and ledger["station"] == CHECK_STATION and ledger["total_claims"] == len(claims))
+        runs = {c.get("run") for c in claims if any(a["pool"] == HOST_POOL_PREFIX + node for a in c["claim"]["allocations"])}
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeError("the claim ledger could not be read: %s: %s; nothing created" % (type(error).__name__, error)) from None
+    # A claim naming no run accounts for no Pod: its worker reads unclaimed.
+    runs.discard(None)
+    if not whole or not all(isinstance(run, str) and canonical_run(run) for run in runs):
+        raise RuntimeError("the claim ledger did not answer whole for `%s`; nothing created" % CHECK_STATION)
+    return runs
+
+
+def judge_room(run, node, root, read, door):
+    """Raise unless a worker of `run` may be created on `node` now.
+
+    THE LEDGER IS READ BEFORE THE PODS. Every Pod seen after it is the worker
+    of a claim that stood at that read, and so is the one about to be made:
+    together they are no more than the claim door had granted at one instant.
+    """
+    checks = [job["spec"]["template"]["spec"] for job in listed(read(["get", "jobs", "-l", CHECK_JOBS]), "the check-lane Jobs")
+              if not job_ended(job)]
+    if not checks:
+        return
+    if node is None:
+        raise RuntimeError("a check runs, and this worker names no one host by a claim, so it could stand beside the check "
+                           "with no claim to account for it; nothing created: claim the run's step first, or ask when the check has ended")
+    if not any(may_stand_on(spec, node) for spec in checks):
+        return
+    claiming = runs_claiming(node, door)
+    if run not in claiming:
+        raise RuntimeError("run %s holds no claim on host:%s in the claim ledger, and a check runs there; nothing created" % (run, node))
+    sessions = {held_session(root, claimed) for claimed in claiming}
+    left = [pod for pod in listed(read(["get", "pods", "-l", WORKER_PODS]), "the worker Pods")
+            if (pod.get("status") or {}).get("phase") not in ("Succeeded", "Failed") and may_stand_on(pod.get("spec") or {}, node)
+            and ((pod.get("metadata") or {}).get("labels") or {}).get("boss.dev/session") not in sessions - {None}]
+    if left:
+        raise RoomHeld("worker Pod(s) %s stand on %s beside a running check under no claim that stands there"
+                       % (", ".join(sorted((pod.get("metadata") or {}).get("name") or "(unnamed)" for pod in left)), node))
+
+
+def held_session(root, run):
+    """The worker session this store records `run` as holding, or None."""
+    record = run_worker_path(root, run)
+    if record.exists():
+        return load_record(record).get("session")
+    chain = run_worker_chain(root, run)
+    return chain[-1].get("session") if chain else None
+
+
+def room_beside_a_check(run, node, root):
+    """Wait, no longer than the bound, while `judge_room` OBSERVES a Pod in the way."""
+    stem = root / "worker-room-observation" if run is None else run_worker_path(root, run, "room")
+    def read(argv):
+        try:
+            return kube_json(argv, record=lambda receipt: save_record(
+                stem.with_name(stem.name + "-" + uuid.uuid4().hex + ".json"), receipt))
+        except (ReadFailed, subprocess.TimeoutExpired) as error:
+            said = (error.stderr or b"").decode("utf-8", "replace").strip()[-2000:] if isinstance(error, ReadFailed) else str(error)
+            raise RuntimeError("what stands beside a check could not be read (kubectl %s: %s); nothing created" % (" ".join(argv), said)) from error
+    began = time.monotonic()
+    while True:
+        try:
+            return judge_room(run, node, root, read, door_read)
+        except RoomHeld as held:
+            if time.monotonic() - began >= ROOM_BOUND_SECONDS:
+                raise RoomHeld("worker unavailable after %d seconds (capacity: retry once %s has room): %s; nothing created, and "
+                               "the same run may ask again" % (ROOM_BOUND_SECONDS, node, held)) from None
+            print("dev-build: %s; asking again" % held, file=sys.stderr)
+        time.sleep(ROOM_POLL_SECONDS)
+
+
+def launch_beside_checks(head, config, root, local_root, run=None, node=None, **launching):
+    """The one way a verb allocates a worker: judged first, then launched, then marked as judged."""
+    off = check_hosts(door_read) if node is None else ()
+    room_beside_a_check(run, node, root)
+    launched = launch(head, config, root, local_root, retire=lifecycle_retire(root), node=node, off=off, **launching)
+    if run is not None:
+        save_record(root / (launching["name"] + ".beside-a-check.json"), {"beside_a_check": BESIDE_A_CHECK})
+    return launched
+
+
+def judged_beside_a_check(root, session):
+    """What a run's receipt says of how its worker was admitted; nothing for one no guard judged."""
+    path = root / (session + ".beside-a-check.json")
+    return load_record(path) if path.exists() else {}
+
+
+def worker_job(name, head, image, forge_url, postgres_image=None, admitted_bootstrap=None, node=None, off=()):
     if node is not None and not (isinstance(node, str) and NODE_NAME.fullmatch(node)):
         raise ValueError("worker node must be a node name")
+    if not all(isinstance(host, str) and NODE_NAME.fullmatch(host) for host in off) or (off and node is not None):
+        raise ValueError("a worker is kept off named hosts, and only when no claim places it")
     if not re.fullmatch(r"dev-build-[0-9a-f]{16}", name):
         raise ValueError("invalid controller-owned worker name")
     if not re.fullmatch(r"[0-9a-f]{40}", head):
@@ -447,7 +661,8 @@ ln -s /workspace/source/infra/dev/wt-web /workspace/bin/wt-web
            "affinity": {"nodeAffinity": {
                "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
                    {"matchExpressions": [{"key": "node-role.kubernetes.io/control-plane", "operator": "DoesNotExist"}]
-                    + ([{"key": NODE_LABEL, "operator": "In", "values": [node]}] if node else [])}]},
+                    + ([{"key": NODE_LABEL, "operator": "In", "values": [node]}] if node else [])
+                    + ([{"key": NODE_LABEL, "operator": "NotIn", "values": list(off)}] if off else [])}]},
                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {
                    "matchExpressions": [{"key": "boss.dev/purpose", "operator": "In", "values": ["build"]}]}}]}},
            "securityContext": pod_security(),
@@ -482,7 +697,7 @@ def native_job_matches(job, expected=None):
         pod = job["spec"]["template"]["spec"]
         init = pod["initContainers"][0]["command"]
         factory = worker_job(job["metadata"]["name"], init[4], pod["containers"][0]["image"], init[5], pod["containers"][1]["image"], init[2],
-                             node=job_node(pod))
+                             node=job_node(pod), off=job_off(pod))
         if expected is not None and not native_job_matches(expected):
             return False
         actual = defaults.normalized(job)
@@ -1463,17 +1678,18 @@ def retire_worker(session, root, delete):
     # The check is the lifecycle client's own job_absent, so the two
     # cannot disagree about what a NotFound for this Job is (N2).
     absent = lifecycle_module().job_absent(json.dumps(result), session.job) is not None
+    volume_note = "PVC ownership and release were not checked by Job retirement"
     if absent and not accepted:
         record = {"session": asdict(session), "state": "local execution retired", "job_delete_acknowledged": False,
                   "job_absent": True, "job_absent_receipt": result, "retried_intent": retry,
                   "note": "the UID-conditioned delete found no Job of this name (404): a TTL, a clean-up or an earlier "
-                          "delete whose answer was lost retired it; PVC garbage collection remains to be observed"}
+                          "delete whose answer was lost retired it; " + volume_note}
         save_record(root / (session.job + ".retired.json"), record)
         return record
     if not accepted:
         raise RuntimeError("retirement acknowledgment is not a supported API result; execution stays disabled")
     record = {"session": asdict(session), "state": "local execution retired", "job_delete_acknowledged": True,
-              "job_deletion_complete": False, "note": "Job/PVC garbage collection remains to be observed"}
+              "job_deletion_complete": False, "note": "Job deletion remains to be observed; " + volume_note}
     save_record(root / (session.job + ".retired.json"), record)
     return record
 
@@ -1608,38 +1824,52 @@ sys.stdout.write("%d %d\n" % (s.f_blocks * s.f_frsize, s.f_bavail * s.f_frsize))
     return ["/usr/bin/python3", "-I", "-c", script, WORKER_VOLUME_PATH]
 
 
-def full_volume_note(read):
-    """What a failed command's caller is told about the worker volume, or None.
+# rustc prefixes linker stderr with "= note:". Recognize the linker there,
+# without treating an arbitrary note that quotes ENOSPC as a failure.
+ENOSPC_DIAGNOSTIC = re.compile(
+    rb"^[ \t]*(?:(?:error(?:\[[^\]\r\n]+\])?|fatal|OSError|IOError|rustc-LLVM ERROR|"
+    rb"/[\w./+-]+|cat|cp|mv|mkdir|tee|dd|git|"
+    rb"(?:=[ \t]*note:[ \t]*)?(?:LLVM ERROR|(?:(?:/[\w.+-]+)*/)?(?:rust-lld|ld(?:\.lld)?|collect2)))"
+    rb":[^\r\n]*?)?"
+    rb"(?:No space left on device|os error 28\b|\[Errno 28\]|ENOSPC\b)(?=$|[ ,.:)\r])",
+    re.IGNORECASE | re.MULTILINE,
+)
 
-    `read` is volume_argv()'s completed execution. Backlog b3ad4219: a
-    volume with less than WORKER_FULL_BYTES free is named as the cause,
-    since the ENOSPC it raised sits somewhere in the output above it; a
-    read that did not answer says so, because no reading is not a pass.
-    """
+
+def worker_reports_enospc(result):
+    # Report a diagnostic from either stream. A mention in a fixture or
+    # assertion does not establish what failed (29a970a3).
+    return any(ENOSPC_DIAGNOSTIC.search(output) for output in (result.stderr, result.stdout))
+
+
+def full_volume_note(read, enospc, phase):
+    """Keep the reported error separate from the later volume reading."""
+    reported = "dev-build: worker %s output reports ENOSPC." % phase
     try:
         if isinstance(read, Exception):
             raise ValueError(str(read))
         if read.returncode:
             raise ValueError("exit %d" % read.returncode)
         size, free = (int(n) for n in read.stdout.split())
+        if size <= 0 or not 0 <= free <= size:
+            raise ValueError("invalid free or total bytes")
     except ValueError as error:
-        return ("dev-build: the worker volume was not read after this failure (%s), so whether %s was full is "
-                "unknown" % (error, WORKER_VOLUME_PATH))
-    if free >= WORKER_FULL_BYTES:
+        unknown = "the worker volume was not read after this failure (%s). %s capacity is unknown." % (
+            error, WORKER_VOLUME_PATH)
+        return "%s %s" % (reported, unknown) if enospc else "dev-build: " + unknown
+    if not enospc and free >= WORKER_FULL_BYTES:
         return None
-    # Design 831a2f20 D1 (backlog e9e9c2b6): this note used to say "The
-    # run's next worker starts on an empty volume", true only of a NEW
-    # run; run 784ddafc read it, ran stop-run for a fresh volume, and so
-    # retired its own worker with none to follow (5af9126c). It now names
-    # stop-run as final and the ways to keep working in this worker.
-    gib = lambda n: "%.1f" % (n / 2 ** 30)
-    return ("dev-build: DISK FULL IN THE WORKER: %s has %s GiB free of %s GiB (each worker volume is %s, WORKER_VOLUME_GIB "
-            "in infra/dev/dev-build.py), so the failure above is the worker's volume, not the branch. `dev-build stop-run` "
-            "does not buy a fresh volume: it RETIRES this run's worker, and no replacement is allocated to the run. To keep "
-            "working here, build less at once: a targeted `wt-cargo test -p <crate> --test <name>`, or `wt-cargo suite "
-            "<crate>`, which links one chunk at a time and deletes its test executables after it runs. A whole suite's "
-            "verdict belongs to the gate (builder rule 4, be724701); a targeted build that still fills the volume is the "
-            "measurement that raises it (backlog b3ad4219)" % (WORKER_VOLUME_PATH, gib(free), gib(size), WORKER_VOLUME))
+    observation = "%s had %.1f GiB free of %.1f GiB after the failure." % (
+        WORKER_VOLUME_PATH, free / 2 ** 30, size / 2 ** 30)
+    if not enospc:
+        return "dev-build: the worker volume has low free space. %s The failure's cause is unknown." % observation
+    # Design 831a2f20 D1 (e9e9c2b6): stopping is final for this run. Name
+    # the regenerable build artifacts without authorizing any removal.
+    return ("%s %s Compiled targets under /workspace/target and /workspace/cache/target-source are "
+            "regenerable. `dev-build stop-run` RETIRES this run's worker. No replacement is allocated "
+            "to this run. For build work, use a targeted `wt-cargo test -p <crate> --test <name>` or "
+            "`wt-cargo suite <crate>` to link one chunk at a time. A whole suite's verdict belongs "
+            "to the gate (builder rule 4, be724701)." % (reported, observation))
 
 
 def hand_put_mode(root, session, path):
@@ -2313,6 +2543,24 @@ def receipt_archive_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def dev_seed_module():
+    path = Path(__file__).resolve().with_name("dev-seed.py")
+    spec = importlib.util.spec_from_file_location("dev_seed", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def seed_verb(args, root):
+    """`seed`: one compiled main, its clone's timing, or what either says (dev-seed.py)."""
+    module, factory = dev_seed_module(), sys.modules[__name__]
+    if args.act == "read":
+        return module.read(factory, root, args.subject, kube)
+    config = load_record(Path(__file__).resolve().parents[2] / "config.json")
+    act = module.build if args.act == "build" else module.prove
+    return act(factory, root, args.subject, config, check_hosts(door_read), kube)
 
 
 def plan_exec_roll_up(root, run, read, now):
@@ -3390,7 +3638,7 @@ def release_unowned_volume(name, root, transport=kube, retire=None):
 
 
 def retire_unadmitted(name, job_uid, head, volume_uid, pod, root, retire):
-    """Retire a launch that will never be admitted; its Job owns the volume."""
+    """Retire the Job of a launch that will never be admitted."""
     if retire is None:
         return "not retired: this caller supplied no retirement door"
     session = Session(name, job_uid, (pod or {}).get("metadata", {}).get("name", ""),
@@ -3521,7 +3769,7 @@ def held_note(held, retiring=()):
         note = ("%d of them already marked for deletion (%s), holding their space until garbage collection and "
                 "Longhorn delete them: wait for that rather than stop it again; " % (len(retiring), ", ".join(retiring)))
     if len(held) > len(retiring):
-        note += "`dev-build stop <name>` releases one; "
+        note += "`dev-build stop <name>` can request retirement; volume release depends on ownership; "
     return note
 
 
@@ -3592,12 +3840,21 @@ def storage_budget_lock(root):
         yield
 
 
+class ControllerLockBusy(BlockingIOError):
+    """A nonblocking controller lock is held by another operation."""
+
+
 @contextlib.contextmanager
 def controller_lock(path, wait=True):
     """An exclusive flock on `path` in the session directory, released on close."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except OSError as error:
+            if not wait and error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise ControllerLockBusy(*error.args) from error
+            raise
         yield
     finally:
         os.close(fd)
@@ -3622,9 +3879,9 @@ def receipt_publication_lock(root, session, *, wait=True):
     return controller_lock(root / (session + ".observation.lock"), wait=wait)
 
 
-def launch(head, config, root, local_root=None, transport=None, retire=None, name=None, print_session=True, node=None):
+def launch(head, config, root, local_root=None, transport=None, retire=None, name=None, print_session=True, node=None, off=()):
     name = name or "dev-build-" + uuid.uuid4().hex[:16]
-    job = worker_job(name, head, config["worker_image"], config["forge_url"], config["postgres_image"], node=node)
+    job = worker_job(name, head, config["worker_image"], config["forge_url"], config["postgres_image"], node=node, off=off)
     if worker_error(job):
         raise RuntimeError(worker_error(job))
     transport = transport or kube
@@ -3767,10 +4024,12 @@ def launch(head, config, root, local_root=None, transport=None, retire=None, nam
     if created["metadata"]["name"] != name or not created["metadata"].get("uid"):
         raise RuntimeError("worker Job identity not acknowledged; volume outcome retained")
     job_uid = created["metadata"]["uid"]
+    volume_owner_acknowledged = False
     def give_up(pod, events, cause, verdict):
         # Backlog 2346fe79: six workers failed and their Pods were reaped
         # before anyone read why. Keep the cause FIRST, then retire the
-        # Job, whose owner reference releases the volume with it.
+        # Job. A refused or unread owner patch leaves PVC release unverified
+        # even when the Job is retired (9890fd0b).
         # Backlog bc8db3ba: FIRST means before anything that can time out,
         # so the bootstrap log (a cluster read) is kept after the cause in
         # its own record, every step below is guarded, and the refusal
@@ -3783,7 +4042,8 @@ def launch(head, config, root, local_root=None, transport=None, retire=None, nam
             verdict = "worker unavailable after 300 seconds (capacity: retry once %s has room), no local fallback" % (node or "the cluster")
         pod_read = "Pod read: Unknown"
         try:
-            failure = {"name": name, "head": head, "job_uid": job_uid, "volume_uid": volume_uid, "cause": cause,
+            failure = {"name": name, "head": head, "job_uid": job_uid, "volume_uid": volume_uid,
+                       "volume_owner_acknowledged": volume_owner_acknowledged, "cause": cause,
                        "cause_class": cause_class, "pod_status": (pod or {}).get("status"), "events": events}
             observation = retained_pod_observation(pod, created["metadata"], job["spec"]["template"]["spec"], node, read_window)
             if observation is not None:
@@ -3815,8 +4075,10 @@ def launch(head, config, root, local_root=None, transport=None, retire=None, nam
                 said = " (bootstrap log unread: %s)" % error
         retirement = retire_unadmitted(name, job_uid, head, volume_uid, pod, root, retire)
         handle = "; `dev-build stop %s` retires it" % name if retirement.startswith("not retired") else ""
-        raise LaunchRefused("%s: %s: %s%s; %s; %s; Job retirement: %s%s" % (
-            name, verdict, cause, said, pod_read, kept, retirement, handle))
+        volume = ("; PVC ownership unconfirmed; volume release unverified"
+                  if not volume_owner_acknowledged else "")
+        raise LaunchRefused("%s: %s: %s%s; %s; %s; Job retirement: %s%s%s" % (
+            name, verdict, cause, said, pod_read, kept, retirement, handle, volume))
     pod, events, polls = None, [], 0
     read_window = None
     try:
@@ -3832,6 +4094,7 @@ def launch(head, config, root, local_root=None, transport=None, retire=None, nam
         owned_volume = json.loads(out.stdout)
         if owned_volume["metadata"].get("uid") != volume_uid or not any(o.get("uid") == job_uid and o.get("kind") == "Job" and o.get("name") == name for o in owned_volume["metadata"].get("ownerReferences", [])):
             raise RuntimeError("private volume replacement or wrong owner observed; no worker admission")
+        volume_owner_acknowledged = True
         deadline = time.monotonic() + 300
         unread = None
         while time.monotonic() < deadline:
@@ -4269,6 +4532,9 @@ def owned_runs(root, after="", limit=32, retired_after="", unowned_after=""):
     for run in ordered[:limit]:
         try:
             rows.append(read_owned(run))
+        except ControllerLockBusy as error:
+            # Older reclaim readers keep the worker using the error field.
+            rows.append({"run":run,"busy":True,"error":str(error)})
         except (OSError, ValueError, KeyError, TypeError) as error:
             # One corrupt/unread record must neither acquire authority nor
             # starve later valid owners. The caller records this refusal.
@@ -4324,6 +4590,7 @@ def owned_runs(root, after="", limit=32, retired_after="", unowned_after=""):
     truncated = len(unowned) > limit
     unowned = unowned[:limit]
     return {"runs":rows,"next":active[-1] if active else "",
+            "retirement_request_route":True,
             "retired_next":retired[-1] if retired else "",
             "unowned_workers":unowned,"unowned_inventory_version":1,
             "unowned_next":unowned[-1]["session"] if truncated else "",
@@ -4383,7 +4650,7 @@ def stop_unowned(name, job_uid, root, retire):
             return result
 
 
-def stop_run(run, root, stop_worker):
+def stop_run(run, root, stop_worker, *, requested_via="cli"):
     """Stop only the native worker the controller recorded for this run."""
     record_path = run_worker_path(root, run)
     ended_path = run_worker_path(root, run, "stopped.json")
@@ -4420,6 +4687,7 @@ def stop_run(run, root, stop_worker):
                           for suffix in (".retire-intent.json", ".retired.json"))
         requested = int(time.time())
         result = {"run":run,"session":name,"retirement_preexisting":preexisting,
+                  "retirement_requested_via":requested_via,
                   "retirement_requested_at_epoch":requested,"retirement":stop_worker(name)}
         save_record(ended_path, result)
         return result
@@ -4436,8 +4704,12 @@ def arguments():
     ensure.add_argument("run")
     ensure.add_argument("head")
     ensure.add_argument("--local-root", type=Path, required=True)
+    seed = sub.add_parser("seed", help="build one compiled copy of main, time a clone of it, or read either as JSON")
+    seed.add_argument("act", choices=("build", "prove", "read"))
+    seed.add_argument("subject", help="build: a commit on main; prove: dev-seed-<12 hex>; read: either's name")
     stop_owned = sub.add_parser("stop-run")
     stop_owned.add_argument("run")
+    stop_owned.add_argument("--requested-via", choices=("cli", "reclaim"), default="cli")
     inventory = sub.add_parser("owned-runs")
     inventory.add_argument("--after", default="")
     inventory.add_argument("--retired-after", default="")
@@ -4566,7 +4838,7 @@ def run_verb(args, root):
         record = lambda receipt: save_record(root / ("checkout-observation-" + uuid.uuid4().hex + ".json"), receipt)
         renewed = checkout_worker(os.getcwd(), root, lambda argv: kube_json(argv, record=record),
             lifecycle_retire(root),
-            lambda name, head, local: launch(head, config, root, local, retire=lifecycle_retire(root), name=name, print_session=False),
+            lambda name, head, local: launch_beside_checks(head, config, root, local, name=name, print_session=False),
             lambda name, local: recover_start(name, root, local), lambda local: source_head(local, record),
             release_failed=lambda name: stop(name, root, lifecycle_retire(root)), require_renewal=args.verb == "renew-checkout")
         if args.verb == "renew-checkout":
@@ -4601,21 +4873,28 @@ def run_verb(args, root):
         # and is judged at the --started that claims.
         node = run_claimed_node(args.run)
         def allocate(name, head, local):
-            return launch(head, config, root, local, retire=lifecycle_retire(root), name=name, print_session=False, node=node)
+            return launch_beside_checks(head, config, root, local, run=args.run, node=node, name=name, print_session=False)
         def forge_has(head):
             receipt = lambda r: save_record(run_worker_path(root, args.run, "forge-" + uuid.uuid4().hex + ".json"), r)
             return forge_holds(head, config["forge_url"], root, receipt)
-        print(json.dumps(ensure_run(args.run, args.head, args.local_root, root, allocate, forge_has=forge_has, node=node)))
+        receipt = ensure_run(args.run, args.head, args.local_root, root, allocate, forge_has=forge_has, node=node)
+        print(json.dumps({**receipt, **judged_beside_a_check(root, receipt["session"])}))
         return 0
     if args.verb == "stop-run":
-        print(json.dumps(stop_run(args.run, root, lambda name: stop(name, root, lifecycle_retire(root)))))
+        # Reclaim labels its request route. This describes the receipt's
+        # origin for consumers and grants no authority to stop the worker.
+        print(json.dumps(stop_run(args.run, root, lambda name: stop(name, root, lifecycle_retire(root)),
+                                  requested_via=args.requested_via)))
+        return 0
+    if args.verb == "seed":
+        print(json.dumps(seed_verb(args, root)))
         return 0
     if args.verb == "start":
         config = load_record(Path(__file__).resolve().parents[2] / "config.json")
         local_root = args.local_root
         if local_root is not None and (not local_root.is_absolute() or ".." in local_root.parts):
             raise ValueError("local source binding must be an absolute path without traversal")
-        launch(args.head, config, root, local_root, retire=lifecycle_retire(root))
+        launch_beside_checks(args.head, config, root, local_root)
         return 0
     if args.verb == "recover-start":
         print(json.dumps(asdict(recover_start(args.session, root, args.local_root))))
@@ -4655,6 +4934,21 @@ def run_verb(args, root):
     # only once follow() has carried the worker there, and a hand exec by
     # id runs on whatever the worker holds, puts included, so it names none.
     owner = run_owner(root, args.session)
+    worker_binding = binding if args.verb == "exec-auto" else None
+
+    def diagnose_volume(result, phase, record, *, reported_only=False):
+        enospc = worker_reports_enospc(result)
+        if reported_only and not enospc:
+            return
+        try:
+            read = bound_exec(worker_binding, session, volume_argv(), b"",
+                              lambda argv, data: kube(argv, data, timeout=30), observe, record)
+        except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            read = error
+        note = full_volume_note(read, enospc, phase)
+        if note:
+            print(note, file=sys.stderr)
+
     synced = None
     if args.verb == "exec-auto":
         local_root = Path(binding["local_root"])
@@ -4664,10 +4958,17 @@ def run_verb(args, root):
         # A commit since the last exec-auto is shipped before this one runs
         # (ceea10b8); a head that cannot be followed refuses, naming stop.
         # The held head is read under the session's lock (b831d89e B1).
+        sync_record = exec_recorder(root, args.session, run=owner, head=None, admitted_head=session.source_head)
+
+        def ship_worker_source(ship_argv, stdin):
+            result = bound_exec(binding, session, ship_argv, stdin, kube, observe, sync_record)
+            if result.returncode:
+                diagnose_volume(result, "source sync", sync_record, reported_only=True)
+            return result
+
         held, synced = follow(session, binding, current_head, root,
                               lambda git_args, stdin=None: local_git(local_root, git_args, git_record, stdin=stdin),
-                              lambda ship_argv, stdin: bound_exec(binding, session, ship_argv, stdin, kube, observe,
-                                  exec_recorder(root, args.session, run=owner, head=None, admitted_head=session.source_head)))
+                              ship_worker_source)
         if synced != held:
             print("dev-build: the worker followed this worktree from %s to %s through the put door; per-path receipts in %s"
                   % (held, synced, root / ("%s.sync-%s.json" % (args.session, held))), file=sys.stderr)
@@ -4694,7 +4995,7 @@ def run_verb(args, root):
     record = exec_recorder(root, args.session, run=owner, head=synced, admitted_head=session.source_head)
     try:
         result = bound_exec(
-            binding if args.verb == "exec-auto" else None, session, argv, caller_input(args.verb, getattr(args, "stdin", False), sys.stdin, getattr(args, "allow_empty", False)),
+            worker_binding, session, argv, caller_input(args.verb, getattr(args, "stdin", False), sys.stdin, getattr(args, "allow_empty", False)),
             kube, observe, exec_recorder(root, args.session, run=owner, head=synced,
                                          admitted_head=session.source_head, caller_argv=typed),
             group=args.verb in ("exec", "exec-auto"))
@@ -4714,18 +5015,10 @@ def run_verb(args, root):
             os.close(fd)
     sys.stdout.buffer.write(result.stdout)
     sys.stderr.buffer.write(result.stderr)
-    # Backlog b3ad4219: a worker volume sized to what a builder holds can be
-    # outgrown, so a failed execution is followed by one read of it, and a
-    # full one is named; the command's exit is passed through unchanged.
-    if result.returncode and args.verb in ("exec", "exec-auto"):
-        try:
-            read = bound_exec(binding if args.verb == "exec-auto" else None, session, volume_argv(), b"",
-                              kube, observe, record)
-        except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
-            read = error
-        note = full_volume_note(read)
-        if note:
-            print(note, file=sys.stderr)
+    # 29a970a3: preserve the output and exit. A failed command gets an
+    # observation; for source puts, only a reported ENOSPC prompts one.
+    if result.returncode and args.verb in ("exec", "exec-auto", "put"):
+        diagnose_volume(result, args.verb, record, reported_only=args.verb == "put")
     return result.returncode
 
 

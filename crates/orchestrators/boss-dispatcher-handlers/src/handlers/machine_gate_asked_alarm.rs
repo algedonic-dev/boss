@@ -1190,14 +1190,12 @@ mod tests {
         let stub = listing_stub::serve(vec![(ALARMS, listing(vec![alarm]))]).await;
         assert!(handler(&stub).invoke(&args(), &ctx()).await.is_err());
         assert_eq!(stub.read_count(WINDOW), 2, "still only one short retry");
-        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
-            .expect("urgent is a stored word");
         assert!(
             stub.sent()
                 .iter()
                 .any(|(method, body)| method == "PUT /api/jobs/al-1/priority"
-                    && body["priority"] == urgent),
-            "two distinct failed ticks must become urgent through the priority door: {:?}",
+                    && body["priority"] == "critical"),
+            "two distinct failed ticks must become critical through the priority door: {:?}",
             stub.sent()
         );
         assert!(

@@ -727,8 +727,8 @@ fn backlog_v14() -> WorkflowSpec {
 }
 
 /// backlog-item v2 as the live registry served it on 2026-09-28
-/// (`GET /api/workflows/backlog-item/versions/2`): no `prove-delivery`,
-/// and every branch read `triage` alone — so a `verify` route proved
+/// (`GET /api/workflows/backlog-item/versions/2`): no `prove-delivery` or
+/// `readmission`, and every branch read `triage` alone — so a `verify` route proved
 /// them all unsatisfiable the moment triage completed, and the engine
 /// SKIPPED them while `measure` was still to run. Only the predicates
 /// and the step set are v2's; the rest is the target's, so the move
@@ -763,7 +763,8 @@ fn backlog_v2() -> WorkflowSpec {
     ];
     let mut spec = backlog_v14();
     spec.version = 2;
-    spec.steps.retain(|s| s.title != "prove-delivery");
+    spec.steps
+        .retain(|s| s.title != "prove-delivery" && s.title != "readmission");
     for (slug, ready_when) in V2 {
         spec.steps
             .iter_mut()
@@ -846,6 +847,54 @@ async fn backlog_item_routed(app: &App, route: &str) -> String {
         .expect("retire v2");
     app.kinds.seed(backlog_v14()).expect("seed v14");
     id
+}
+
+#[tokio::test]
+async fn an_open_backlog_item_enters_admission_only_when_it_names_a_batch() {
+    for (batch, expected) in [(Some("first-ten"), "ready"), (None, "pending")] {
+        let app = app();
+        let id = backlog_item_routed(&app, "build").await;
+        let before = get_job(&app.router, &id).await;
+        let build = step_named(&before, "build");
+        assert_eq!(build["status"], "ready", "{before}");
+        if let Some(batch) = batch {
+            let (status, body) = send(
+                &app.router,
+                req(
+                    "PATCH",
+                    &format!("/api/jobs/{id}/metadata"),
+                    serde_json::json!({ "readmitted_in": batch }),
+                ),
+            )
+            .await;
+            assert!(status.is_success(), "{status}: {body}");
+        }
+
+        let (status, body) = convert(&app.router, &id, 14).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["converted"], true, "{body}");
+
+        let after = get_job(&app.router, &id).await;
+        let entry = step_named(&after, "readmission");
+        assert_eq!(entry["kind"], "at-station", "{entry}");
+        assert_eq!(entry["status"], expected, "{batch:?}: {entry}");
+        assert_eq!(
+            entry["metadata"]["station"], "f337ece7-8cb3-46b2-830b-14f9c0e079e9",
+            "{entry}"
+        );
+        let retained = step_named(&after, "build");
+        assert_eq!(retained["id"], build["id"], "{retained}");
+        assert_eq!(retained["status"], "ready", "{retained}");
+        let admissions = app
+            .jobs
+            .recorded_events()
+            .iter()
+            .filter(|event| {
+                event.kind == "step.ready.at-station" && event.payload["step_id"] == entry["id"]
+            })
+            .count();
+        assert_eq!(admissions, usize::from(batch.is_some()), "{batch:?}");
+    }
 }
 
 fn status_of(job: &serde_json::Value, slug: &str) -> String {
@@ -948,7 +997,13 @@ async fn a_backlog_item_at_measure_on_v2_converts_and_its_branches_are_re_derive
             .any(|c| c == "status"),
         "{build}"
     );
-    assert_eq!(repins[0]["inserted"][0]["step"], "prove-delivery");
+    let inserted: Vec<&str> = repins[0]["inserted"]
+        .as_array()
+        .expect("inserted steps")
+        .iter()
+        .map(|step| step["step"].as_str().expect("step slug"))
+        .collect();
+    assert_eq!(inserted, ["prove-delivery", "readmission"]);
     assert_eq!(
         repins[0]["unskipped"],
         serde_json::json!(BRANCHES),

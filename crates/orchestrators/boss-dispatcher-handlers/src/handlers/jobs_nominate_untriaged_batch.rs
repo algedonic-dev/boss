@@ -28,6 +28,9 @@
 //! is where the evidence header is written — this handler routes
 //! nothing and writes no triage.
 //!
+//! The authored timer is retired (efe5454e). Keep the handler available
+//! for the prior registry row during convergence and for delayed deliveries.
+//!
 //! WHY A TOP-UP AND NOT A BATCH PER TICK. A batch per firing to a seat
 //! that is not reading would nominate the whole backlog to one name in
 //! a day, which is the matchmaker's pile this crate retired (e1eaf72b)
@@ -662,63 +665,6 @@ mod tests {
             other => panic!("a refusal must stop the batch: {other:?}"),
         }
         assert_eq!(*tried.lock().unwrap(), vec!["a", "b"], "c is never tried");
-    }
-
-    /// The authored rule and this handler agree, read through the
-    /// registry's own parser: a clock rule, hourly, whose args are this
-    /// handler's declaration, naming the station the backlog-item
-    /// protocol names as its owner.
-    #[test]
-    fn the_authored_rule_declares_what_this_handler_reads() {
-        use boss_dispatcher::rules::{
-            expr::{Context, NoHelpers, eval},
-            registry::Registry,
-        };
-        let root = boss_testing::repo_root();
-        let src = std::fs::read_to_string(root.join(format!("infra/dispatcher/rules/{RULE}.toml")))
-            .expect("the rule file");
-        let registry = Registry::from_toml(&src).expect("the rule parses");
-        assert_eq!(registry.rules().len(), 1);
-        let rule = &registry.rules()[0];
-        assert_eq!(rule.name, RULE);
-        assert_eq!(rule.do_steps[0].handler, HANDLER);
-        assert!(rule.schedule().is_some(), "a clock rule, not a reaction");
-        let payload = json!({});
-        let values: Vec<(String, ArgValue)> = rule.do_steps[0]
-            .args
-            .iter()
-            .map(|(k, e)| {
-                let v = eval(
-                    e,
-                    &Context {
-                        payload: &payload,
-                        helpers: &NoHelpers,
-                    },
-                )
-                .expect("an arg evaluates");
-                (k.clone(), v)
-            })
-            .collect();
-        let d = declaration(&values).expect("the authored args are a declaration");
-        assert_eq!(d, declaration(&args(20, true)).expect("parses"));
-        let station = std::fs::read_to_string(
-            root.join(format!("infra/platform/stations/{}.toml", d.station)),
-        )
-        .expect("the station row");
-        let owner = boss_jobs::registry::seedable_platform_workflows()
-            .into_iter()
-            .find(|w| w.kind == ITEM_KIND)
-            .and_then(|w| {
-                w.metadata
-                    .get("owner")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .expect("the backlog-item protocol names its owner station");
-        assert!(
-            station.contains(&format!("id = \"{owner}\"")),
-            "the station whose seat triages is the one the protocol says owns the backlog"
-        );
     }
 
     /// The cascade graph draws what this handler writes: the same

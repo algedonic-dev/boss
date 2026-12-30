@@ -353,9 +353,9 @@ pub trait Settle {
 
 /// One robot, as the launcher must start it: `pull`, then `run` fed the
 /// brief `pull` printed, both in [`RobotCommand::environment`] and nothing
-/// else: the launcher clears its own environment first (`env_clear`), so
-/// no name the runner carries reaches a robot unless it is allowlisted
-/// (review 650f860c F3).
+/// else but the launcher's own mark of the start: the launcher clears its
+/// own environment first (`env_clear`), so no name the runner carries
+/// reaches a robot unless it is allowlisted (review 650f860c F3).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RobotCommand {
     pub attempt: u64,
@@ -435,6 +435,11 @@ pub trait Launch {
     /// receipt already shows it claimed nothing. An error is robots that
     /// could not be looked for at all.
     fn seen_running(&mut self, attempt: u64) -> Result<bool, String>;
+    /// Whether a start of any attempt is on record. Asked when the pool
+    /// has no journal: a new one counts attempts from the first again,
+    /// over the numbers those starts used (review 6f4c8d3b N3). No default
+    /// answer, because either one would be a guess.
+    fn holds_starts(&mut self) -> Result<bool, String>;
 }
 
 /// What one tick did. At most one robot starts per tick.
@@ -462,6 +467,9 @@ pub enum Tick {
         request: Uuid,
         age: TimeDelta,
         reason: String,
+        /// Whether a read failed, rather than answered that it is not
+        /// settled yet.
+        unread: bool,
     },
     /// The last pull claimed nothing and could be asked again `overdue`
     /// ago, but its robot is seen running. No claim counts that robot's
@@ -514,6 +522,10 @@ pub enum Tick {
     },
     Blocked(Block),
     StoreUnread(StoreError),
+    /// The pool has no journal, yet the launcher's record holds starts, so
+    /// the journal was lost. Nothing is reserved until a person restores
+    /// the journal that belongs to those starts.
+    JournalLost,
     /// Another writer moved the journal; nothing was started.
     Raced,
     /// The reservation stands committed but the robot did not start. It
@@ -526,6 +538,43 @@ pub enum Tick {
         request: Uuid,
         error: String,
     },
+}
+
+impl Tick {
+    /// Whether this pass stopped on a read that failed, which is what
+    /// lengthens the wait before the next
+    /// ([`crate::build_pool_pause::Pause`]). Every tick is named, so a new
+    /// one has to say.
+    pub fn read_failed(&self) -> bool {
+        match self {
+            Self::StoreUnread(_)
+            | Self::RobotsUnread(_)
+            | Self::ReservationUnread
+            | Self::Held(Hold::AccountUnread | Hold::FeedUnread) => true,
+            Self::Unsettled { unread, .. } => *unread,
+            Self::Held(
+                Hold::WrongAccount
+                | Hold::AccountResting { .. }
+                | Hold::AccountOff
+                | Hold::AccountFull
+                | Hold::FeedFull
+                | Hold::Empty { .. }
+                | Hold::PriorPullUnread { .. }
+                | Hold::PriorPullRefused { .. },
+            )
+            | Self::Started { .. }
+            | Self::Settled { .. }
+            | Self::StillRunning { .. }
+            | Self::Resent { .. }
+            | Self::Limited { .. }
+            | Self::LimitUnread { .. }
+            | Self::Resting { .. }
+            | Self::Blocked(_)
+            | Self::JournalLost
+            | Self::Raced
+            | Self::LaunchFailed { .. } => false,
+        }
+    }
 }
 
 /// Why no runner was made for a pool.
@@ -621,6 +670,15 @@ impl Runner {
             Ok(saved) => saved,
             Err(error) => return Tick::StoreUnread(error),
         };
+        // A journal is committed before its first robot starts, so starts
+        // with no journal are a journal that was lost.
+        if saved.is_none() {
+            match launch.holds_starts() {
+                Ok(false) => {}
+                Ok(true) => return Tick::JournalLost,
+                Err(why) => return Tick::RobotsUnread(why),
+            }
+        }
         let journal = saved.clone().unwrap_or_else(|| PullJournal::new(identity));
 
         if let (Some(request), Some(reserved_at)) =
@@ -628,12 +686,14 @@ impl Runner {
         {
             let attempt = journal.attempt();
             let age = observe.now() - reserved_at;
-            let unsettled = |reason| Tick::Unsettled {
+            let stands = |reason, unread| Tick::Unsettled {
                 attempt,
                 request,
                 age,
                 reason,
+                unread,
             };
+            let unsettled = |reason| stands(reason, false);
             // A served pass begins before the tick. Keep the first observation
             // so a later pass can clear the reservation (review 2c95c371 F1).
             // A later start or an inconclusive read invalidates that floor.
@@ -668,7 +728,7 @@ impl Runner {
                 }
                 Answer::Receipt(receipt) => receipt,
                 Answer::AwaitingEnd => return awaiting_end(),
-                Answer::Unread(why) => return unsettled(why),
+                Answer::Unread(why) => return stands(why, true),
                 Answer::NoSelection | Answer::ClaimStillHeld => {
                     if launch.running(attempt) {
                         return unsettled("the pull's robot may still be running".into());
@@ -689,7 +749,7 @@ impl Runner {
                                 "the station's resend interval must be positive".into(),
                             );
                         }
-                        Err(why) => return unsettled(why),
+                        Err(why) => return stands(why, true),
                     };
                     let now = observe.now();
                     let Some(retry_at) = journal

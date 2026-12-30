@@ -485,6 +485,14 @@ pub(crate) fn parked_ready(job: &Value) -> bool {
     if boss_jobs::car_fold::unproven_carriage(job).is_some() {
         return false;
     }
+    // A CAR MARKED FOR THE LINE BOARDS ONCE THE DOCK HAS ADMITTED IT
+    // (review 77e4fc21 F2): its green at the Testing station opens `review`
+    // before the line has brought it here. The station row has no clause
+    // for this, so its count includes such a car until its duties are
+    // done; the boarding walk says why it left one.
+    if boss_jobs::testing_frame::waits_on_dock(job).is_some() {
+        return false;
+    }
     // A declared Release step requires a completed Review and a release
     // that stands at the gated head (design e35dc601 Q3). The dock also
     // checks the fork head before including the car in the consist.
@@ -813,6 +821,11 @@ mod dock_pin {
     /// conductor. This difference stays only for a carrier whose head moved
     /// by some other write, which no door makes: `regate_patch` is private
     /// to core, so a re-gate is built only through `car::regate`.
+    ///
+    /// A FOURTH, REACHABLE (review 77e4fc21 F2, backlog 4d416279): a car
+    /// marked for Engineering's line, whose green opened `review` before the
+    /// loading dock admitted it (`testing_frame::waits_on_dock`). The row
+    /// counts it until then; the boarding walk logs why it left it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_differences_that_remain_are_unreachable() {
         let db = boss_testing::TestDb::new().await;
@@ -842,6 +855,18 @@ mod dock_pin {
         assert!(
             spec.predicate.matches(&blank, &steps),
             "documented difference: `metadata_present` means non-null, not non-blank"
+        );
+
+        let (mut marked, mut steps) = car("feat/k", StepStatus::Ready, serde_json::json!({}), None);
+        marked.metadata["station_line"] = serde_json::json!("true");
+        let mut line = Step::new(marked.id, "at-station", "line", 1);
+        line.spec_slug = Some("line".to_string());
+        line.status = StepStatus::Active;
+        steps.push(line);
+        assert!(!parked_ready(&as_api_json(&marked, &steps)));
+        assert!(
+            spec.predicate.matches(&marked, &steps),
+            "documented difference: the row cannot read a station's intake"
         );
 
         let (mut moved, steps) = car(
@@ -1504,6 +1529,34 @@ mod tests {
         carrier["metadata"]["regate_receipt"] =
             json!({"head": "2222222222222222222222222222222222222222"});
         assert!(!parked_ready(&carrier), "a replaced head does not board");
+    }
+
+    /// REVIEW 77e4fc21 F2: a marked car whose green has opened `review`
+    /// boards only once the loading dock has admitted it; a car without
+    /// the mark boards from `review` as it always did.
+    #[test]
+    fn a_car_marked_for_the_line_boards_once_the_dock_admits_it() {
+        let mut car = ready_car();
+        let steps = car["steps"].as_array_mut().unwrap();
+        steps.push(json!({"spec_slug": "line", "status": "active", "sort_order": 4}));
+        steps.push(
+            json!({"spec_slug": "consider-bundle", "status": "skipped", "sort_order": 19,
+            "metadata": {"at": "22b829b6-30d0-42b4-acf4-85617326aa89"}}),
+        );
+        steps.push(
+            json!({"spec_slug": "record-return", "status": "ready", "sort_order": 20,
+            "metadata": {"at": "22b829b6-30d0-42b4-acf4-85617326aa89"}}),
+        );
+        assert!(parked_ready(&car), "unmarked");
+        car["metadata"]["station_line"] = json!("true");
+        assert!(!parked_ready(&car), "its dock duties are open");
+        car["steps"][3]["status"] = json!("completed");
+        car["steps"][3]["metadata"]["disposition"] = json!("return");
+        assert!(!parked_ready(&car), "the dock turned it away");
+        car["steps"][3]["metadata"]["disposition"] = json!("admit");
+        assert!(!parked_ready(&car), "an earlier duty had stopped it");
+        car["steps"][2]["status"] = json!("completed");
+        assert!(parked_ready(&car), "the dock admitted it");
     }
 
     #[test]

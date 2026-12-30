@@ -175,7 +175,12 @@ async fn assignments_expose_only_the_current_blocker_label() {
             "cleared",
             json!({"waiting_on": "", "waiting_on_step": "merged"}),
         ),
+        ("deferred", json!({})),
     ] {
+        let priority = match title {
+            "deferred" => Priority::Standard,
+            _ => Priority::Urgent,
+        };
         let job = Job {
             status: JobStatus::Open,
             metadata,
@@ -184,11 +189,23 @@ async fn assignments_expose_only_the_current_blocker_label() {
                 Subject::new("custom", "blocks"),
                 title,
                 AGENT,
-                Priority::Urgent,
+                priority,
                 NaiveDate::from_ymd_opt(2026, 11, 29).unwrap(),
             )
         };
         jobs.create_job(&job).await.unwrap();
+        if title == "deferred" {
+            // No ordinary write may make a deferral, so this is its door.
+            let (by, at) = ("automation:test", "2026-11-29T00:00:00Z");
+            let why = "not projected";
+            let patch = boss_jobs::block::defer_patch("2027-01-05", why, by, None, by, at);
+            let key = uuid::Uuid::new_v4();
+            let command = boss_jobs::block::guarded_deferral(&job.metadata, patch, key);
+            let stamp = EventStamp::new("jobs", boss_core::actor::ActorId::automation("test"));
+            jobs.conditional_job_metadata_at(&job.id, &command, None, &stamp)
+                .await
+                .unwrap();
+        }
         let mut step = Step::new(job.id, "task", "Build", 0).with_assignee(AGENT);
         step.status = StepStatus::Ready;
         jobs.add_step(&step).await.unwrap();
@@ -202,6 +219,8 @@ async fn assignments_expose_only_the_current_blocker_label() {
     assert_eq!(row("step")["blocked_on"], "12345678:merged");
     assert_eq!(row("packet")["blocked_on"], "87654321");
     assert!(row("cleared").get("blocked_on").is_none());
+    assert_eq!(row("deferred")["deferred"], "deferred until 2027-01-05");
+    assert!(row("packet").get("deferred").is_none());
     assert_eq!(row("step")["step"]["status"], "ready");
     assert!(!body.to_string().contains("not projected"));
 }

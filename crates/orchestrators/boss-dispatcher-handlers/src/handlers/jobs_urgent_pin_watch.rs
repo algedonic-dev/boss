@@ -665,7 +665,7 @@ impl Handler for JobsUrgentPinWatch {
             "title": "URGENT PINNED: urgent work stands ready, on an agent or unowned, past its bound with no run",
             "subject": {"subject_kind": "custom", "id": c.station},
             "owner_id": owner_for_filing(self.owner.as_ref(), rule).await,
-            "priority": "urgent",
+            "priority": "critical",
             "status": "open",
             "tags": [],
             "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -1132,7 +1132,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].0, "POST /api/jobs");
         let filed = &sent[0].1;
-        assert_eq!(filed["priority"], "urgent");
+        assert_eq!(filed["priority"], "critical");
         assert_eq!(filed["metadata"][STATION_KEY], "algedonic");
         assert_eq!(filed["metadata"]["pinned"], 1);
         assert_eq!(filed["metadata"]["input_channel"], "telemetry/monitoring");

@@ -451,6 +451,8 @@ fn self_contained_generation(case: &mut Case) {
         "infra/cluster/undeclared-objects.sh",
         "infra/dev/dev-declaration.py",
         "infra/dev/dev-build.py",
+        "infra/dev/dev-seed.py",
+        "infra/consist-worker/declaration.py",
         "infra/forge/isolation-fixture-declaration.py",
         "infra/forge/isolation-fixture.py",
     ] {
@@ -618,7 +620,11 @@ fn root_generation_dry_run_can_run_twice_without_polluting_it() {
     println!("first generation run: {first:?}\nsecond generation run: {second:?}");
     assert_eq!(first.0, 0, "first generation run: {}", first.1);
     assert_eq!(second.0, 0, "second generation run: {}", second.1);
-    for directory in ["infra/dev/__pycache__", "infra/forge/__pycache__"] {
+    for directory in [
+        "infra/dev/__pycache__",
+        "infra/consist-worker/__pycache__",
+        "infra/forge/__pycache__",
+    ] {
         assert!(
             !case.tree.join(directory).exists(),
             "reader wrote {directory}"

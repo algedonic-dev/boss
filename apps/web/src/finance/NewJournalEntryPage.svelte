@@ -131,7 +131,7 @@
   }
 </script>
 
-<div class="theme-exec" style="padding:0 32px 32px">
+<div class="theme-exec">
   <Breadcrumb to={href('/finance')}>
     ← Finance
   </Breadcrumb>

@@ -18,7 +18,7 @@
 # IT EXTENDS THE DEFAULT ADMISSION PROTOCOL (design 187ab077 D1 and D4,
 # backlog 631e65d8): the first five steps are the default's duties, by
 # the default's own titles, kinds, fields and order
-# (infra/platform/station-protocols/default-station-admission.toml), and
+# (infra/platform/workflows/default-station-admission.toml), and
 # this station's own steps follow. A duty that stops the item skips the
 # duties after it, `record-return` records the decision, and the item
 # leaves `refused` with its reason, so a parent still routes four

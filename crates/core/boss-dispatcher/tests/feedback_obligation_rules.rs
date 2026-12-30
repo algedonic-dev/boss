@@ -123,7 +123,7 @@ async fn a_merged_car_fires_the_completion_with_its_edge_and_branches() {
     );
     assert_eq!(
         arg_of(m, "jobs.complete_linked_step", "steps"),
-        "investigate,design-review,build"
+        "investigate,design-review,build,rebuild"
     );
 
     // v2 (migration 150): the rule carries the completed step kind's
@@ -401,6 +401,24 @@ async fn every_branch_the_rule_names_is_a_live_non_terminal_feedback_branch() {
         .filter(|s| !s.is_empty())
         .collect();
     assert!(!listed.is_empty(), "the rule names no branches at all");
+
+    // The rule serves `backlog-item` too, and that protocol has one step
+    // of its own a merged car completes (design 236e5c94): `rebuild`,
+    // opened by a reading that was not met. Judged on its own row, then
+    // set aside: what is left is what `user-feedback` answers for.
+    let item = seedable_platform_workflows()
+        .into_iter()
+        .find(|w| w.kind == "backlog-item")
+        .expect("backlog-item is a shipped platform Workflow");
+    let (item_only, listed): (Vec<String>, Vec<String>) =
+        listed.into_iter().partition(|s| s == "rebuild");
+    assert_eq!(item_only, ["rebuild"], "the rule completes a rebuild");
+    assert!(
+        item.steps
+            .iter()
+            .any(|s| s.title == "rebuild" && s.terminal.is_none()),
+        "`rebuild` is a step of backlog-item a car can complete"
+    );
 
     // Every branch a disposition opens, from the shipped Workflow.
     let all_branches: Vec<(String, bool)> = [

@@ -91,6 +91,11 @@ fn caller(id: &str) -> String {
 
 /// `marks`: `verdict` (work) → `green` (an outcome marker waiting on it).
 fn app() -> (axum::Router, Arc<InMemoryJobs>) {
+    app_updating(Scope::All)
+}
+
+/// The same, for a caller whose updates reach `update`.
+fn app_updating(update: Scope) -> (axum::Router, Arc<InMemoryJobs>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     let mut spec = WorkflowSpec::platform_seed(
         "marks",
@@ -118,14 +123,9 @@ fn app() -> (axum::Router, Arc<InMemoryJobs>) {
                 "platform-admin",
                 Action::Update,
                 Resource::job(),
-                Scope::All,
+                update.clone(),
             )
-            .allow(
-                "platform-admin",
-                Action::Update,
-                Resource::step(),
-                Scope::All,
-            )
+            .allow("platform-admin", Action::Update, Resource::step(), update)
             .build(),
     );
     let bus = RecordingEventBus::new();
@@ -370,5 +370,96 @@ async fn the_audit_names_a_ready_marker_and_writes_nothing() {
         jobs.get_step(&green.id).await.unwrap().unwrap().status,
         StepStatus::Ready,
         "an audit never writes"
+    );
+}
+
+/// A PACKET THAT OWES NOTHING IS READ WITH ITS PAGE (backlog 12faf9dc).
+/// Each was read alone, two or three statements a packet, so a pass grew
+/// with the backlog. One that owes a move is still read alone, before
+/// anything is written.
+#[tokio::test]
+async fn only_a_packet_that_owes_something_is_read_alone() {
+    let (app, jobs) = app();
+    let mut settled = Vec::new();
+    for _ in 0..12 {
+        settled.push(open_job(&app).await);
+    }
+    let owing = open_job(&app).await;
+    record_verdict(&app, &jobs, &owing).await;
+    let reads = |id: &JobId| (jobs.job_reads(id), jobs.steps_reads_alone(id));
+    let before: Vec<_> = settled.iter().map(reads).collect();
+    let owing_before = reads(&owing);
+
+    let report = sweep(&app).await;
+
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["jobs_scanned"], 13, "{report}");
+    let after: Vec<_> = settled.iter().map(reads).collect();
+    assert_eq!(after, before, "a settled packet was read alone");
+    let owing_after = reads(&owing);
+    assert!(owing_after.0 > owing_before.0 && owing_after.1 > owing_before.1);
+    let green = step_titled(&jobs, &owing, "green").await;
+    assert_eq!(green.status, StepStatus::Completed);
+}
+
+/// ONE UNREADABLE PACKET STOPS ONLY ITSELF. It fails its page's read, so
+/// the page is read packet by packet: the pass is not clean, it names that
+/// packet, and what another one owed is still made.
+#[tokio::test]
+async fn a_page_that_cannot_be_read_is_read_packet_by_packet() {
+    let (app, jobs) = app();
+    let unreadable = open_job(&app).await;
+    let owing = open_job(&app).await;
+    record_verdict(&app, &jobs, &owing).await;
+    jobs.fail_steps_read(&unreadable);
+
+    let (status, body) = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/jobs/readiness")
+            .header("x-boss-user", caller(SWEEP))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert!(
+        errors[0]
+            .as_str()
+            .unwrap()
+            .contains(&unreadable.to_string()),
+        "{report}"
+    );
+    let green = step_titled(&jobs, &owing, "green").await;
+    assert_eq!(green.status, StepStatus::Completed);
+}
+
+/// A PASS THAT MAY NOT WRITE A PACKET SAYS SO, settled or not: a page
+/// read together does not hide the ones out of its caller's reach.
+#[tokio::test]
+async fn a_settled_packet_outside_the_callers_reach_still_fails_the_pass() {
+    let (app, _jobs) = app_updating(Scope::Self_);
+    let out_of_reach = open_job(&app).await;
+    let (status, body) = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/jobs/readiness")
+            .header("x-boss-user", caller(SWEEP))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.contains(&format!(
+            "{out_of_reach}: packet is outside repair authority"
+        )),
+        "{body}"
     );
 }

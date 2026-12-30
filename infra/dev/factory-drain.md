@@ -96,7 +96,19 @@ packets, read and written through the jobs API.
    three review runs started a worker admission or a baseline test and
    ended the turn; the next turn's `write_stdin` answered `Unknown
    process id`, and each admission had stopped within seconds of its
-   turn's end. So a worker-bound command — `boss dispatch <run>
+   turn's end. A background command also holds the turn open: `claude
+   -p` does not exit while one you started still runs. Measured
+   2026-12-30 (backlog 6ef50d69): a turn whose last message came at
+   04:00Z was kept by three `boss gate --wait` commands until the
+   loop's limit killed it at 04:13Z, and that kill raised the urgent
+   seat alarm. So launch a gate without `--wait`, which only observes
+   (the resident supervisor launches the gate and the server files its
+   car). Before your last message, stop by its own task id each command
+   of yours that only observes, such as a gate watch, a poll or a log
+   tail, once the record holds what it was waiting for or names who
+   follows it. Stop nothing that does the work: a worker-bound command,
+   or a gate launch that has not yet printed its accepted submission,
+   is waited for. So a worker-bound command — `boss dispatch <run>
    --started --local-root`, a `dev-build exec` or `exec-auto` check, a
    baseline or candidate test, `infra/gate.sh --lint` — runs to its
    final answer inside the turn that started it, waited on in the

@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::car_release::BUILDING_SLUG;
 use crate::flow_resources::{Claim, TOKEN_KEY};
-use crate::port::JobsError;
+use crate::port::{JobScope, JobsError};
 use crate::registry::WorkflowSpec;
 use crate::resources::RUN_PROFILE_KEY;
 use crate::stations::StationSpec;
@@ -459,6 +459,112 @@ pub(crate) fn claim_constraints<'a>(
     })
 }
 
+/// A known stop for even a fresh urgent builder. The predicate members
+/// give a minimum depth. Address membership can only add to it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConfirmedPullStop {
+    feed: String,
+    minimum_count: usize,
+    limit: i32,
+    urgent_pass_held_by: JobId,
+}
+
+/// A new dispatch pins the active run protocol. The narrow native read
+/// follows its building step's explicit address and requires a whole
+/// population. Unaddressed runs and feeds requiring step metadata keep
+/// the strict urgent-first judgment (backlog 2aa092a6).
+pub(crate) fn native_pull_constraints<'a>(
+    scope: &JobScope,
+    stations: &'a [StationSpec],
+    active: &BTreeMap<String, WorkflowSpec>,
+) -> impl Iterator<Item = &'a StationSpec> {
+    let address = (|| {
+        if *scope != JobScope::All {
+            return None;
+        }
+        let building = active
+            .get(crate::agent_budget::RUN_KIND)?
+            .steps
+            .iter()
+            .find(|step| step.title == BUILDING_SLUG)?;
+        let address = building
+            .metadata_defaults
+            .get(crate::station_tree::AT_KEY)?
+            .as_str()?;
+        stations
+            .iter()
+            .find(|row| row.id.as_deref() == Some(address))
+            .filter(|row| !crate::station_projection::in_derived_namespace(&row.name))
+            .map(|_| address)
+    })();
+    claim_constraints(stations, address)
+        .filter(|row| row.predicate.step.is_none() && !row.predicate.binds_self())
+}
+
+/// Reuse the native pull's open jobs. It leaves most non-ready step
+/// metadata in PostgreSQL, so those steps cannot establish address
+/// membership here. A job-only predicate match already establishes
+/// membership in both the served queue and the builder's admission read.
+/// Require the tree and pins the complete depth would need, and apply the
+/// same main/train exclusion and urgent-pass judge as the claim door.
+pub(crate) fn confirmed_pull_stop<'a>(
+    constraints: impl IntoIterator<Item = &'a StationSpec>,
+    stations: &[StationSpec],
+    protocols: &[WorkflowSpec],
+    packets: &[impl std::borrow::Borrow<crate::selection_population::Packet>],
+    runs: &[OpenFeedRun],
+) -> Option<ConfirmedPullStop> {
+    let builders = builder_runs(runs, stations).ok()?;
+    let pins: BTreeSet<_> = protocols
+        .iter()
+        .map(|row| (row.kind.as_str(), row.version))
+        .collect();
+    for row in constraints {
+        let Some(limit) = row.feed_limit else {
+            continue;
+        };
+        let Some(holder) = pass_held_by(runs, &row.name) else {
+            continue;
+        };
+        let jobs = packets.iter().map(|packet| &packet.borrow().0);
+        let members = jobs.clone().filter(|job| row.predicate.matches(job, &[]));
+        let building = builders
+            .iter()
+            .filter(|run| {
+                stations
+                    .iter()
+                    .any(|source| source.name == run.station && source.feeds.contains(&row.name))
+            })
+            .count();
+        let minimum_count = building + measure_depth(members).counted;
+        if judge_feed_claim(
+            Some(minimum_count),
+            limit,
+            FeedingClaim::UrgentBuild {
+                pass_outstanding: Some(true),
+            },
+        ) != ClaimFeedVerdict::Full
+        {
+            continue;
+        }
+        if row.id.is_some()
+            && (crate::station_tree::subtree(stations, &[], &row.name).is_err()
+                || jobs
+                    .filter(|job| !row.predicate.matches(job, &[]))
+                    .any(|job| !pins.contains(&(job.kind.as_str(), job.workflow_version))))
+        {
+            continue;
+        }
+        return Some(ConfirmedPullStop {
+            feed: row.name.clone(),
+            minimum_count,
+            limit,
+            urgent_pass_held_by: holder.id,
+        });
+    }
+    None
+}
+
 #[derive(Default)]
 pub(crate) struct FeedWorkflows {
     pub active: BTreeMap<String, WorkflowSpec>,
@@ -627,6 +733,7 @@ pub(crate) fn admit_claim(
 ) -> Result<Option<serde_json::Value>, JobsError> {
     let mut passed = Vec::new();
     let counted = builder_runs(runs, stations);
+    let places = crate::station_tree::ClaimPlaces::of(stations);
     for constraint in constraints {
         let counted = counted
             .as_ref()
@@ -658,8 +765,8 @@ pub(crate) fn admit_claim(
                             format!("packet {} has no readable pinned workflow", job.id),
                         )
                     })?;
-                if crate::station_queue::matches_addresses(&inside, stations, protocol, job, &steps)
-                {
+                let claimed = || places.claimed(stations, protocol, job, &steps).into();
+                if crate::station_queue::matches_addresses(&inside, protocol, &steps, claimed) {
                     members.push(job);
                 }
             }
@@ -1622,7 +1729,7 @@ mod tests {
         );
         assert!(matches!(admitted, Ok(None)), "{admitted:?}");
         assert_eq!(
-            crate::urgent_first::stopped_by_the_feed(FEEDING_PROFILE, [("gates", &r)]),
+            crate::urgent_first::stopped_by_the_feed(FEEDING_PROFILE, false, [("gates", &r)]),
             crate::urgent_first::AtTheFeed::Starts
         );
     }

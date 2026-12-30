@@ -756,6 +756,12 @@ fn stamp(packet: &mut serde_json::Value, who: &str, assurance: &str) {
 /// A publish-a-protocol packet as the jobs API serves it, signed by
 /// David with a passkey over exactly this kind's file at live v1.
 fn signed_packet(c: &Case) -> serde_json::Value {
+    let path = format!("infra/platform/workflows/{KIND}.toml");
+    signed_packet_over(c, &kind_file_sha(c), &path)
+}
+
+/// The same packet, signed over `sha` at `path`.
+fn signed_packet_over(c: &Case, sha: &str, path: &str) -> serde_json::Value {
     let mut p = serde_json::json!({
         "id": PACKET, "kind": "publish-a-protocol", "status": "open",
         "metadata": {"protocol_kind": KIND},
@@ -767,8 +773,8 @@ fn signed_packet(c: &Case) -> serde_json::Value {
              "metadata": {
                  "human_only": true, "authority_role": "platform-admin", "decision": "approved",
                  "protocol_kind": KIND,
-                 "spec_path": format!("infra/platform/workflows/{KIND}.toml"),
-                 "spec_sha256": kind_file_sha(c), "live_version": "1", "tree_sha": c.rev2,
+                 "spec_path": path,
+                 "spec_sha256": sha, "live_version": "1", "tree_sha": c.rev2,
                  "dry_run": "boss workflow: maintenance-widget lints clean (4 steps)",
                  "diff": "description: the tree adds a sentence; steps: the tree adds `failed`",
              }},
@@ -845,6 +851,87 @@ fn a_held_kind_is_published_through_the_packet_its_owner_signed() {
         "the signed publish",
     );
     assert_eq!(c.publishes().len(), 1, "{:?}", c.boss_calls());
+}
+
+/// A TENANT'S protocol (backlog 6c9e0a57): the platform tree has no file
+/// for the kind, so the row's text rides on the packet, as a pool's does.
+/// It is published only when the owner signed exactly those bytes over
+/// this live version; every other way of carrying a row is refused with
+/// nothing linted and nothing published.
+#[test]
+fn a_tenants_row_is_published_from_the_packet_its_owner_signed() {
+    if !ready() {
+        return;
+    }
+    let c = Case::new("tenant-carried");
+    let kind_file = c.repo.join(format!("infra/platform/workflows/{KIND}.toml"));
+    let row = std::fs::read_to_string(&kind_file).unwrap();
+    let sha = kind_file_sha(&c);
+    std::fs::remove_file(&kind_file).unwrap();
+    // The packet `boss workflow request` files, signed.
+    let carried = |text: &str| {
+        let mut p = signed_packet_over(&c, &sha, "seeds/workflows.toml");
+        p["metadata"] = serde_json::json!({
+            "registry": "workflow", "row_name": KIND, "protocol_kind": KIND,
+            "spec_path": "seeds/workflows.toml", "row_toml": text,
+        });
+        p
+    };
+    let request = request_naming(Some(PACKET));
+
+    // Bytes the passkey did not sign.
+    let env = plant_jobs(&c, Some(&request), &carried(&format!("{row}\n# later\n")));
+    let (rc, out) = c.run_env(&[KIND], &env);
+    assert_eq!(rc, 9, "{out}");
+    assert!(
+        out.contains("these are not the bytes that were signed"),
+        "{out}"
+    );
+    // A packet that carries the right bytes and no signature.
+    let mut unsigned = carried(&row);
+    unsigned["steps"][0]["sign_offs"] = serde_json::json!([]);
+    let env = plant_jobs(&c, Some(&request), &unsigned);
+    let (rc, out) = c.run_env(&[KIND], &env);
+    assert_eq!(rc, 9, "{out}");
+    // A signature over an older live version.
+    let mut stale = carried(&row);
+    stale["steps"][0]["metadata"]["live_version"] = serde_json::json!("0");
+    stamp(&mut stale, "emp-david", "presence");
+    let env = plant_jobs(&c, Some(&request), &stale);
+    let (rc, out) = c.run_env(&[KIND], &env);
+    assert_eq!(rc, 9, "{out}");
+    assert!(out.contains("signed a diff against live v0"), "{out}");
+    // A packet that carries no row: the tree's own refusal stands, and
+    // the other modes never read a packet for one.
+    let mut bare = carried(&row);
+    bare["metadata"]["row_toml"] = serde_json::json!("");
+    let env = plant_jobs(&c, Some(&request), &bare);
+    assert_eq!(c.run_env(&[KIND], &env).0, 3);
+    let env = plant_jobs(&c, Some(&request), &carried(&row));
+    assert_eq!(c.run_env(&[KIND, "--force-tree"], &env).0, 3);
+    assert_eq!(c.run_env(&[KIND, "--check"], &env).0, 3);
+    assert!(c.boss_calls().is_empty(), "{:?}", c.boss_calls());
+
+    passkey(&c, 1, Some("step approve declares presence"));
+    let (rc, out) = c.run_env(&[KIND], &env);
+    assert_eq!(rc, 0, "{out}");
+    contains_all(
+        &out,
+        &[
+            "the row is the tenant's, carried by publish-a-protocol",
+            "signed by emp-david",
+            "v1 -> v2 live",
+        ],
+        "the tenant's publish",
+    );
+    let publishes = c.publishes();
+    assert_eq!(publishes.len(), 1, "{:?}", c.boss_calls());
+    assert!(
+        publishes[0].contains(&format!(
+            "--approval {PACKET} --signed-path seeds/workflows.toml"
+        )),
+        "the signature goes on to the server: {publishes:?}"
+    );
 }
 
 /// Every way a packet can fail to be a signature of THIS publish

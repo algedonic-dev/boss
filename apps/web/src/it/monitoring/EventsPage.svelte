@@ -449,7 +449,7 @@
   }
 </script>
 
-<div class="events">
+<div class="theme-exec">
   <PageHeader
     eyebrow="IT · Event stream"
     title="Audit Log"

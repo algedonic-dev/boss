@@ -176,6 +176,54 @@ async fn assignment_rows_carry_the_sim_facts() {
     );
 }
 
+/// The deferral a row says (backlog f1e06d91) is read off the JOIN's own
+/// SELECT list, on both of its queries.
+#[tokio::test(flavor = "multi_thread")]
+async fn assignment_rows_say_a_backlog_items_deferral() {
+    let db = TestDb::new().await;
+    let repo = boss_jobs::PgJobs::new(db.pool.clone());
+    let at = "2026-11-29T00:00:00Z";
+
+    let item = |id| Job {
+        kind: "backlog-item".into(),
+        metadata: serde_json::json!({}),
+        ..job(id, Partition::Real)
+    };
+    let deferred = item("00000000-0000-0000-0000-00000000d001");
+    let free = item("00000000-0000-0000-0000-00000000d002");
+    for j in [&deferred, &free] {
+        repo.create_job(j).await.unwrap();
+        let mut s = Step::new(j.id, "task", "Build", 0).with_assignee("emp-1");
+        s.status = StepStatus::Ready;
+        repo.add_step(&s).await.unwrap();
+    }
+    // The record as its door leaves it; ordinary writers may not make one.
+    let record = boss_jobs::block::defer_patch("2027-01-05", "why", "a", None, "a", at);
+    sqlx::query("UPDATE jobs SET metadata = metadata || $1 WHERE id = $2")
+        .bind(&record)
+        .bind(deferred.id.inner().as_uuid())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let mine = repo.list_assignments(Some("emp-1"), &[], 100).await;
+    let bulk = repo.list_assigned_workable(100).await;
+    for rows in [mine.unwrap(), bulk.unwrap()] {
+        let said = |id| {
+            rows.iter()
+                .find(|r| r.job_id == id)
+                .unwrap()
+                .deferred
+                .clone()
+        };
+        assert_eq!(
+            said(deferred.id).as_deref(),
+            Some("deferred until 2027-01-05")
+        );
+        assert_eq!(said(free.id), None);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn assignment_rows_carry_the_cars_red_train_count() {
     // A builder's own struck car was invisible on their My Day

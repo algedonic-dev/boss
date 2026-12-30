@@ -30,6 +30,7 @@ pub(super) enum ReadFailure {
     BlobBytesExceeded,
     NonRegularFile,
     DeclarationNotUtf8,
+    StagedDeclaration,
     InvalidDeclaration(AuthoredWorkflowScopeError),
 }
 
@@ -45,17 +46,22 @@ impl ReadFailure {
             Self::BlobBytesExceeded => "declaration-blob-bytes-exceeded",
             Self::NonRegularFile => "declaration-not-regular-file",
             Self::DeclarationNotUtf8 => "declaration-not-utf8",
+            Self::StagedDeclaration => "declaration-staged",
             Self::InvalidDeclaration(AuthoredWorkflowScopeError::KindMismatch(_)) => {
                 "declaration-kind-mismatch"
             }
             Self::InvalidDeclaration(AuthoredWorkflowScopeError::InvalidOwner(_)) => {
                 "declaration-owner-invalid"
             }
-            Self::InvalidDeclaration(
-                AuthoredWorkflowScopeError::InvalidPath(_)
-                | AuthoredWorkflowScopeError::NoChange
-                | AuthoredWorkflowScopeError::InvalidDeclaration(_),
-            ) => "declaration-invalid",
+            Self::InvalidDeclaration(AuthoredWorkflowScopeError::InvalidPath(_)) => {
+                "declaration-path-invalid"
+            }
+            Self::InvalidDeclaration(AuthoredWorkflowScopeError::NoChange) => {
+                "declaration-unchanged"
+            }
+            Self::InvalidDeclaration(AuthoredWorkflowScopeError::InvalidDeclaration(_)) => {
+                "declaration-invalid"
+            }
         }
     }
 }
@@ -165,9 +171,21 @@ fn read_blob(repo: &Path, mode: &str, oid: &str) -> Result<Option<String>, ReadF
         .map_err(|_| ReadFailure::DeclarationNotUtf8)
 }
 
+/// The path a row under `staged/` takes once it is published. A staged
+/// row waits for that act, so it declares no live protocol yet.
+fn published_path(path: &str) -> Option<String> {
+    path.strip_prefix(DIR)?
+        .strip_prefix("/staged/")
+        .map(|name| format!("{DIR}/{name}"))
+}
+
 /// The diff encodes absence with its zero mode and object ID. A Git error,
 /// invalid source, or a non-regular file leaves the entire scope unknown.
 /// Move detection is disabled so the old path and new path are both read.
+/// A row added or changed under `staged/` is read by the same rules and
+/// then leaves the scope unknown as staged, not as invalid (backlog
+/// ba3ed82d). A row that only leaves `staged/` changes no live protocol,
+/// so publishing one is still observed as the live row it adds.
 pub(super) fn read(
     repo: &Path,
     base: &str,
@@ -201,6 +219,7 @@ pub(super) fn read(
         return Err(ReadFailure::InvalidGitResponse);
     }
     let mut changes = Vec::new();
+    let mut staged = false;
     for pair in fields.chunks_exact(2) {
         let (header, path) = (pair[0], pair[1]);
         if !path.ends_with(".toml") {
@@ -219,12 +238,21 @@ pub(super) fn read(
         };
         let before = read_blob(repo, before_mode, before_oid)?;
         let after = read_blob(repo, after_mode, after_oid)?;
+        let published = published_path(path);
+        let declared = published.as_deref().unwrap_or(path);
         let change = platform_workflow_scope(
-            before.as_deref().map(|source| (path, source)),
-            after.as_deref().map(|source| (path, source)),
+            before.as_deref().map(|source| (declared, source)),
+            after.as_deref().map(|source| (declared, source)),
         )
         .map_err(ReadFailure::InvalidDeclaration)?;
-        changes.push(change);
+        if published.is_none() {
+            changes.push(change);
+        } else {
+            staged |= change.after.is_some();
+        }
+    }
+    if staged {
+        return Err(ReadFailure::StagedDeclaration);
     }
     Ok(changes)
 }
@@ -463,6 +491,66 @@ terminal = {{ outcome = "completed" }}
             let head = commit(&repo, "non-regular declaration");
             assert_unknown(&repo, &base, &head, "declaration-not-regular-file");
         }
+    }
+
+    #[test]
+    fn a_sound_staged_row_reads_as_staged_and_publishing_it_is_observed() {
+        let repo = boss_testing::scratch::scratch_dir("frozen-scope-staged");
+        git(&repo, &["init", "-q"]);
+        let staged = repo.join(DIR).join("staged");
+        std::fs::create_dir_all(&staged).unwrap();
+        write_workflow(&repo, "live", "engineering");
+        let base = commit(&repo, "base");
+
+        write_workflow(&repo, "waiting", "engineering");
+        let live_path = repo.join(DIR).join("waiting.toml");
+        let staged_path = staged.join("waiting.toml");
+        std::fs::rename(&live_path, &staged_path).unwrap();
+        let waiting = commit(&repo, "stage a row");
+        assert_unknown(&repo, &base, &waiting, "declaration-staged");
+
+        write_workflow(&repo, "live", "operations");
+        let beside = commit(&repo, "change a live row beside it");
+        assert_unknown(&repo, &base, &beside, "declaration-staged");
+
+        std::fs::rename(&staged_path, &live_path).unwrap();
+        let published = commit(&repo, "publish the row");
+        let changes = read(&repo, &beside, &published).unwrap();
+        assert_eq!(changes.len(), 1);
+        let after = changes[0].after.as_ref().unwrap();
+        assert_eq!(after.kind, "waiting");
+        assert_eq!(after.path, format!("{DIR}/waiting.toml"));
+    }
+
+    #[test]
+    fn a_broken_staged_row_and_a_misplaced_one_name_their_own_faults() {
+        let repo = boss_testing::scratch::scratch_dir("frozen-scope-staged-faults");
+        git(&repo, &["init", "-q"]);
+        let staged = repo.join(DIR).join("staged");
+        std::fs::create_dir_all(&staged).unwrap();
+        write_workflow(&repo, "live", "engineering");
+        let base = commit(&repo, "base");
+
+        std::fs::write(staged.join("waiting.toml"), "[broken").unwrap();
+        let broken = commit(&repo, "stage a broken row");
+        assert_unknown(&repo, &base, &broken, "declaration-invalid");
+
+        std::fs::remove_file(staged.join("waiting.toml")).unwrap();
+        let elsewhere = repo.join(DIR).join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::copy(
+            repo.join(DIR).join("live.toml"),
+            elsewhere.join("live.toml"),
+        )
+        .unwrap();
+        let misplaced = commit(&repo, "a row in no known place");
+        assert_unknown(&repo, &base, &misplaced, "declaration-path-invalid");
+    }
+
+    #[test]
+    fn a_change_of_mode_alone_reads_as_unchanged() {
+        let failure = ReadFailure::InvalidDeclaration(AuthoredWorkflowScopeError::NoChange);
+        assert_eq!(failure.reason(), "declaration-unchanged");
     }
 
     #[test]

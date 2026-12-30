@@ -1125,7 +1125,7 @@ pub fn alarm_body(zone: &str, observation_id: &str, r: &Reading, owner: &str) ->
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": {
@@ -1985,7 +1985,7 @@ mod tests {
         let b = alarm_body("algedonic.dev", "obs-1", &r, "emp-owner");
         assert_eq!(b["kind"], "backlog-item");
         assert_eq!(b["owner_id"], "emp-owner", "the owner is the one handed in");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["metadata"]["estate_finding"], "dns_drift:algedonic.dev");
         assert_eq!(b["metadata"]["area"], "estate");
         assert_eq!(b["metadata"]["latest_observation"], "obs-1");
@@ -4487,7 +4487,7 @@ measured = "2026-09-20: read from the IdP"
         );
         let alarm = &w[0].1;
         assert_eq!(alarm["kind"], "backlog-item");
-        assert_eq!(alarm["priority"], "urgent");
+        assert_eq!(alarm["priority"], "critical");
         assert_eq!(
             alarm["metadata"]["estate_finding"],
             "dns_drift:algedonic.dev"

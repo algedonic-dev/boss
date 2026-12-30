@@ -52,7 +52,9 @@
 //! - `stuck` — what is stuck, per third;
 //! - `automation` — who moved the work out of each region downstream of
 //!   the shop floor, a measure the handler hangs on after [`regions`]
-//!   (backlog 9ca41c08).
+//!   (backlog 9ca41c08);
+//! - `plans` — who has looked into an alarmed region and by when, joined
+//!   by the handler last of all (design 1ef7c771).
 //!
 //! Each file's tests sit beside its code; the rows they build a yard
 //! from are `fixtures`.
@@ -77,6 +79,7 @@ mod judging;
 mod machinery;
 mod marshalling;
 mod partition;
+pub(crate) mod plans;
 mod publish;
 mod receiving;
 pub(crate) mod sensors;
@@ -88,7 +91,6 @@ mod track;
 
 pub use self::alone::{
     CAR_KIND, Family, GATE_RUN_KIND, Stations, TRAIN_KIND, family_of, place_alone,
-    place_alone_at_every_station,
 };
 use self::arrivals::arrivals;
 pub(crate) use self::arrivals::released_awaiting_repair;
@@ -109,12 +111,14 @@ pub use self::machinery::{
 };
 use self::machinery::{host_runner_machines, machines_of, unjudged};
 use self::marshalling::marshalling;
+pub(crate) use self::marshalling::packet_block;
 pub use self::partition::{
     Ids, Lookups, Placed, TRIGGER_STEP_KIND, members, place, taken_in, train_region,
 };
 pub(crate) use self::partition::{
     at_the_gates, count_in, marshalling_view, receiving_standing, taken_in_at, trains_in,
 };
+pub use self::plans::{ALARM_REGION, AlarmPlan};
 use self::publish::publish;
 pub use self::publish::{PUBLISH_KIND, PublishPr, STALLED_PUBLISH_HOURS, publish_prs};
 use self::receiving::receiving;
@@ -122,6 +126,7 @@ pub use self::receiving::{AGING_DAYS, PIPELINE_KINDS, STALE_DAYS, inbound_kinds}
 pub(crate) use self::shed::awaiting_proof;
 use self::shed::shed;
 pub use self::shed::{SHED_PLACES, ShedPlace, shed_place, shed_station};
+pub(crate) use self::shop_floor::account_slot_measures;
 pub use self::shop_floor::run_capacity;
 use self::shop_floor::shop_floor;
 pub use self::stale_proof::{
@@ -470,6 +475,13 @@ pub struct Region {
     /// judgement of it: see [`crate::region_states::MOVES_UNDECLARED`].
     #[serde(default)]
     pub undeclared: Option<Vec<crate::moves::RouteCount>>,
+    /// WHO HAS LOOKED INTO THIS ALARM, AND BY WHEN (feedback 67ad35e5,
+    /// design 1ef7c771): what the open packets naming this region promise.
+    /// On an attention or troubled region only; absent where the packets
+    /// were not all read, and on an older payload. It never changes the
+    /// state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<AlarmPlan>,
 }
 
 /// One place inside a region and the region's members standing there.
@@ -532,14 +544,13 @@ pub struct Regions {
     #[serde(default)]
     pub outranks: Option<Vec<crate::outranks::Outrank>>,
     /// NEXT UP (backlog 74569e94, design ea906603 Q3): the IT
-    /// department's upcoming events — the next board, the clock window,
-    /// each train's arrival, the gate line, the dispatcher's scheduled
-    /// rules and scheduled credential rotations — each with a time (UTC),
-    /// its basis and its source, and every source that could not be read
-    /// as a row saying why ([`crate::next_up::next_up`]'s one
+    /// department's next three events, of the next board, the clock window,
+    /// each train's arrival and the scheduled credential rotations — each
+    /// with a time (UTC), its basis and its source, and every source that
+    /// could not be read as a row saying why ([`crate::next_up::next_up`]'s one
     /// definition, which the top board and `boss orient` both print).
     /// The handler fills it after [`regions`], from the yard status this
-    /// pass built plus two reads of its own. `None` on an older payload —
+    /// pass built plus one read of its own. `None` on an older payload —
     /// "not answered", never "nothing is coming".
     #[serde(default)]
     pub next_up: Option<Vec<crate::next_up::NextEvent>>,
@@ -590,6 +601,37 @@ pub struct StationReading {
     /// (troubled). Empty for a station with no step clause, which then
     /// has nothing that could qualify a wait.
     pub standing: Vec<StandingStep>,
+    /// Each member that carries a recorded block on another packet, by
+    /// member id ([`packet_block`], backlog 59dfc67e). Dispatch passes
+    /// over a blocked packet, so a station whose only packets are blocked
+    /// serves nothing and nobody there owes an act: the not-draining
+    /// judgement reads this before the owner-and-bound one. A member
+    /// absent here carries no block.
+    pub blocked: std::collections::BTreeMap<String, PacketBlock>,
+}
+
+/// A RECORDED BLOCK ON ANOTHER PACKET (backlog 59dfc67e): the member's
+/// `waiting_on` edge ([`crate::block`]) and what the same read found it
+/// names. Only facts the record and this read hold — the blocker is open
+/// when the caller's own open-packet read holds it, and nothing is
+/// assumed about a packet that read does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketBlock {
+    /// The waiting packet by protocol and title, for the sentence.
+    pub what: String,
+    /// The block as every surface prints it: `<job8>` or `<job8>:<step>`
+    /// ([`crate::block::describe`]), or a deferral in a few words
+    /// ([`crate::block::deferred`]).
+    pub on: String,
+    /// The recorded why, where the block carries one.
+    pub why: Option<String>,
+    /// `Ok` with what the packet waits for: a readable deferral, or the
+    /// open packet that blocks it by protocol and title while it stands open
+    /// (and, for a step-level block, while that step is not done); `Err`
+    /// with why the block holds nothing — the blocker closed, or is
+    /// unknown to this read, or its step is done. A block that holds
+    /// nothing still stops dispatch, so it is never a wait.
+    pub blocker: Result<String, String>,
 }
 
 /// ONE STEP STANDING AT A STATION, as the not-draining judgement reads
@@ -608,6 +650,10 @@ pub struct StandingStep {
     pub title: String,
     /// The step's spec slug — the protocol's name for it.
     pub step: Option<String>,
+    /// The step is completed or skipped. A station may match finished
+    /// steps on purpose: `design-decided` holds each design whose review is
+    /// done. Such a step waits for nobody there (backlog 065e41fe).
+    pub finished: bool,
     pub assignee: Option<String>,
     /// The step's audience role (`authority_role`, surfaced into its
     /// metadata at materialisation).

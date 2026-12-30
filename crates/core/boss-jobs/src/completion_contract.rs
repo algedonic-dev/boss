@@ -1,5 +1,7 @@
 //! Registry-declared evidence contracts run on every public completion door.
-//! The declaration is read from the packet's pinned protocol, never its metadata.
+//! The declaration is read from the pinned protocol the step belongs to,
+//! never its metadata: the packet's, or a station frame's for a step the
+//! frame admitted (backlog 71bfc9f7).
 use crate::{port::JobsRepository, registry::WorkflowRegistry};
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -29,12 +31,19 @@ pub type Contracts = BTreeMap<String, Arc<dyn CompletionContract>>;
 pub enum Unread {
     #[error("{0}")]
     Protocol(String),
+    /// A station frame's, or the frame history that says whose step it is.
+    #[error("{0}")]
+    Frame(String),
     #[error("{0}")]
     Steps(String),
     /// The other packets a contract judges by — the cars that answer a
     /// backlog item (`crate::item_awaits_its_car`).
     #[error("{0}")]
     Linked(String),
+    /// Another service's own judgement of what the completion would do there
+    /// (`crate::service_accepts`).
+    #[error("{0}")]
+    Service(String),
 }
 
 /// The read that failed, when `why` is one rather than a refusal.
@@ -42,8 +51,9 @@ pub fn unread(why: &anyhow::Error) -> Option<&Unread> {
     why.downcast_ref()
 }
 
-pub async fn declaration(
+pub async fn declaration<R: JobsRepository>(
     registry: Option<&Arc<dyn WorkflowRegistry>>,
+    jobs: &R,
     job: &Job,
     step: &Step,
 ) -> Result<Option<String>> {
@@ -54,14 +64,15 @@ pub async fn declaration(
         );
         return Ok(None);
     };
-    let spec = match registry.get_version(&job.kind, job.workflow_version).await {
-        Ok(spec) => spec,
-        Err(crate::registry::WorkflowError::NotFound(_))
-            if step.metadata.get("completion_contract").is_none() =>
-        {
+    let spec = match crate::step_protocol::of_step(jobs, registry.as_ref(), job, step).await {
+        Ok(protocol) => protocol.spec,
+        Err(why) if why.is_no_protocol() && step.metadata.get("completion_contract").is_none() => {
             return Ok(None);
         }
-        Err(why) => return Err(Unread::Protocol(why.to_string()).into()),
+        Err(crate::step_protocol::Unreadable::Packet(why)) => {
+            return Err(Unread::Protocol(why.to_string()).into());
+        }
+        Err(why) => return Err(Unread::Frame(why.to_string()).into()),
     };
     let Some(definition) = spec
         .steps
@@ -87,9 +98,10 @@ pub async fn declaration(
     }
 }
 
-pub async fn validate(
+pub async fn validate<R: JobsRepository>(
     registry: Option<&Arc<dyn WorkflowRegistry>>,
     contracts: &Contracts,
+    jobs: &R,
     job: &Job,
     step: &Step,
     actor: &boss_policy_client::User,
@@ -101,7 +113,7 @@ pub async fn validate(
         registry.is_some() || contracts.is_empty(),
         "pinned protocol reader unavailable"
     );
-    let Some(name) = declaration(registry, job, step).await? else {
+    let Some(name) = declaration(registry, jobs, job, step).await? else {
         return Ok(());
     };
     ensure!(
@@ -160,7 +172,7 @@ pub async fn validate_close<R: JobsRepository>(
             if step.status != StepStatus::Completed {
                 bail!("protected outcome requires its completed typed terminal");
             }
-            validate(Some(registry), contracts, job, step, actor).await?;
+            validate(Some(registry), contracts, jobs, job, step, actor).await?;
         }
     }
     Ok(())

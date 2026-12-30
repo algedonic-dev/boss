@@ -173,7 +173,7 @@ fn a_red_lint_stops_the_preflight_before_its_compiled_checks() {
          run as a complete one:\n{t}"
     );
     assert!(
-        t.contains("the tree-wide pins") && t.contains("the web unit suite"),
+        t.contains("the pre-flight pins") && t.contains("the web unit suite"),
         "the stop line names the checks it did not run, which are still owed:\n{t}"
     );
     assert!(

@@ -12,6 +12,7 @@
 //! activation and kernel credential READ/USE evidence remain held.
 
 use crate::launch_job::{self, Spec};
+use boss_jobs::credentials::generation::is_declared_job;
 use serde_json::{Value, json};
 
 /// The controller's immutable identity and declared intent. Only a judged
@@ -196,6 +197,13 @@ impl JobBinding {
         intent: Value,
         judge: impl Fn(&Value) -> Option<String>,
     ) -> Result<Self, String> {
+        // The binding takes its name from the intent and its uid from the Job,
+        // so the two are first held to be one Job (review 6f4e7314 F1).
+        if !is_declared_job(&intent, job) {
+            return Err(
+                "created Job type, namespace or name differs from its declared intent".into(),
+            );
+        }
         if job["metadata"]["labels"] != intent["metadata"]["labels"] {
             return Err("created Job run labels differ from its prepared intent".into());
         }
@@ -222,12 +230,7 @@ impl JobBinding {
     }
 
     fn recheck_job(&self, job: &Value) -> Result<(), String> {
-        if job["apiVersion"] != self.intent["apiVersion"]
-            || job["kind"] != self.intent["kind"]
-            || job["metadata"]["namespace"] != launch_job::NAMESPACE
-            || job["metadata"]["name"] != self.name
-            || job["metadata"]["uid"] != self.uid
-        {
+        if !is_declared_job(&self.intent, job) || job["metadata"]["uid"] != self.uid {
             return Err("observed Job identity differs from the creation binding".into());
         }
         not_deleting(job, "observed Job")?;

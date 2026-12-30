@@ -218,3 +218,102 @@ async fn scope_reaches_the_sql() {
     let none = repo.queue_age(&JobScope::None).await.unwrap();
     assert!(none.is_empty());
 }
+
+/// Pages a plan touched; Postgres counts a child's into its parent's.
+fn pages(plan: &serde_json::Value) -> i64 {
+    ["Shared Hit Blocks", "Shared Read Blocks"]
+        .iter()
+        .map(|key| plan[key].as_i64().unwrap_or(0))
+        .sum()
+}
+
+/// The read costs the same however often a connection has asked it
+/// (backlog aad6c5db). Postgres plans a prepared statement for its values
+/// five times and may then keep one plan that knows none of them. While
+/// this statement carried three `$n IS NULL OR …` conditions for the
+/// caller's scope, that plan expected one packet and joined by a loop for
+/// each open one: twelve live reads took either 0.4 s or 8.4 to 10.6 s.
+#[tokio::test]
+async fn a_plan_that_knows_no_values_reads_no_more_pages() {
+    let db = TestDb::new().await;
+    // 1,000 open packets among 30,000, one outstanding step each, the
+    // proportions of the live tables at a tenth of their size.
+    sqlx::raw_sql(
+        r#"INSERT INTO jobs (id, kind, subject_kind, subject_id, title, owner_id, status,
+                          priority, priority_number, opened_on, created_at)
+         SELECT md5('packet-' || i)::uuid, 'task',
+                CASE WHEN i % 60 = 0 THEN 'account' ELSE 'custom' END, i::text, 'fixture',
+                'owner-' || i % 12, CASE WHEN i % 30 = 0 THEN 'open' ELSE 'closed' END,
+                'standard', 200, DATE '2026-12-27', TIMESTAMPTZ '2026-12-27 00:00:00Z'
+         FROM generate_series(1, 30000) AS i;
+         INSERT INTO steps (id, job_id, title, status, sort_order)
+         SELECT md5('step-' || i || '-' || n)::uuid, md5('packet-' || i)::uuid, 'fixture',
+                CASE WHEN i % 30 = 0 AND n = 2 THEN 'ready' ELSE 'completed' END, n
+         FROM generate_series(1, 30000) AS i, generate_series(1, 4) AS n;
+         ANALYZE jobs; ANALYZE steps;"#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let some = vec!["owner-0".to_string(), "owner-6".to_string()];
+    for (scope, want, args) in [
+        (JobScope::All, 1000, "NULL, NULL, NULL"),
+        (
+            JobScope::OwnerIs("owner-0".into()),
+            500,
+            "'owner-0', NULL, NULL",
+        ),
+        (
+            JobScope::OwnerIn(some),
+            1000,
+            "NULL, ARRAY['owner-0', 'owner-6'], NULL",
+        ),
+        // 60 is an account; 90 is a packet about something else that
+        // happens to carry an account's id, and stays out.
+        (
+            JobScope::AccountIn(vec!["60".into(), "90".into()]),
+            1,
+            "NULL, NULL, ARRAY['60', '90']",
+        ),
+    ] {
+        // A fresh connection has prepared nothing yet.
+        let one = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*db.pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let rows = boss_jobs::PgJobs::new(one.clone())
+            .queue_age(&scope)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), want, "{scope:?}");
+        let name: String = sqlx::query_scalar(
+            "SELECT name FROM pg_prepared_statements WHERE statement LIKE '%became_ready_at%'",
+        )
+        .fetch_one(&one)
+        .await
+        .unwrap();
+        let mut read = Vec::new();
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            sqlx::raw_sql(&format!("SET plan_cache_mode = {mode}"))
+                .execute(&one)
+                .await
+                .unwrap();
+            let plan: serde_json::Value = sqlx::query_scalar(&format!(
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE \"{name}\"({args})"
+            ))
+            .fetch_one(&one)
+            .await
+            .unwrap();
+            eprintln!("queue_age {scope:?} {mode}: {plan}");
+            read.push(pages(&plan[0]["Plan"]));
+        }
+        assert!(
+            read[1] <= read[0] * 3 / 2,
+            "{scope:?}: {} pages when the values are known, {} when they are not",
+            read[0],
+            read[1]
+        );
+    }
+}

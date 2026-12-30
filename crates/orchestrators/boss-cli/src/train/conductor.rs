@@ -731,6 +731,11 @@ impl Conductor {
             })
     }
 
+    /// A branch's head at the forge now, `None` when it has none there.
+    pub(super) async fn forge_head(&self, branch: &str) -> Result<Option<String>> {
+        self.forge.branch_head(branch).await
+    }
+
     pub(super) async fn get_job(&self, id: &str) -> Result<Value> {
         self.api(Method::GET, &format!("/api/jobs/{id}"), None)
             .await?
@@ -873,7 +878,22 @@ impl Conductor {
         } else {
             receipt
         };
-        let facts = boss_jobs::failure_facts::failure_facts(&verdict, parsed.as_ref()).writes();
+        let mut facts = boss_jobs::failure_facts::failure_facts(&verdict, parsed.as_ref()).writes();
+        // `run` was read before this pass saw the gate end. An abort is on
+        // the packet before its signal, so a read made now cannot miss one
+        // that ended this gate (bbe1914c). A failed read costs this one
+        // fact, never the verdict.
+        let abort_effect = match self.get_job(job_id(run)?).await {
+            Ok(now) => crate::gate::abort_effect(&now, &verdict, parsed.as_ref()),
+            Err(error) => {
+                log(format!(
+                    "gate-run {}: whether an abort ended it could not be read: {error:#}",
+                    id8(job_id(run)?)
+                ));
+                json!("unread")
+            }
+        };
+        facts.push(("abort_effect", abort_effect));
         self.complete_step_with(
             run,
             step,
@@ -7679,6 +7699,13 @@ impl Conductor {
         for (jid, j) in launch_order(dock, &ranks) {
             refresh_turn_remaining(deadline)?;
             if !parked_ready(&j) {
+                // A marked car the line still has: said, because the yard's
+                // dock count can already show it.
+                if let Some(why) = boss_jobs::testing_frame::waits_on_dock(&j)
+                    && boss_jobs::car::is_parked(&j)
+                {
+                    log(format!("{}: {why} — not boarding", id8(&jid)));
+                }
                 continue;
             }
             // The two-strike hold. Without it the auto-cancel above is
@@ -16030,6 +16057,35 @@ mod tests {
         }
     }
 
+    /// AN ABORT RECORDED AFTER THE PASS READ ITS LIST IS STILL SETTLED
+    /// (bbe1914c). The conductor holds a gate-run row it read before the
+    /// gate ended; the abort and its signal both came later. The verdict
+    /// must carry the abort's effect from the packet as it stands now.
+    #[tokio::test]
+    async fn an_abort_written_after_the_row_was_read_reaches_the_verdict() {
+        let stale = owing_gate_run();
+        let mut now = stale.clone();
+        now["metadata"]["gate_abort"] = json!({"selector": "-p boss-jobs --test smoke"});
+        let ended = json!({"verdict": "failed", "head": CARRIED_HEAD, "fails": [
+            "test: | error: test failed, to rerun pass `-p boss-jobs --test smoke` \
+             (exit status: 143, signal: 15, SIGTERM)"]});
+        for (packet, verdict, receipt, effect) in [
+            (&now, "failed", ended.to_string(), json!("delivered")),
+            (&now, "lost", "no receipt".to_string(), json!("undelivered")),
+            (&stale, "failed", ended.to_string(), Value::Null),
+        ] {
+            let (jobs, writes) = settle_api(packet.clone(), false).await;
+            let step = find_step(&stale, "record-verdict", "Record the gate verdict");
+            settle_conductor(jobs)
+                .record_gate_verdict(&stale, step, verdict.into(), receipt)
+                .await
+                .expect("recorded");
+            let writes = writes.lock().unwrap();
+            assert_eq!(writes[0].2["verdict"], verdict);
+            assert_eq!(writes[0].2["abort_effect"], effect, "{}", writes[0].2);
+        }
+    }
+
     /// The step merge door, as the server applies it: a key sent as null
     /// is deleted, a key sent is set, a key left out is kept.
     fn through_the_merge_door(patches: &[&Value]) -> Map<String, Value> {
@@ -22016,6 +22072,19 @@ mod tests {
             .ensure_collected_cars_unheld(&train)
             .await
             .unwrap();
+        let mut stopped = car.clone();
+        stopped["metadata"][boss_jobs::car::OPERATOR_STOP] = json!(true);
+        sor.put(stopped);
+        let refused = conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("car is stopped by an operator")
+        );
+        sor.put(car.clone());
         conductor.forge = forge_at(MOVED);
         let changed = conductor
             .ensure_collected_cars_unheld(&train)
@@ -23545,7 +23614,7 @@ mod tests {
         }
         let posted = posted.lock().unwrap().clone();
         assert_eq!(posted.len(), 1, "one alarm per hold: {posted:?}");
-        assert_eq!(posted[0]["priority"], "urgent");
+        assert_eq!(posted[0]["priority"], "critical");
         assert_eq!(
             posted[0]["metadata"][crate::gate_hold::ALARM_KEY],
             "95401d82-0000-4000-8000-000000000001"

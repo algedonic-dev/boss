@@ -31,7 +31,8 @@
 //! machine-shaped ([`crate::owner_resolution::is_automation_shaped`]) is
 //! never refused: David closing a request by hand is a decision, and
 //! the record says it was his. Only an automation or agent session
-//! other than the declared one is refused.
+//! other than the declared one is refused. The one exception is declared by
+//! the protocol, step by step: [`ALONE`].
 //!
 //! THE DECLARATION IS PROTOCOL DATA, NOT A NEW FIELD, the channel
 //! `human_only` rides: a Workflow step authors
@@ -54,6 +55,25 @@ use serde_json::Value;
 /// writer.
 pub const KEY: &str = "written_by";
 
+/// Beside [`KEY`], `true` when the record is no person's either. A person
+/// never signs as a machine, so the general rule above lets them write; but
+/// a record that says what another service DID is true only when that
+/// service did it. `change-a-privilege`'s `apply` is the case (design
+/// 71f1113a, backlog 844aa03d): `applied` typed by hand would say a
+/// privilege changed when nothing was written. A person who wants such a
+/// packet gone closes the packet, which needs no record.
+pub const ALONE: &str = "written_by_alone";
+
+/// Whether the declared writer is the only one, people included.
+fn alone(metadata: &Value) -> bool {
+    metadata.get(ALONE) == Some(&Value::Bool(true))
+}
+
+/// Whether `actor` may write this step's declared record.
+fn may_write(stored: &Value, writer: &str, actor: &str) -> bool {
+    actor == writer || (!alone(stored) && !crate::owner_resolution::is_automation_shaped(actor))
+}
+
 /// The actor this step metadata declares as its one machine writer, or
 /// `None` when it declares none (absent, or not a non-empty string).
 pub fn declared(metadata: &Value) -> Option<&str> {
@@ -67,7 +87,7 @@ pub fn declared(metadata: &Value) -> Option<&str> {
 /// PURE: the declared fields of an open step that a write signed by
 /// `actor` may not change — empty when the step declares no writer, the
 /// signer is the declared writer, the signer is not machine-shaped (a
-/// person is never refused), or the write changes no declared field.
+/// person is refused only under [`ALONE`]), or the write changes no declared field.
 /// `next` is the row as the write would leave it (a merge-door `null`
 /// already applied). Sorted.
 pub fn refused_keys(
@@ -79,7 +99,7 @@ pub fn refused_keys(
     let Some(writer) = declared(stored) else {
         return Vec::new();
     };
-    if actor == writer || !crate::owner_resolution::is_automation_shaped(actor) {
+    if may_write(stored, writer, actor) {
         return Vec::new();
     }
     let mut keys: Vec<String> = fields
@@ -95,7 +115,7 @@ pub fn refused_keys(
 /// PURE: the declared field a CORRECTION signed by `actor` may not
 /// target — `field` as a one-key list, or empty when the step declares
 /// no writer, the signer is the declared writer, the signer is not
-/// machine-shaped, or `field` is not one of the step's declared fields.
+/// machine-shaped (unless [`ALONE`]), or `field` is not one of the step's declared fields.
 /// For a withdrawal, `field` is the field of the entry withdrawn.
 ///
 /// WHY (backlog 8839d18e). The merge door asks [`refused_keys`] only
@@ -115,10 +135,7 @@ pub fn refused_correction(
     let (Some(writer), Some(field)) = (declared(stored), field) else {
         return Vec::new();
     };
-    if actor == writer
-        || !crate::owner_resolution::is_automation_shaped(actor)
-        || !fields.iter().any(|f| f.name == field)
-    {
+    if may_write(stored, writer, actor) || !fields.iter().any(|f| f.name == field) {
         return Vec::new();
     }
     vec![field.to_string()]
@@ -128,7 +145,8 @@ pub fn refused_correction(
 pub const RULE: &str = "metadata.written_by = <actor>: the step's declared fields are that \
                         actor's record — while the step is open, and in a correction appended \
                         beside it once it is closed; another automation or agent session may \
-                        not write them, and a person may";
+                        not write them, and a person may unless the step declares \
+                        written_by_alone";
 
 /// The refusal: names the step, the signer, the declared writer, the
 /// keys refused and the door, so the caller learns what to do without
@@ -151,8 +169,8 @@ pub fn refusal_body(
         "refused_keys": refused_keys,
         "rule": RULE,
         "hint": "the declared writer writes this record; annotate the packet through \
-                 PATCH /api/jobs/{id}/metadata instead, or have a person write it signed in \
-                 as themselves",
+                 PATCH /api/jobs/{id}/metadata instead, or, where the step does not declare \
+                 written_by_alone, have a person write it signed in as themselves",
     })
 }
 
@@ -232,6 +250,30 @@ mod tests {
         assert!(refused_correction(&bare, &fields, Some("plan"), "agent-claude").is_empty());
     }
 
+    /// `apply` on a signed privilege change: a person's `applied` would say a
+    /// row was written that was not.
+    #[test]
+    fn a_record_that_is_no_persons_either_is_refused_to_a_person() {
+        let fields = [field("plan")];
+        for (said, refused) in [
+            (json!(true), vec!["plan".to_string()]),
+            (json!(false), vec![]),
+            (json!("true"), vec![]),
+        ] {
+            let mut stored = stored();
+            stored[ALONE] = said;
+            let mut next = stored.clone();
+            next["plan"] = json!("p");
+            assert_eq!(refused_keys(&stored, &next, &fields, "emp-david"), refused);
+            assert_eq!(
+                refused_correction(&stored, &fields, Some("plan"), "emp-david"),
+                refused
+            );
+            assert!(refused_keys(&stored, &next, &fields, RUNNER).is_empty());
+            assert!(refused_correction(&stored, &fields, Some("plan"), RUNNER).is_empty());
+        }
+    }
+
     #[test]
     fn the_declaration_reads_only_a_non_empty_string() {
         assert_eq!(declared(&stored()), Some(RUNNER));
@@ -243,5 +285,6 @@ mod tests {
     #[test]
     fn the_declaration_is_frozen_on_the_step() {
         assert!(crate::step_metadata_write::PROTOCOL_KEYS.contains(&KEY));
+        assert!(crate::step_metadata_write::PROTOCOL_KEYS.contains(&ALONE));
     }
 }

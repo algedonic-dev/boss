@@ -1488,6 +1488,14 @@ fn the_receipt_times_every_check() {
 /// clone alone would gate the committed script and pass or fail about
 /// the wrong version (a read without its version is a guess).
 fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
+    auto_scope_of_with(label, touch, &[])
+}
+
+fn auto_scope_of_with(
+    label: &str,
+    touch: &[&str],
+    replace: &[(&str, &str, &str)],
+) -> (String, serde_json::Value) {
     let root = repo_root();
     let dir = boss_testing::scratch_dir(label);
     let tree = dir.join("tree");
@@ -1526,9 +1534,11 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
     // otherwise pairs the working reader with pre-repair membership.
     for rel in [
         "infra/gate.sh",
+        "infra/gate-runner/agent-cli-model-change.py",
         "infra/gate-runner/test-targets.py",
         "crates/core/boss-testing/Cargo.toml",
         "crates/core/boss-jobs/Cargo.toml",
+        "crates/core/boss-jobs/tests/the_cli_agents_are_registrable_and_priced.rs",
     ] {
         // mode-bits-ok: interpreters below open these files read-only
         std::fs::copy(root.join(rel), tree.join(rel))
@@ -1550,6 +1560,10 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         }
     }
     git(
+        &["add", "--", "infra/gate-runner/agent-cli-model-change.py"],
+        &tree,
+    );
+    git(
         &[
             "-c",
             "user.email=gate-scope@test",
@@ -1563,6 +1577,28 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         ],
         &tree,
     );
+    git(&["branch", "scope-base"], &tree);
+    for (rel, from, to) in replace {
+        let path = tree.join(rel);
+        let contents = std::fs::read_to_string(&path).expect("read mutation input");
+        assert!(contents.contains(from), "{rel} must contain {from}");
+        boss_testing::write_file(&path, &contents.replace(from, to));
+    }
+    if !replace.is_empty() {
+        git(
+            &[
+                "-c",
+                "user.email=gate-scope@test",
+                "-c",
+                "user.name=gate-scope",
+                "commit",
+                "--quiet",
+                "-am",
+                "mutate the agent CLI configuration",
+            ],
+            &tree,
+        );
+    }
     // An existing file is EDITED, not blanked: a real car keeps what the
     // file says, and the scope can depend on it — the recovery sheet's
     // `file =` references are part of the map (backlog 6ac90873), so a
@@ -1596,7 +1632,7 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         .env("BOSS_GATE_DF_CMD", fake.to_str().expect("utf8"))
         .env("BOSS_GATE_MIN_FREE_GB", "12")
         .env("BOSS_GATE_RECEIPT", receipt.to_str().expect("utf8"))
-        .env("BOSS_GATE_TRUNK", "HEAD")
+        .env("BOSS_GATE_TRUNK", "scope-base")
         .output()
         .expect("run gate.sh --auto in the scratch clone");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1621,6 +1657,111 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         "membership refusal must be named without an interpreter traceback: {stderr}"
     );
     (stdout, parsed)
+}
+
+#[test]
+fn only_model_value_changes_take_the_agent_cli_reader_lane() {
+    let cli = "infra/dev/cli";
+    let codex = format!("{cli}/codex-config.toml");
+    let agents = format!("{cli}/agents.json");
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(repo_root().join(&codex)).unwrap()).unwrap();
+    let current = config["model"].as_str().expect("current Codex model");
+    let codex_from = format!("\nmodel = \"{current}\"\n");
+    let agents_from = format!("\"default_model\": \"{current}\"");
+    let model_edits: [(&str, &str, &str); 2] = [
+        (&codex, &codex_from, "\nmodel = \"fixture-model\"\n"),
+        (
+            &agents,
+            &agents_from,
+            "\"default_model\": \"fixture-model\"",
+        ),
+    ];
+    let (out, receipt) = auto_scope_of_with("gate-scope-agent-cli-model", &[], &model_edits);
+    assert_eq!(receipt["agent_cli_models_only"], true, "{out}");
+    assert_eq!(receipt["mode"], "auto", "{out}");
+    for reader in [
+        "the_cli_agents_are_registrable_and_priced",
+        "dev_session_sh",
+        "the_cli_sessions_reach_their_doors",
+    ] {
+        assert!(out.contains(reader), "the lane must name {reader}: {out}");
+    }
+    assert_eq!(scope_of(&receipt), ["boss-jobs", "boss-testing"], "{out}");
+
+    // Keep the same aligned model edits and change one independent field.
+    // A display-name edit alone would leave the model values equal.
+    let agents_config: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(repo_root().join(&agents)).unwrap()).unwrap();
+    let codex_agent = agents_config
+        .iter()
+        .find(|agent| agent["id"] == "agent-codex")
+        .expect("Codex agent declaration");
+    let display_name_from = format!("\"display_name\": {}", codex_agent["display_name"]);
+    let (out, receipt) = auto_scope_of_with(
+        "gate-scope-agent-cli-model-and-display-name",
+        &[],
+        &[
+            model_edits[0],
+            model_edits[1],
+            (
+                &agents,
+                &display_name_from,
+                "\"display_name\": \"Gate scope fixture\"",
+            ),
+        ],
+    );
+    assert_eq!(
+        receipt["agent_cli_models_only"], false,
+        "display name: {out}"
+    );
+    assert_eq!(receipt["mode"], "full", "display name: {out}");
+
+    for (label, path, from, to) in [
+        (
+            "approval",
+            &codex,
+            "\napproval_policy = \"on-request\"",
+            "\napproval_policy = \"never\"",
+        ),
+        (
+            "unknown-key",
+            &codex,
+            "\n[sandbox_workspace_write]",
+            "\nnew_config_key = true\n\n[sandbox_workspace_write]",
+        ),
+        (
+            "role",
+            &agents,
+            "\"role\": \"platform-admin\"",
+            "\"role\": null",
+        ),
+        (
+            "model-shape",
+            &codex,
+            &codex_from,
+            "\nmodel = [\"fixture-model\"]\n",
+        ),
+    ] {
+        let (out, receipt) = auto_scope_of_with(
+            &format!("gate-scope-agent-cli-{label}"),
+            &[],
+            &[(path, from, to)],
+        );
+        assert_eq!(receipt["agent_cli_models_only"], false, "{label}: {out}");
+        assert_eq!(receipt["mode"], "full", "{label}: {out}");
+    }
+
+    let (out, receipt) = auto_scope_of_with(
+        "gate-scope-agent-cli-mixed",
+        &["crates/core/boss-jobs/src/lib.rs"],
+        &[(&codex, &codex_from, "\nmodel = \"fixture-model\"\n")],
+    );
+    assert_eq!(
+        receipt["agent_cli_models_only"], false,
+        "mixed change: {out}"
+    );
+    assert_eq!(receipt["mode"], "full", "mixed change: {out}");
 }
 
 fn scope_of(receipt: &serde_json::Value) -> Vec<String> {
@@ -3935,10 +4076,46 @@ impl Drop for CarScopeTree {
     }
 }
 
-fn ran_workspace_clippy(cargo_log: &str) -> bool {
-    cargo_log
-        .lines()
-        .any(|l| l.starts_with("clippy --workspace"))
+/// What `--lint` asked clippy to check: `--workspace`, or the `-p` list.
+fn clippy_scope(cargo_log: &str) -> Option<String> {
+    cargo_log.lines().find_map(|l| {
+        let (scope, flags) = l.strip_prefix("clippy ")?.split_once(" --all-features")?;
+        assert_eq!(
+            flags, " --all-targets -- -D warnings",
+            "the gate's own flags"
+        );
+        Some(scope.to_string())
+    })
+}
+
+/// A changed root Cargo.toml carries every crate's lints and
+/// dependencies, so no crate list is narrower than the workspace
+/// (backlog 46e496d6).
+#[test]
+fn a_lint_preflight_checks_the_workspace_when_its_manifest_changed() {
+    // The car takes the manifest away: a tree that holds one starts the
+    // gate's scope self-test, which needs the real workspace.
+    let tree = CarScopeTree::new("root-manifest");
+    let manifest = tree.tree.join("Cargo.toml");
+    let source = tree.tree.join("crates/core/boss-a/src/lib.rs");
+    tree.vcs(&["checkout", "-q", "main"]);
+    boss_testing::write_file(&manifest, "[workspace]\n");
+    tree.vcs(&["add", "."]);
+    tree.commit("main holds a workspace manifest");
+    tree.vcs(&["checkout", "-q", "car"]);
+    tree.vcs(&["reset", "-q", "--hard", "main"]);
+    std::fs::remove_file(&manifest).expect("take the manifest away");
+    boss_testing::write_file(&source, "// the car's change\n");
+    tree.vcs(&["add", "-A"]);
+    tree.commit("the car changes boss-a and the workspace manifest");
+    let (out, log) = tree.lint("main");
+    let t = both(&out);
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("--workspace"),
+        "{log}\n{t}"
+    );
+    assert_eq!(out.status.code(), Some(0), "{t}");
 }
 
 /// THE DEFECT, in the shape it had: the car's commits change a crate
@@ -3956,14 +4133,17 @@ fn a_lint_preflight_runs_clippy_for_a_car_beside_an_uncommitted_edit() {
         }
         let (out, log) = tree.lint("main");
         let t = both(&out);
-        assert!(
-            ran_workspace_clippy(&log),
-            "[{tag}] the car's commits change boss-a, so --lint must run workspace clippy \
+        assert_eq!(
+            clippy_scope(&log).as_deref(),
+            Some("-p boss-a"),
+            "[{tag}] the car's commits change boss-a, so --lint must run clippy on it \
              whatever else the tree holds; an uncommitted Cargo.lock hid the whole car on \
              7aef2405 (backlog d472aeaf). cargo was asked:\n{log}\n{t}"
         );
         assert!(
-            t.contains("workspace clippy, including dependents of boss-a"),
+            t.contains(
+                "pre-flight: clippy on boss-a — the crates that depend on them are the gate's"
+            ),
             "[{tag}] the scope names the car's crate:\n{t}"
         );
         assert!(!t.contains("no crate implied"), "[{tag}] {t}");
@@ -3980,7 +4160,11 @@ fn a_lint_preflight_scopes_a_clean_car_and_skips_a_tree_that_adds_nothing() {
     let tree = CarScopeTree::new("controls");
     let (out, log) = tree.lint("main");
     let t = both(&out);
-    assert!(ran_workspace_clippy(&log), "a clean car:\n{log}\n{t}");
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("-p boss-a"),
+        "a clean car:\n{log}\n{t}"
+    );
     assert_eq!(out.status.code(), Some(0), "{t}");
 
     tree.vcs(&["checkout", "-q", "main"]);
@@ -3988,7 +4172,7 @@ fn a_lint_preflight_scopes_a_clean_car_and_skips_a_tree_that_adds_nothing() {
     let (out, log) = tree.lint("main");
     let t = both(&out);
     assert!(
-        !ran_workspace_clippy(&log),
+        clippy_scope(&log).is_none(),
         "a tree that adds nothing over the trunk has nothing to compile:\n{log}\n{t}"
     );
     assert!(t.contains("no crate implied by the tree"), "{t}");
@@ -4004,9 +4188,10 @@ fn a_lint_preflight_that_cannot_find_its_base_runs_clippy_and_says_so() {
     let tree = CarScopeTree::new("no-base");
     let (out, log) = tree.lint("refs/heads/no-such-trunk");
     let t = both(&out);
-    assert!(
-        ran_workspace_clippy(&log),
-        "an unresolvable base must run clippy, not skip it:\n{log}\n{t}"
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("--workspace"),
+        "an unresolvable base must run the whole workspace, not skip it:\n{log}\n{t}"
     );
     assert!(
         t.contains("refs/heads/no-such-trunk") && t.contains("cannot find"),
@@ -4042,13 +4227,14 @@ fn a_lint_preflight_reads_a_path_git_would_quote() {
 
     let (out, log) = tree.lint_with("main", quoted);
     let t = both(&out);
-    assert!(
-        ran_workspace_clippy(&log),
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("-p boss-a"),
         "the car's only change is crates/core/boss-a/src/café.rs, so --lint must run \
-         workspace clippy; a git-quoted spelling mapped to no crate. cargo was asked:\n{log}\n{t}"
+         clippy on boss-a; a git-quoted spelling mapped to no crate. cargo was asked:\n{log}\n{t}"
     );
     assert!(
-        t.contains("workspace clippy, including dependents of boss-a"),
+        t.contains("pre-flight: clippy on boss-a — the crates that depend on them are the gate's"),
         "the scope names the crate the file is in:\n{t}"
     );
     assert!(!t.contains("no crate implied"), "{t}");
@@ -4116,7 +4302,7 @@ fn a_lint_preflight_refuses_an_untracked_file_whose_name_holds_a_newline() {
              name became an empty substitution and --lint exited 0:\n{t}"
         );
         assert!(
-            !ran_workspace_clippy(&log),
+            clippy_scope(&log).is_none(),
             "[{tag}] a refusal compiles nothing:\n{log}"
         );
         assert!(
@@ -4213,12 +4399,12 @@ fn a_lint_preflight_scopes_a_car_whose_only_change_has_a_newline_in_its_name() {
         let (out, log) = tree.lint("main");
         let t = both(&out);
         assert!(
-            ran_workspace_clippy(&log),
+            clippy_scope(&log).is_some_and(|s| s.contains("-p boss-jobs")),
             "[{read}] a workflow bundle scopes boss-jobs whatever bytes its name holds; split \
              at the newline it mapped to no crate. cargo was asked:\n{log}\n{t}"
         );
         assert!(
-            t.contains("workspace clippy, including dependents of boss-jobs"),
+            t.contains("pre-flight: clippy on") && t.contains("boss-jobs"),
             "[{read}] the scope names boss-jobs:\n{t}"
         );
         assert!(!t.contains("no crate implied"), "[{read}] {t}");

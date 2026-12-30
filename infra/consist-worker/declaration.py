@@ -187,10 +187,32 @@ def recognized_as(template, job):
         return False
 
 
+def standing(job):
+    """The Job without the marks the API writes while it is being deleted.
+
+    Backlog 691d0ba4: a worker read between its retirement and its removal
+    was reported as declared by nothing, and the daily sweep stayed open on
+    it. Which file declares a Job does not change when its deletion starts.
+    Only the readers of declarations use this: `normalized` keeps the marks,
+    so every door that launches or runs still refuses a retiring worker. A
+    finalizer other than the deletion's own stays, and is a mismatch.
+    """
+    if job["metadata"].get("deletionTimestamp") is None:
+        return job
+    job = copy.deepcopy(job)
+    md = job["metadata"]
+    for key in ("deletionTimestamp", "deletionGracePeriodSeconds"):
+        md.pop(key, None)
+    if md.get("finalizers") in (["foregroundDeletion"], ["orphan"]):
+        del md["finalizers"]
+    return job
+
+
 def recognized(template, job):
     try:
         shapes = list(generations(template))
-    except (KeyError, TypeError, IndexError):
+        job = standing(job)
+    except (KeyError, TypeError, IndexError, AttributeError):
         return False
     return any(recognized_as(shape, job) for shape in shapes)
 

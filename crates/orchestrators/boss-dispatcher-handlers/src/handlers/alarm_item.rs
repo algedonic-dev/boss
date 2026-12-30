@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(sent[1].1["priority"], 800);
         assert_eq!(
             sent[1].1["expected"],
-            json!({"priority": "scheduled", "metadata": {"priority_changes": [lowering]}})
+            json!({"priority": 100, "metadata": {"priority_changes": [lowering]}})
         );
 
         let quiet = super::super::listing_stub::serve(vec![]).await;

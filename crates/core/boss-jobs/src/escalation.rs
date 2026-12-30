@@ -67,11 +67,12 @@ impl Default for EscalationConfig {
 /// returns `AccountWithContacts` with `#[serde(flatten)]` on the
 /// Account fields, so on the wire `tier` and `name` sit at the
 /// top level alongside `contacts`; this struct must decode that
-/// flat shape, not a nested `{ "account": { tier, name } }`.
+/// flat shape, not a nested `{ "account": { tier, name } }`. Both are
+/// null on an account nobody has filled in (backlog e160f821).
 #[derive(Debug, Deserialize)]
 struct AccountSummary {
-    tier: String,
-    name: String,
+    tier: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,14 +276,14 @@ async fn handle_event(
     };
 
     let account = fetch_account(client, &config.accounts_url, &account_id).await?;
-    if !tier_triggers(&account.tier) {
+    let Some(tier) = account.tier.filter(|tier| tier_triggers(tier)) else {
         debug!(
-            tier = %account.tier,
             account = %account_id,
-            "escalation: account tier below threshold"
+            "escalation: account tier below threshold, or none"
         );
         return Ok(());
-    }
+    };
+    let account_name = account.name.unwrap_or_else(|| account_id.clone());
 
     let employees = fetch_employees(client, &config.people_url).await?;
     let recipients: Vec<&Employee> = employees
@@ -297,8 +298,7 @@ async fn handle_event(
     let subject = format!(
         "[Escalation] {priority} ticket on {tier} account {name}",
         priority = job.priority,
-        tier = account.tier,
-        name = account.name,
+        name = account_name,
     );
     let body = format!(
         "A {priority}-priority {kind} job landed on {name} ({tier} tier).\n\n\
@@ -306,8 +306,7 @@ async fn handle_event(
         Open the Job detail to review and assign follow-up.",
         priority = job.priority,
         kind = job.kind,
-        name = account.name,
-        tier = account.tier,
+        name = account_name,
         title = job.title,
         job_id = job.id,
     );
@@ -332,7 +331,7 @@ async fn handle_event(
 
     info!(
         account = %account_id,
-        tier = %account.tier,
+        tier = %tier,
         priority = %job.priority,
         job = %job.id,
         "escalation: signals sent"
@@ -654,7 +653,89 @@ mod tests {
         });
         let summary: AccountSummary =
             serde_json::from_value(body).expect("AccountSummary decodes the flat wire shape");
-        assert_eq!(summary.tier, "gold");
-        assert_eq!(summary.name, "Hopswell Brewing");
+        assert_eq!(summary.tier.as_deref(), Some("gold"));
+        assert_eq!(summary.name.as_deref(), Some("Hopswell Brewing"));
+    }
+
+    /// What the router does with an urgent packet about an account whose
+    /// row is `account`: how it settles, and every signal it sent.
+    async fn routed(account: serde_json::Value) -> (Result<(), String>, Vec<serde_json::Value>) {
+        use axum::Json;
+        use axum::routing::{get, post};
+        // The executive set is the whole test program's, so this names a
+        // role no other test does.
+        const EXEC: &str = "executive-of-the-escalation-tests";
+        boss_core::roles::init_executive_roles([EXEC.to_string()]);
+        let sent: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let kept = sent.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/people/accounts/{id}",
+                get(move || async move { Json(account) }),
+            )
+            .route(
+                "/api/people",
+                get(|| async {
+                    Json(serde_json::json!([{"id": "emp-9", "role": EXEC, "name": "Pat"}]))
+                }),
+            )
+            .route(
+                "/api/messages/send",
+                post(move |Json(body): Json<serde_json::Value>| async move {
+                    kept.lock().unwrap().push(body);
+                    axum::http::StatusCode::CREATED
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = EscalationConfig {
+            people_url: base.clone(),
+            accounts_url: base.clone(),
+            messages_url: base,
+            request_timeout: Duration::MAX,
+        };
+        let job = Job {
+            id: boss_core::job::JobId::new(),
+            kind: "field-service".into(),
+            workflow_version: 1,
+            subject: Subject::new("account", "account-42"),
+            title: "Test".into(),
+            owner_id: "emp-1".into(),
+            status: boss_core::job::JobStatus::Open,
+            priority: Priority::Urgent,
+            opened_on: chrono::NaiveDate::default(),
+            opened_at: None,
+            due_on: None,
+            closed_on: None,
+            metadata: serde_json::Value::Null,
+            tags: vec![],
+            partition: boss_core::partition::Partition::Real,
+        };
+        let payload = serde_json::to_value(&job).unwrap();
+        let event = Event::new("jobs", JOB_CREATED, payload, chrono::DateTime::UNIX_EPOCH);
+        let http = client(Duration::MAX).unwrap();
+        let settled = handle_event(&http, &config, &event).await;
+        let sent = sent.lock().unwrap().clone();
+        (settled, sent)
+    }
+
+    /// Backlog e160f821: a null tier did not decode, so an urgent packet
+    /// on such an account was redelivered as a failure instead of passed
+    /// over. Both accounts of the company had none on 2026-12-29.
+    #[tokio::test]
+    async fn an_account_without_a_tier_is_below_the_threshold() {
+        let (settled, sent) = routed(serde_json::json!({"name": "Pat", "tier": null})).await;
+        assert_eq!(settled, Ok(()));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_gold_account_without_a_name_is_told_by_its_id() {
+        let (settled, sent) = routed(serde_json::json!({"name": null, "tier": "gold"})).await;
+        assert_eq!(settled, Ok(()));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let subject = sent[0]["subject"].as_str().unwrap();
+        assert!(subject.contains("gold account account-42"), "{subject}");
     }
 }

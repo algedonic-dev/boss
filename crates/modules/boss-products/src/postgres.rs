@@ -6,8 +6,8 @@ use sqlx::PgPool;
 
 use crate::delta;
 use crate::port::{
-    InventoryDeltaResult, ProductsError, ProductsRepository, refuse_nul, refuse_nul_in_product,
-    unregistered,
+    InventoryDeltaResult, ProductsError, ProductsRepository, applied_elsewhere, refuse_nul,
+    refuse_nul_in_product, unregistered,
 };
 use crate::types::{JeRecorded, Product, ProductInventory};
 
@@ -18,6 +18,27 @@ pub struct PgProducts {
 impl PgProducts {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// The answer to a produce or consume whose `source_id` was applied
+    /// by another delivery: the row as it stands, and no GL move. The
+    /// caller has dropped its transaction, so nothing it wrote remains.
+    async fn already_applied(
+        &self,
+        sku: &str,
+        location_id: &str,
+        source_id: &str,
+    ) -> Result<InventoryDeltaResult, ProductsError> {
+        let inventory = self
+            .inventory_for(sku)
+            .await?
+            .into_iter()
+            .find(|r| r.location_id == location_id)
+            .ok_or_else(|| applied_elsewhere(sku, location_id, source_id))?;
+        Ok(InventoryDeltaResult {
+            inventory,
+            gl_move: None,
+        })
     }
 }
 
@@ -394,27 +415,6 @@ impl ProductsRepository for PgProducts {
             .await
             .map_err(|e| ProductsError::Storage(e.to_string()))?;
 
-        // Idempotency guard — `on_hand += qty` is relative, so a
-        // redelivered produce (at-least-once delivery) would double-count.
-        // The WIP→FG fact is the proof-of-application; if it already
-        // exists, return the current row unchanged. Sound for cost-bearing
-        // produces (the only ones that write a fact); the brewery always
-        // derives a cost, so this covers it.
-        if fact_exists(
-            &mut tx,
-            "finance.inventory.transferred",
-            "products_produce",
-            &source_id,
-        )
-        .await?
-            && let Some(row) = current_inventory_row(&mut tx, sku, location_id).await?
-        {
-            return Ok(InventoryDeltaResult {
-                inventory: row.into(),
-                gl_move: None,
-            });
-        }
-
         // updated_at binds the stamp's instant on both arms — the
         // `products.inventory.upserted` event this write emits is
         // replayed with ev.ts (= stamp.timestamp) in the same column,
@@ -456,6 +456,30 @@ impl ProductsRepository for PgProducts {
         .await
         .map_err(|e| write_err(e, sku))?;
 
+        // Idempotency guard — `on_hand += qty` is relative, so a
+        // redelivered produce (at-least-once delivery) would double-count.
+        // The WIP→FG fact is the proof-of-application; if it already
+        // exists, undo the units added above and return the current row
+        // unchanged. Sound for cost-bearing produces (the only ones that
+        // write a fact); the brewery always derives a cost, so this
+        // covers it. It runs AFTER the upsert because the upsert is what
+        // takes the row's lock, and the only thing that does for a
+        // product's first produce, which has no row to SELECT ... FOR
+        // UPDATE: read before the lock, two deliveries of one source_id
+        // at the same instant both found no fact and both added the
+        // units (backlog 35bc4209; boss-inventory's was 33af9e59).
+        if fact_exists(
+            &mut tx,
+            delta::TRANSFER_FACT,
+            delta::PRODUCE_SOURCE,
+            &source_id,
+        )
+        .await?
+        {
+            drop(tx);
+            return self.already_applied(sku, location_id, &source_id).await;
+        }
+
         // WIP→FG cost transfer, only when the caller knew the
         // standard cost per unit. When unit_cost_cents is None, FG
         // gets the units but the GL doesn't move — same shape as
@@ -465,7 +489,11 @@ impl ProductsRepository for PgProducts {
         {
             // The one WIP→FG move both adapters answer (delta.rs).
             let gl = delta::produced_move(sku, location_id, qty, total, now, source_id);
-            insert_fact(
+            // The insert waits for another delivery's uncommitted fact.
+            // Not inserted = that delivery applied the move at another
+            // location at this instant, so each held its own row and the
+            // guard saw no fact. Undo this one.
+            if !insert_fact(
                 &mut tx,
                 delta::TRANSFER_FACT,
                 gl.happened_on,
@@ -473,7 +501,11 @@ impl ProductsRepository for PgProducts {
                 delta::PRODUCE_SOURCE,
                 &gl.source_id,
             )
-            .await?;
+            .await?
+            {
+                drop(tx);
+                return self.already_applied(sku, location_id, &gl.source_id).await;
+            }
             Some(gl)
         } else {
             None
@@ -545,30 +577,10 @@ impl ProductsRepository for PgProducts {
             .await
             .map_err(|e| ProductsError::Storage(e.to_string()))?;
 
-        // Idempotency guard — `on_hand -= qty` is relative, so a
-        // redelivered consume would double-decrement (and could spuriously
-        // fail the `on_hand >= qty` check once stock has fallen). The COGS
-        // fact is the proof-of-application; if it exists, return the
-        // current row unchanged. Sound for cost-bearing consumes (those
-        // that write a fact); a zero-production-cost FG row (early starter
-        // inventory with no basis) writes none and isn't guarded — no GL
-        // impact, and the seeded brewery costs its opening FG.
-        if fact_exists(
-            &mut tx,
-            "finance.cogs.recognized",
-            "products_consume",
-            &source_id,
-        )
-        .await?
-            && let Some(row) = current_inventory_row(&mut tx, sku, location_id).await?
-        {
-            return Ok(InventoryDeltaResult {
-                inventory: row.into(),
-                gl_move: None,
-            });
-        }
-
-        // Read under lock, compute the exact drain once, apply it.
+        // Read under lock FIRST, then run the guard, as in produce: read
+        // before the lock, two deliveries of one source_id at the same
+        // instant both took the units, against one COGS fact (backlog
+        // 35bc4209).
         let before: Option<(i32, i64)> = sqlx::query_as(
             "SELECT on_hand, value_cents FROM finished_product_inventory \
              WHERE product_sku = $1 AND location_id = $2 FOR UPDATE",
@@ -578,6 +590,21 @@ impl ProductsRepository for PgProducts {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| ProductsError::Storage(e.to_string()))?;
+
+        // Idempotency guard — `on_hand -= qty` is relative, so a
+        // redelivered consume would double-decrement (and could spuriously
+        // fail the `on_hand >= qty` check once stock has fallen). The COGS
+        // fact is the proof-of-application; if it exists, return the
+        // current row unchanged. Sound for cost-bearing consumes (those
+        // that write a fact); a zero-production-cost FG row (early starter
+        // inventory with no basis) writes none and isn't guarded — no GL
+        // impact, and the seeded brewery costs its opening FG.
+        if fact_exists(&mut tx, delta::COGS_FACT, delta::CONSUME_SOURCE, &source_id).await? {
+            drop(tx);
+            return self.already_applied(sku, location_id, &source_id).await;
+        }
+
+        // Compute the exact drain once, from the row read under lock.
         let drained_cents = match before {
             Some((on_hand_before, value_before)) if on_hand_before >= qty => {
                 delta::drained_cents(on_hand_before, value_before, qty)
@@ -628,7 +655,11 @@ impl ProductsRepository for PgProducts {
                         now,
                         source_id,
                     );
-                    insert_fact(
+                    // Not inserted = the same delivery applied at another
+                    // location at this instant (the invoice handler picks
+                    // the fullest row each time), so each held its own row
+                    // and the guard saw no fact. Undo this one.
+                    if !insert_fact(
                         &mut tx,
                         delta::COGS_FACT,
                         gl.happened_on,
@@ -636,7 +667,11 @@ impl ProductsRepository for PgProducts {
                         delta::CONSUME_SOURCE,
                         &gl.source_id,
                     )
-                    .await?;
+                    .await?
+                    {
+                        drop(tx);
+                        return self.already_applied(sku, location_id, &gl.source_id).await;
+                    }
                     Some(gl)
                 } else {
                     None
@@ -710,26 +745,6 @@ async fn fact_exists(
     Ok(row.is_some())
 }
 
-/// Current FG inventory row for `(sku, location_id)` within a tx — used to
-/// return an unchanged result when the idempotency guard skips a mutation.
-async fn current_inventory_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    sku: &str,
-    location_id: &str,
-) -> Result<Option<InventoryRow>, ProductsError> {
-    sqlx::query_as(
-        "SELECT product_sku, location_id, on_hand, reserved, \
-                value_cents, production_cost_cents, updated_at \
-         FROM finished_product_inventory \
-         WHERE product_sku = $1 AND location_id = $2",
-    )
-    .bind(sku)
-    .bind(location_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| ProductsError::Storage(e.to_string()))
-}
-
 /// Insert a `financial_facts` row in the given tx + project it
 /// via the ledger's posting rules. Mirrors
 /// `boss-inventory::postgres::insert_fact` — same idempotency
@@ -743,39 +758,22 @@ async fn insert_fact(
     source_table: &str,
     source_id: &str,
 ) -> Result<bool, ProductsError> {
-    let result = sqlx::query(
-        "INSERT INTO financial_facts \
-            (id, kind, happened_on, payload, source_table, source_id, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'products') \
-         ON CONFLICT (kind, source_table, source_id) DO NOTHING",
+    let recorded = boss_ledger::record_fact_in_tx(
+        tx,
+        boss_ledger::FactWrite {
+            kind,
+            happened_on,
+            payload,
+            source_table: Some(source_table),
+            source_id: Some(source_id),
+            created_by: "products",
+        },
     )
-    .bind(boss_ledger::deterministic_fact_id(
-        kind,
-        source_table,
-        source_id,
-    ))
-    .bind(kind)
-    .bind(happened_on)
-    .bind(payload)
-    .bind(source_table)
-    .bind(source_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| ProductsError::Storage(e.to_string()))?;
-
-    let (fact_id,): (uuid::Uuid,) = sqlx::query_as(
-        "SELECT id FROM financial_facts \
-         WHERE kind = $1 AND source_table = $2 AND source_id = $3",
-    )
-    .bind(kind)
-    .bind(source_table)
-    .bind(source_id)
-    .fetch_one(&mut **tx)
     .await
     .map_err(|e| ProductsError::Storage(e.to_string()))?;
 
     let fact_ref = boss_ledger::FactRef {
-        id: fact_id,
+        id: recorded.id,
         kind,
         happened_on,
         payload,
@@ -783,7 +781,7 @@ async fn insert_fact(
     boss_ledger::post_fact_in_tx(tx, &fact_ref)
         .await
         .map_err(|e| ProductsError::Storage(format!("ledger post failed: {e}")))?;
-    Ok(result.rows_affected() > 0)
+    Ok(recorded.inserted)
 }
 
 #[derive(sqlx::FromRow)]

@@ -745,6 +745,15 @@ fn two_prompts_at_once_on_an_ended_packet_open_one_successor() {
     f.no_continuation(SESSION, "emp-david");
     std::fs::write(f.root.join("filed-distinct"), "").unwrap();
     std::fs::write(f.root.join("get-barrier"), "").unwrap();
+    // The lock is the real one and its wait is long. The hook's own is five
+    // seconds, and the barrier keeps the holder two of them: on a busy node
+    // the second prompt gave the wait up, counted nothing as it should, and
+    // this test failed (gate fc3aa496). A prompt that loses the wait has a
+    // test of its own.
+    write_exec(
+        &f.bin.join("flock"),
+        "#!/usr/bin/env bash\n[ \"$1 $2\" = '-w 5' ] || exit 64\nPATH=/usr/bin:/bin exec flock -w 120 \"$3\"\n",
+    );
     let payload = r#"{"session_id":"s-1","cwd":"/work/boss","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
     let results = std::thread::scope(|t| {
         let a = t.spawn(|| f.run("prompt-submit.sh", payload, true));

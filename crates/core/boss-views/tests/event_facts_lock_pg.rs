@@ -97,6 +97,72 @@ async fn the_catch_up_waits_on_the_event_facts_lock() {
     assert_released(&db.pool).await;
 }
 
+/// The projection as it stood while each fact carried the log's payload,
+/// one event behind the log.
+async fn with_copies(pool: &sqlx::PgPool) {
+    for _ in 0..3 {
+        write_event(pool).await;
+    }
+    sqlx::query(
+        "INSERT INTO event_facts (audit_id, event_id, kind, source, occurred_at, payload) \
+         SELECT id, event_id, kind, source, timestamp, payload FROM audit_log",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    write_event(pool).await;
+}
+
+/// Rows projected, and how many of them carry a payload copy.
+async fn standing(pool: &sqlx::PgPool) -> (i64, i64) {
+    sqlx::query_as("SELECT COUNT(*), COUNT(payload) FROM event_facts")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Backlog 8cc35437: the catch-up takes the copies off once, by filling
+/// the table again, and from then on only follows the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catch_up_sheds_payload_copies_once() {
+    let db = TestDb::new().await;
+    with_copies(&db.pool).await;
+    let report = boss_views::catch_up_event_facts(&db.pool).await.unwrap();
+    assert_eq!(report.rows_projected, 4);
+    assert_eq!(standing(&db.pool).await, (4, 0));
+
+    write_event(&db.pool).await;
+    let report = boss_views::catch_up_event_facts(&db.pool).await.unwrap();
+    assert_eq!(report.rows_projected, 1, "filled once, then followed");
+    assert_eq!(standing(&db.pool).await, (5, 0));
+    assert_released(&db.pool).await;
+}
+
+/// The nightly dump holds every table for as long as it runs. A catch-up
+/// beside it still follows the log and leaves the copies for later.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_in_a_table_in_use_wait_for_a_later_run() {
+    let db = TestDb::new().await;
+    with_copies(&db.pool).await;
+    let mut dump = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE event_facts IN ACCESS SHARE MODE")
+        .execute(&mut *dump)
+        .await
+        .unwrap();
+    let run = boss_views::catch_up_event_facts(&db.pool);
+    let report = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("it does not wait for the reader to finish")
+        .unwrap();
+    assert_eq!(report.rows_projected, 1);
+    assert_eq!(standing(&db.pool).await, (4, 3));
+    assert_released(&db.pool).await;
+
+    dump.rollback().await.unwrap();
+    boss_views::catch_up_event_facts(&db.pool).await.unwrap();
+    assert_eq!(standing(&db.pool).await, (4, 0));
+}
+
 /// A client can finish closing before PostgreSQL receives Terminate.
 /// Hold that real protocol message to make the gate's release race
 /// deterministic, without delaying the queries or their responses.

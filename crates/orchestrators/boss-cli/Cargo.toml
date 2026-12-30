@@ -115,6 +115,10 @@ flate2 = "1"
 # `kill` binary to shell out to. Already in the lock (tempfile depends on it);
 # `process` adds modules, not crates.
 rustix = { version = "1", features = ["process", "fs"] }
+# `boss orient` stops its inventory helper on a signal and then ends BY that
+# signal, which means putting the default disposition back (backlog bf860da3).
+# rustix has no stable call for it. Already in the lock (tokio depends on it).
+libc = "0.2"
 # The dock replay diagnostic bounds its concurrent audit reads in orient.
 futures = { workspace = true }
 # `boss check` applies the station's budget to the parsed Job before launch.

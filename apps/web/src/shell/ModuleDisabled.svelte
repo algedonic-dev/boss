@@ -21,7 +21,7 @@
   let { module, label }: Props = $props();
 </script>
 
-<div class="module-disabled">
+<div class="theme-exec module-disabled">
   <div class="card">
     <h1>Not enabled for this tenant</h1>
     <p>
@@ -52,7 +52,6 @@
     display: flex;
     align-items: flex-start;
     justify-content: center;
-    padding: 60px 20px;
   }
   .card {
     max-width: 520px;

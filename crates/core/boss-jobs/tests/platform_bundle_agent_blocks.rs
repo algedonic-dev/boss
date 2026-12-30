@@ -81,6 +81,11 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         // idle-actor alarm again. A live read-back and two fields, no
         // car — the analyst setting `triage` and `measure` carry.
         "backlog-item/prove-delivery analyst $2.00 medium",
+        // A required reading and the repair after an adverse one (design
+        // 236e5c94, backlog c1203e84): a read of the live system, and a
+        // build, at the settings `prove-delivery` and `build` carry.
+        "backlog-item/observe analyst $2.00 medium",
+        "backlog-item/rebuild builder $5.00 high",
         "user-feedback/build builder $5.00 high",
         "user-feedback/draft-design analyst $2.00 medium",
         "user-feedback/triage analyst $2.00 medium",
@@ -197,6 +202,13 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         // The default admission duties it extends (631e65d8): a read of
         // one row or field, or a word recorded, is $1.00 low; the two
         // that compare the item with every open one keep the setting.
+        // What a station whose row names no protocol admits with
+        // (backlog 631e65d8): marshal-a-car's own duties, for any packet.
+        "default-station-admission/belongs-here analyst $1.00 low",
+        "default-station-admission/find-duplicate analyst $2.00 medium",
+        "default-station-admission/check-priority-and-tags analyst $1.00 low",
+        "default-station-admission/consider-bundle analyst $2.00 medium",
+        "default-station-admission/record-return analyst $1.00 low",
         "marshal-a-car/belongs-here analyst $1.00 low",
         "marshal-a-car/find-duplicate analyst $2.00 medium",
         "marshal-a-car/check-priority-and-tags analyst $1.00 low",
@@ -215,6 +227,24 @@ fn the_steps_agents_execute_today_declare_their_agent_block() {
         "test-a-change/check-priority-and-tags analyst $1.00 low",
         "test-a-change/consider-bundle analyst $1.00 low",
         "test-a-change/record-return analyst $1.00 low",
+        // The other stations a change goes round (4d416279): the same
+        // duties, and the repair of a red, which is a builder's.
+        "make-a-change/belongs-here analyst $1.00 low",
+        "make-a-change/find-duplicate analyst $1.00 low",
+        "make-a-change/check-priority-and-tags analyst $1.00 low",
+        "make-a-change/consider-bundle analyst $1.00 low",
+        "make-a-change/record-return analyst $1.00 low",
+        "develop-a-change/belongs-here analyst $1.00 low",
+        "develop-a-change/find-duplicate analyst $1.00 low",
+        "develop-a-change/check-priority-and-tags analyst $1.00 low",
+        "develop-a-change/consider-bundle analyst $1.00 low",
+        "develop-a-change/record-return analyst $1.00 low",
+        "load-a-change/belongs-here analyst $1.00 low",
+        "load-a-change/find-duplicate analyst $1.00 low",
+        "load-a-change/check-priority-and-tags analyst $1.00 low",
+        "load-a-change/consider-bundle analyst $1.00 low",
+        "load-a-change/record-return analyst $1.00 low",
+        "develop-a-change/repair builder $5.00 high",
     ]
     .into_iter()
     .map(str::to_string)
@@ -264,7 +294,9 @@ fn every_declared_block_projects_onto_the_materialised_step() {
     let declared = declared(&bundle);
     let mut seen = 0;
     for w in &bundle {
-        let subject = Subject::new(w.subject_kinds[0].as_str(), "probe");
+        // A row that names no subject kind takes a packet about anything.
+        let kind = w.subject_kinds.first().map_or("custom", String::as_str);
+        let subject = Subject::new(kind, "probe");
         let job_metadata = serde_json::json!({});
         let steps = materialize_steps(w, &subject, JobId::new(), &job_metadata, StepId::new);
         for (spec, step) in w.steps.iter().zip(&steps) {

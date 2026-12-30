@@ -610,6 +610,40 @@ reproduce = 'Read the field'
     assert!(item[0].file.is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn filing_a_class_preserves_old_readers_and_unclassified_findings() {
+    let source = "
+[[finding]]
+id = 'F1'
+severity = 'blocking'
+claim = 'Two readers disagree'
+reproduce = 'Compare the two reads'
+class = 'G'
+
+[[finding]]
+id = 'F2'
+severity = 'blocking'
+claim = 'The second write loses evidence'
+reproduce = 'Read the write'
+";
+    let items = structured_findings("changes", "", Some(source))
+        .unwrap()
+        .findings
+        .unwrap();
+    use boss_jobs::review_findings::{CLASSES_KEY, KEY};
+    let mut record = json!({});
+    record_finding_items(&mut record, &items).unwrap();
+    assert_eq!(record[CLASSES_KEY], json!(["G", null]));
+    assert_eq!(record[KEY][0]["id"], "F1");
+    assert_eq!(record[KEY][1]["id"], "F2");
+    assert!(record[KEY][0].get("class").is_none());
+
+    let mut legacy = json!({});
+    record_finding_items(&mut legacy, &items[1..]).unwrap();
+    assert!(legacy.get(CLASSES_KEY).is_none());
+}
+
 struct StructuredFindings {
     findings: Option<Vec<boss_jobs::review_findings::Finding>>,
     prior: Vec<boss_jobs::review_findings::PriorFinding>,
@@ -644,6 +678,7 @@ fn structured_findings(
             Some(vec![Finding {
                 id: "F1".into(),
                 severity: Severity::Blocking,
+                class: None,
                 file: None,
                 line: None,
                 claim: claim.into(),
@@ -655,6 +690,20 @@ fn structured_findings(
         _ => None,
     };
     Ok(StructuredFindings { findings, prior })
+}
+
+fn record_finding_items(
+    record: &mut Value,
+    findings: &[boss_jobs::review_findings::Finding],
+) -> Result<()> {
+    use boss_jobs::review_findings::{CLASSES_KEY, KEY};
+    record[KEY] = serde_json::to_value(findings)?;
+    // Indexes match findings_items. A missing class keeps its position.
+    let classes: Vec<_> = findings.iter().map(|item| item.class.as_deref()).collect();
+    if classes.iter().any(Option::is_some) {
+        record[CLASSES_KEY] = json!(classes);
+    }
+    Ok(())
 }
 
 /// `boss review <car> --verdict <v>`: record the verdict of the run this
@@ -862,7 +911,7 @@ pub(crate) async fn record_judgment_in(
             .original_verdict()
             .is_some_and(|record| record.value.get(items_key).is_none());
     if let Some(items) = items.filter(|_| !legacy_retry) {
-        rec[items_key] = serde_json::to_value(items)?;
+        record_finding_items(&mut rec, &items)?;
     }
     if let Some(members) = members {
         rec["member_verdicts"] = members;

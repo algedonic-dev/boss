@@ -45,6 +45,52 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+/// Validate candidate inputs with the same authored loaders as the seed
+/// and the same viability check as active publication. The caller supplies
+/// both registries from one checkout, so the binary can be built ahead of
+/// the data it judges. Live policy and the gate's other readers are
+/// separate evidence.
+pub(crate) fn check_authored(kind: &str, platform_dir: &std::path::Path) -> Result<()> {
+    use boss_jobs::{seed_loader, station_tree, workflow_lint};
+
+    let workflow_dir = platform_dir.join("workflows");
+    let station_dir = platform_dir.join("stations");
+    for dir in [&workflow_dir, &station_dir] {
+        anyhow::ensure!(dir.is_dir(), "{} is not a bundle directory", dir.display());
+    }
+    let workflows = seed_loader::load_workflows(&workflow_dir)
+        .with_context(|| format!("reading authored workflows from {}", workflow_dir.display()))?;
+    let stations = seed_loader::load_stations(&station_dir)
+        .with_context(|| format!("reading authored stations from {}", station_dir.display()))?;
+    let workflow = workflows
+        .iter()
+        .find(|workflow| workflow.kind == kind)
+        .with_context(|| {
+            format!(
+                "no authored workflow `{kind}` in {}",
+                workflow_dir.display()
+            )
+        })?;
+
+    if let Err(problems) = workflow_lint::gate_active_at(workflow, &stations) {
+        let problems = problems.iter().map(ToString::to_string).collect::<Vec<_>>();
+        bail!(
+            "authored workflow viability failed:\n{}",
+            problems.join("\n")
+        );
+    }
+    let problems = station_tree::validate_protocol_subtree(&workflows, &stations);
+    if !problems.is_empty() {
+        bail!(
+            "authored workflow placement failed:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    println!("boss workflow: {kind} passed authored workflow validation");
+    Ok(())
+}
+
 /// A draft that is not ours is a refusal, not a warning.
 ///
 /// Returns the version of any draft found, so the message can name it.

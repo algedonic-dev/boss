@@ -10,6 +10,10 @@
 //! and the landed policy's decision on them
 //! ([`boss_jobs::build_pool_observe`]).
 //!
+//! Under them it prints the runner's own records, its pull journal and
+//! the robots its ledger holds starts of
+//! ([`boss_jobs::build_pool_records`]).
+//!
 //! A READ, NOTHING MORE. It reserves, pulls, starts and writes nothing,
 //! whatever a row's switch says; a failed read exits non-zero, and a
 //! part that cannot be used is printed UNREAD beside a decision that
@@ -25,17 +29,19 @@ use serde_json::Value;
 
 use boss_jobs::build_pool_observe::{Plan, Reads, plan};
 use boss_jobs::build_pool_plan::{Decision, Hold};
+use boss_jobs::build_pool_records::{Held, held};
 use boss_jobs::build_pool_runner::{RUNNERS_FILE, RunnerRow, Switch, parse_rows};
 use boss_jobs::build_pool_settle::{FILE_DOOR, Judged, Served, ServedSettle};
 use boss_jobs::build_pool_supervisor::PullOutcome;
 use boss_jobs::role_standby::Availability;
 
 /// `boss pool runners` against the system of record.
-pub async fn runners(request: Option<uuid::Uuid>) -> Result<()> {
-    let root = crate::brief::repo_root()?;
-    let text = std::fs::read_to_string(root.join(RUNNERS_FILE))
-        .with_context(|| format!("reading {RUNNERS_FILE}"))?;
-    let rows = parse_rows(&text).map_err(|e| anyhow!("{RUNNERS_FILE}: {e:?}"))?;
+pub async fn runners(
+    request: Option<uuid::Uuid>,
+    records: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let rows = rows(&crate::brief::repo_root()?)?;
+    let records = crate::pool_run::records_dir(records)?;
     let http = crate::sor_client::machine_client()?;
     let capacity = read(&http, "/api/claims/capacity").await?;
     let agents = read(&http, "/api/agents").await?;
@@ -65,6 +71,7 @@ pub async fn runners(request: Option<uuid::Uuid>) -> Result<()> {
     let mut pass = ServedSettle::default();
     for row in &rows {
         print!("{}", render(row, &plan(row, &reads)));
+        print!("{}", kept(&held(&records, &jobs, row.identity())));
         if let Some(request) = request {
             let judged = settle(&http, bases, &mut pass, row, request).await;
             println!("  settle    {}", settled(&judged));
@@ -73,17 +80,54 @@ pub async fn runners(request: Option<uuid::Uuid>) -> Result<()> {
     Ok(())
 }
 
+/// The rows of the checkout at `root`.
+pub(crate) fn rows(root: &std::path::Path) -> Result<Vec<RunnerRow>> {
+    let text = std::fs::read_to_string(root.join(RUNNERS_FILE))
+        .with_context(|| format!("reading {RUNNERS_FILE}"))?;
+    parse_rows(&text).map_err(|e| anyhow!("{RUNNERS_FILE}: {e:?}"))
+}
+
+/// The lines of one runner's own records.
+fn kept(held: &Result<Held, String>) -> String {
+    let held = match held {
+        Ok(held) => held,
+        Err(why) => return format!("  records   UNREAD: {why}\n"),
+    };
+    let journal = match &held.journal {
+        None => "not started".to_string(),
+        Some(None) => "started, with no pull of this pool yet".into(),
+        Some(Some(journal)) => match journal.pending_request_id() {
+            Some(request) => format!(
+                "attempt {} is outstanding under request {request}",
+                journal.attempt()
+            ),
+            None => format!("attempt {} is settled", journal.attempt()),
+        },
+    };
+    let robots = match &held.starts {
+        None => "no ledger".to_string(),
+        Some(starts) => match starts.last() {
+            None => "none started".into(),
+            Some(last) => format!(
+                "starts of {} attempts kept, the last attempt {last}",
+                starts.len()
+            ),
+        },
+    };
+    format!("  journal   {journal}\n  ledger    {robots}\n")
+}
+
 /// Where the seam's reads are served: the jobs API, and the content
 /// service for the file a run cites (review 16acab45 F1), which the jobs
 /// API does not serve.
 #[derive(Clone, Copy)]
-struct Bases<'b> {
-    jobs: &'b str,
-    content: &'b str,
+pub(crate) struct Bases<'b> {
+    pub(crate) jobs: &'b str,
+    pub(crate) content: &'b str,
 }
 
 impl Bases<'_> {
-    fn serving(&self, path: &str) -> &str {
+    pub(crate) fn serving(&self, path: &str) -> &str {
         if path.starts_with(FILE_DOOR) {
             self.content
         } else {
@@ -114,16 +158,33 @@ async fn settle<'a>(
     }
 }
 
-async fn served(
+pub(crate) async fn served(
     http: &crate::machine_http::MachineClient,
     base: &str,
     path: &str,
 ) -> Result<Served> {
-    let get = reqwest::Method::GET;
-    let signature = crate::identity::signature_for(&get, path, crate::identity::caller());
-    let (status, body) =
-        crate::sor_client::api_response_at_signed_with(http, base, get, path, None, signature, &[])
-            .await?;
+    asked(http, base, reqwest::Method::GET, path, None).await
+}
+
+/// What `path` on `base` answers the caller, whatever its status.
+pub(crate) async fn asked(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    method: reqwest::Method,
+    path: &str,
+    payload: Option<Value>,
+) -> Result<Served> {
+    let signature = crate::identity::signature_for(&method, path, crate::identity::caller());
+    let (status, body) = crate::sor_client::api_response_at_signed_with(
+        http,
+        base,
+        method,
+        path,
+        payload,
+        signature,
+        &[],
+    )
+    .await?;
     Ok(Served {
         status: status.as_u16(),
         body: String::from_utf8(body).with_context(|| format!("{path} answered no UTF-8"))?,
@@ -241,7 +302,7 @@ fn availability(availability: Availability) -> String {
     }
 }
 
-fn hold(hold: Hold) -> String {
+pub(crate) fn hold(hold: Hold) -> String {
     match hold {
         Hold::AccountUnread => "the pool or its account is unread".into(),
         Hold::WrongAccount => "the pool belongs to another account".into(),
@@ -326,6 +387,36 @@ mod tests {
             text.ends_with("  decision  HOLD: the gates' feed is unread (switched off, so no runner acts on it)\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_runners_own_records_are_said_as_they_stand() {
+        use boss_jobs::build_pool_plan::PoolIdentity;
+        use boss_jobs::build_pool_supervisor::PullJournal;
+        let owner = PoolIdentity {
+            account: "codex@algedonic.dev",
+            agent: "agent-codex",
+            pool: "robots:sol",
+        };
+        let said = |journal, starts: Option<&[u64]>| {
+            kept(&Ok(Held {
+                journal,
+                starts: starts.map(|starts| starts.iter().copied().collect()),
+            }))
+        };
+        assert_eq!(
+            said(None, None),
+            "  journal   not started\n  ledger    no ledger\n"
+        );
+        assert_eq!(
+            said(Some(None), Some(&[])),
+            "  journal   started, with no pull of this pool yet\n  ledger    none started\n"
+        );
+        assert_eq!(
+            said(Some(Some(PullJournal::new(owner))), Some(&[4, 5])),
+            "  journal   attempt 0 is settled\n  ledger    starts of 2 attempts kept, the last attempt 5\n"
+        );
+        assert_eq!(kept(&Err("x".into())), "  records   UNREAD: x\n");
     }
 
     #[test]

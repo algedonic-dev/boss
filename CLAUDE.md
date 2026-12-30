@@ -896,32 +896,31 @@ a door that stops being true is a defect worth a car.
 - **Before pushing — `infra/gate.sh --lint`.** `--quick` (fmt plus every
   build-free lint, run eight at a time: 23-36 s on the dev pod, measured
   2026-09-25 against 132 s one at a time, backlog dc5b6302; the closing
-  line names the three slowest lints) PLUS workspace clippy when the tree
-  implies a crate, including dependent test targets, PLUS every declared
-  tree-wide pin — the database-free source scans every scoped gate runs,
-  which were 19 of 61 failed W41 car gates (2f0c722a). **The pins make it
-  minutes, not seconds**: on a warm worktree target on the dev pod
-  (2026-10-18, backlog 1c03eeb0) `--lint` took 561 s for a boss-testing
-  change — 47 s of fmt and lints, 123 s of workspace clippy, 387 s for the
-  64 pins run one crate at a time (19347752 runs them in parallel) — so a
-  change that implies no crate still pays about seven and a half minutes.
-  Warm leaf edits reuse
-  cached dependents; a core-type edit pays for the workspace check that
-  catches literals in other crates (4669e9d7, design caa2acc9). Neither is
-  a gate, and both say so: the build and the suites
-  stay unproven either way. Skipping the pre-flight once cost 17 minutes
-  of cluster time to learn that `cargo fmt` had been run on one crate and
-  not another, and `--quick` alone cost two more gates to clippy errors
+  line names the three slowest lints) PLUS clippy on the crates the change
+  implies, their own pins, the tests that read a changed file, the web
+  unit suite, and the few tree-wide pins that say `pre-flight pin` in
+  their headers. **Everything longer is the gate's** (backlog 46e496d6):
+  until 2026-12-29 `--lint` also ran every tree-wide pin and the whole
+  workspace's clippy, a median 25 min, and the gate then ran them again.
+  Ten days of pre-flight logs, 595 of them, said which part caught
+  anything: clippy 21 times, never in a dependent crate alone, and a
+  handful of source scans. A pin that starts catching builders earns the
+  line; one that stops loses it. On its first run
+  (2026-12-29, backlog 46e496d6) `--lint` took 1883 s: a cold worker, a
+  build machine at load 57 and a change to `infra/gate.sh` itself, whose
+  reader tests and pin build were 1178 of them; the eight pins took 124.
+  A core-type edit that breaks a literal in
+  another crate is now found by the gate, not here. Neither is a gate,
+  and both say so: the build and the suites stay unproven either way.
+  Skipping the pre-flight once cost 17 minutes of cluster time to learn
+  that `cargo fmt` had been run on one crate and not another, and `--quick` alone cost two more gates to clippy errors
   `--lint` would have caught — the second of them on 2026-09-21, by a
   session that had read this line (`410e21e2`). Reach for `--quick` alone
-  for a docs-only change: it implies no crate, so `--lint` would add the
-  pins and nothing else, and a pin reads prose rarely (one is
-  the_vsm_mapping_outlives_its_code, on docs/architecture-decisions.md;
-  a docs car's own gate still runs every pin). A change under `infra/` or
-  `apps/` that implies no crate is the opposite case and runs `--lint`:
-  the pins are the checks that read those trees — 55 of the 60 tests/
-  pins name `infra`, and the web-fetch and mirror-URL pins read
-  apps/web/src.
+  for a docs-only change: it implies no crate, so `--lint` would add a few
+  pins and the web unit suite, and a pin reads prose rarely; a docs car's
+  own gate still runs every pin. A change under `infra/` or `apps/` that
+  implies no crate runs `--lint`: its pins and reader tests are what read
+  those trees.
 
 - **Briefing a builder — `boss brief <packet>`.** The packet verbatim
   from the system of record, plus the invariants *derived* from the files

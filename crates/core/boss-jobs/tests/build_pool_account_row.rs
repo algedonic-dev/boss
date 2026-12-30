@@ -195,6 +195,9 @@ impl Launch for Started {
     fn seen_running(&mut self, _: u64) -> Result<bool, String> {
         Ok(false)
     }
+    fn holds_starts(&mut self) -> Result<bool, String> {
+        Ok(!self.0.is_empty())
+    }
 }
 
 /// One runner, its journal on disk and the robots it was asked for.

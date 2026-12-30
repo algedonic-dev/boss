@@ -139,6 +139,7 @@ const HOLDERS: &[(&str, &str)] = &[
     ),
     ("boss-conservation-invariants.yaml", "a chore, as above"),
     ("boss-files-gc.yaml", "a chore, as above"),
+    ("boss-database-integrity.yaml", "a chore, as above"),
     ("boss-ledger-recognize.yaml", "a chore, as above"),
     ("boss-ledger-replay-check.yaml", "a chore, as above"),
     ("boss-messages-events-purge.yaml", "a chore, as above"),

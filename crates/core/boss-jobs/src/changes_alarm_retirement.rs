@@ -1,8 +1,13 @@
-//! Identify when a recorded repair or merge supersedes an UNREPAIRED
+//! Identify when a recorded repair or terminal supersedes an UNREPAIRED
 //! CHANGES alarm. The writer must judge these facts under its transaction.
 
+use boss_core::{
+    actor::ActorId,
+    job::{JobId, Step, StepStatus},
+};
 use chrono::{DateTime, Utc};
-use serde_json::Value as Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
 
 use crate::car_release::{self, held_review};
 
@@ -11,6 +16,69 @@ pub const SCOPE: &str = "changes-unrepaired";
 
 /// Metadata key the repair watch uses to deduplicate an alarm by car.
 pub const CAR_KEY: &str = "changes_unrepaired_car";
+
+pub const FILER: &str = "automation:rule:a-changes-held-car-is-returned-and-alarmed-until-repaired";
+pub const RETIREMENT_ACTOR: &str = "rule:a-superseded-changes-alarm-is-retired";
+
+/// The worker's judgment, rechecked under lock before the step can move.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retirement {
+    pub car: JobId,
+    pub review: JobId,
+    pub reason: StaleReason,
+    #[serde(deserialize_with = "crate::conditional_completion::present_holder")]
+    pub assignee_id: Option<String>,
+}
+
+impl Retirement {
+    pub fn completion(&self) -> crate::conditional_completion::CompletionRequest {
+        use crate::conditional_completion::{CompletionRequest, ExpectedStep};
+
+        let evidence = format!(
+            "Car {} {}. The CHANGES alarm was filed for review {}.",
+            self.car,
+            self.reason.description(),
+            self.review
+        );
+        CompletionRequest {
+            // The conditional-completion event also binds the alarm, step
+            // and caller. An alarm carries a single original review.
+            operation_id: *self.review.inner().as_uuid(),
+            expected: ExpectedStep {
+                status: StepStatus::Ready,
+                assignee_id: self.assignee_id.clone(),
+                version: None,
+            },
+            evidence: serde_json::Map::from_iter([
+                ("disposition".into(), json!("stale")),
+                ("evidence".into(), json!(evidence)),
+                ("cleared_by".into(), json!(RETIREMENT_ACTOR)),
+                (
+                    "changes_alarm_retirement".into(),
+                    json!({
+                        "car": self.car, "review": self.review, "reason": self.reason
+                    }),
+                ),
+            ]),
+        }
+    }
+}
+
+/// A ready machine nomination names the alarm's reader. Claims and
+/// human nominations still belong to their executors.
+pub fn retirement_step(step: &Step) -> bool {
+    matches!(
+        step.spec_slug.as_deref(),
+        Some("triage" | "measure" | "build")
+    ) && step.status == StepStatus::Ready
+        && step.assignee_id.as_deref().is_none_or(|assignee| {
+            matches!(assignee.parse::<ActorId>(), Ok(ActorId::RegisteredAgent(_)))
+                && text(&step.metadata, "/nomination_requested/by")
+                    == "rule:an-alarm-item-is-nominated-to-its-owning-seat"
+                && text(&step.metadata, "/nomination_requested/assignee_id") == assignee
+        })
+}
 
 fn text<'a>(value: &'a Json, pointer: &str) -> &'a str {
     value
@@ -57,11 +125,24 @@ pub fn verdict_at(run: &Json) -> Option<DateTime<Utc>> {
 }
 
 /// The positive evidence that a specific alarm no longer describes the car.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StaleReason {
     HeldHeadChanged,
     CarMerged,
     CarReleased,
+    CarAbandoned,
+}
+
+impl StaleReason {
+    fn description(self) -> &'static str {
+        match self {
+            Self::HeldHeadChanged => "has a different recorded held head",
+            Self::CarMerged => "reached its merged terminal",
+            Self::CarReleased => "has a later recorded review release",
+            Self::CarAbandoned => "reached its abandoned terminal",
+        }
+    }
 }
 
 fn full_object_id(head: &str) -> bool {
@@ -79,10 +160,20 @@ fn recorded_release_supersedes(
     changes: &Changes,
     verdict_at: DateTime<Utc>,
 ) -> Option<StaleReason> {
-    let step = car_release::review_step(car)?;
+    let review = car_release::review_step(car)?;
+    if text(review, "/spec_slug") != crate::car::REVIEW_SLUG
+        || crate::car::has_operator_stop(review.get("metadata")?)
+    {
+        return None;
+    }
+    let phased = car_release::separate_release_step(car).is_some();
+    let step = if phased {
+        car_release::release_phase(car)?
+    } else {
+        review
+    };
     let metadata = step.get("metadata")?;
-    if text(step, "/spec_slug") != crate::car::REVIEW_SLUG
-        || !matches!(text(step, "/status"), "ready" | "active" | "completed")
+    if !matches!(text(step, "/status"), "ready" | "active" | "completed")
         || crate::car::has_operator_stop(metadata)
         || !matches!(
             metadata.get("hold"),
@@ -91,8 +182,11 @@ fn recorded_release_supersedes(
     {
         return None;
     }
-    let release = crate::car::released_review(car)?;
+    let release = car_release::recorded_release(car)?;
     let head = text(release, "/sha");
+    if phased {
+        car_release::boards_on_its_release(car, head).ok()?;
+    }
     let run = uuid::Uuid::parse_str(text(release, "/review")).ok()?;
     let original_run = uuid::Uuid::parse_str(&changes.run).ok()?;
     let at = DateTime::parse_from_rfc3339(text(release, "/at"))
@@ -143,14 +237,22 @@ pub fn classify_stale_alarm(alarm: &Json, review: &Json, car: &Json) -> Option<S
     }
 
     match text(car, "/status") {
-        "closed"
-            if car.get("steps")?.as_array()?.iter().any(|step| {
-                text(step, "/spec_slug") == "merged"
-                    && text(step, "/status") == "completed"
-                    && text(step, "/metadata/outcome_kind") == "completed"
-            }) =>
-        {
-            Some(StaleReason::CarMerged)
+        "closed" => {
+            let mut terminals = car.get("steps")?.as_array()?.iter().filter_map(|step| {
+                if text(step, "/status") != "completed" {
+                    return None;
+                }
+                match (
+                    text(step, "/spec_slug"),
+                    text(step, "/metadata/outcome_kind"),
+                ) {
+                    ("merged", "completed") => Some(StaleReason::CarMerged),
+                    ("abandoned", "aborted") => Some(StaleReason::CarAbandoned),
+                    _ => None,
+                }
+            });
+            let terminal = terminals.next()?;
+            terminals.next().is_none().then_some(terminal)
         }
         "open" if held_review(car).is_some_and(|step| text(step, "/spec_slug") == "review") => {
             let held = car_release::hold_sha(car)?;
@@ -233,6 +335,22 @@ mod tests {
     }
 
     #[test]
+    fn abandonment_requires_the_completed_abandonment_terminal() {
+        let mut car = json!({
+            "id": CAR, "kind": "ship-a-change", "status": "closed",
+            "metadata": {"abandoned": "true"},
+            "steps": [{"spec_slug": "abandoned", "status": "completed",
+                       "metadata": {"outcome_kind": "aborted"}}]
+        });
+        assert_eq!(
+            classify_stale_alarm(&alarm(), &review(), &car),
+            Some(StaleReason::CarAbandoned)
+        );
+        car["steps"][0]["status"] = json!("skipped");
+        assert_eq!(classify_stale_alarm(&alarm(), &review(), &car), None);
+    }
+
+    #[test]
     fn positive_merge_evidence_can_supersede_without_a_current_held_head() {
         let mut car = json!({
             "id": CAR, "kind": "ship-a-change", "status": "closed",
@@ -303,6 +421,26 @@ mod tests {
             );
         }
         car["steps"][0]["metadata"]["release"] = json!({});
+        assert_eq!(classify_stale_alarm(&alarm(), &review(), &car), None);
+    }
+
+    #[test]
+    fn a_separate_release_step_has_to_carry_the_standing_release() {
+        let mut car = held(H2);
+        let mut release =
+            car_release::release_record(H2, OTHER, "emp-david", "2026-11-27T22:10:00Z", H1);
+        release["review_source"] = json!({"head": H2});
+        car["steps"] = json!([
+            {"spec_slug": "review", "status": "completed", "metadata": {}},
+            {"spec_slug": "release", "status": "completed", "metadata": {
+                "hold_sha": H2, "release": release,
+            }},
+        ]);
+        assert_eq!(
+            classify_stale_alarm(&alarm(), &review(), &car),
+            Some(StaleReason::CarReleased)
+        );
+        car["steps"][1]["metadata"]["hold"] = json!("fresh hold");
         assert_eq!(classify_stale_alarm(&alarm(), &review(), &car), None);
     }
 

@@ -135,6 +135,8 @@ _finish() {
     if [ "$rc" -ne 0 ]; then
         run_summary_field failed_stage "$STAGE"
     fi
+    # What this run's alert spool still holds (cluster-deploy-lib.sh).
+    record_alert_spool || true
     if [ -n "${ROLL_WINDOW_DIR:-}" ]; then
         local receipt ns
         for receipt in "$ROLL_WINDOW_DIR"/*.from; do

@@ -76,10 +76,10 @@ fn clip(text: &str, chars: usize) -> String {
 pub struct Attempt {
     /// The door, as `METHOD route`.
     pub door: &'static str,
-    /// `rule` or `override`.
+    /// `rule`, `override`, or `packet` for a signed change's.
     pub target_kind: &'static str,
     /// The rule's id, or the override's — for a new override, with the
-    /// (user, action, resource) it is about.
+    /// (user, action, resource) it is about — or the packet's.
     pub target: String,
     by: User,
 }
@@ -91,6 +91,13 @@ impl Attempt {
             target_kind: "rule",
             target: clip(id, MAX_ID_CHARS),
             by: by.clone(),
+        }
+    }
+
+    pub fn on_packet(door: &'static str, by: &User, id: &str) -> Self {
+        Self {
+            target_kind: "packet",
+            ..Self::on_rule(door, by, id)
         }
     }
 

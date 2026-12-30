@@ -570,10 +570,10 @@ pub(crate) async fn started_with_worker_at(
         && !records_a_binding(job)
         && job.pointer("/metadata/repair/continuation_head").is_some()
     {
-        let output = tokio::process::Command::from(crate::git_auth::command())
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD"])
+        let mut git = crate::git_auth::command();
+        git.arg("-C").arg(root).args(["rev-parse", "HEAD"]);
+        let output = git
+            .into_async()?
             .output()
             .await
             .context("reading the repair continuation checkout")?;
@@ -1417,6 +1417,7 @@ pub(crate) async fn started(
         &crate::dispatch_worker::Published,
     )
     .await?;
+    crate::run_lines::start(&run);
     // THE CAR IS ADMITTED AT BUILD (backlog 68a8726e, design 689d1f7f
     // car 1). Here, and not when the run is opened, because this is the
     // first moment the BRANCH is known: the builder cuts it before binding

@@ -139,15 +139,29 @@
 # slow to batch), or car-gate wait not falling within a day. Compare
 # departure gaps, empty-dock skips and cars per train after publication.
 #
+# VERSION 13 WAITS FOR THREE CARS (backlog d4b0fd79, David, 2026-12-29).
+# It was published live first, at 15:37Z; this file now says the same, so
+# the next author who bumps from it does not collide as v7 did.
+#
+# Measured over the 24 h to 15:30Z: 17 trains carried 50 cars, 6 of them
+# carrying one or two. Their gates used 19.3 of about 92 lane-hours, at a
+# median of 66 min each. A train held the track about 80 min, so v12's
+# cooldown of 60 no longer bound anything and trains left back to back.
+#
+# Two limits of this number. The depth probe (`probe_dock_depth`) counts a
+# garaged car, which cannot board, so one can stand in for a ready car.
+# And one or two ready cars wait for a third or for the next window of
+# `train-window` (06:05 and 18:05 UTC), so for up to twelve hours.
+#
 # To change this rule, bump `version` — and check the LIVE lineage
 # first (`GET /api/cadence/rules/<name>/versions`), not just this file.
 # ---------------------------------------------------------------------------
 
 [[cadence_rule]]
 name = "train-board-on-dock-depth"
-version = 12
+version = 13
 status = "active"
 verb = "board"
 basis = "queue-depth"
-min_dock_depth = 1
+min_dock_depth = 3
 cooldown_minutes = 60

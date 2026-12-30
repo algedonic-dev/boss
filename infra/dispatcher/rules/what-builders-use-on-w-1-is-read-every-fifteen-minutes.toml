@@ -1,0 +1,40 @@
+# Read what the builder workers on w-1 use every fifteen minutes, so
+# their request, and with it the number of builder places, is set from
+# their real use (backlog 3469d336; David, 2026-12-29: yes to measuring it).
+#
+# THE GAP. A worker asks 2.5 vCPU and 5Gi and w-1 admits four of them by
+# that number, which nobody has compared with what they use. The verb
+# node-pods has printed each worker's use since 2026-11-28, and
+# infra/forge/summarize-worker-samples.py reads the kept answers, but no
+# rule ever filed the verb: two readings of w-1 were kept in the sixteen
+# days to 2026-12-28, both by hand. One of 2026-12-29, 18:24Z: a worker in its
+# pre-flight at 3.98 vCPU and 6.97Gi, another at 1.3 and 3.55Gi, beside
+# three gates using 9Gi of the 33Gi they ask for.
+#
+# WHAT IT YIELDS. 96 readings a day, each with every running worker's CPU
+# rate and working set and the pod's id, which joins it to its run and so
+# to a build or a review. They are points, not a peak: the summary's p95 is
+# the figure to size by, and the largest point is a floor under the peak.
+#
+# WHY FIFTEEN MINUTES, AND NO GUARD: as its sibling
+# `a-capacity-refusal-on-the-build-node-is-read-every-fifteen-minutes`
+# says, for the same runner and the same kind of short read.
+#
+# IT ENDS WITH THE MEASUREMENT. The car that sets the request from these
+# readings deletes this file.
+[[rule]]
+name = "what-builders-use-on-w-1-is-read-every-fifteen-minutes"
+why = """
+A TIMER: "fifteen minutes passed" is no packet's event, and what a
+running Pod uses is a LEVEL outside the system (EXTERNAL INGRESS), which
+no Workflow consequence can observe. Asked for on backlog 3469d336, whose
+finish line is at least a day of readings. It files the read-only
+node-pods verb for the forge. One firing spawns one ops-request; it adds
+no routing.
+"""
+schedule = { cadence = "every-15-minutes", anchor_date = "2026-12-29" }
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+[[rule.do]]
+handler = "jobs.spawn"
+args = { kind = '"ops-request"', subject_kind = '"custom"', subject = '"builder-use-w-1"', title = '"read what the builder workers on w-1 use"', "metadata.host" = '"forge"', "metadata.verb" = '"node-pods"', "metadata.args" = '["w-1"]', "metadata.area" = '"platform"' }

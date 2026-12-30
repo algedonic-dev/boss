@@ -469,7 +469,8 @@ fn only_the_check_lanes_own_host_may_float_nothing_for_a_run() {
     let mut squeezed = shipped.clone();
     for s in &mut squeezed {
         if s.name == "checks" {
-            s.allocation.insert("host:w-4".into(), Quantity::from(5));
+            let float = Quantity::parse("2.5").expect("an exact decimal");
+            s.allocation.insert("host:w-4".into(), float);
             s.borrow_limit.insert("host:w-4".into(), Quantity::from(0));
         }
     }

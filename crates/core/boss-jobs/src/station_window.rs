@@ -63,6 +63,8 @@
 //! completions. The design's rule for a step's station-at-the-time stays
 //! a column the step records at completion, never a replay.
 
+use std::borrow::Borrow;
+
 use boss_core::job::{Job, JobId, JobStatus, Step, StepId, StepStatus};
 use chrono::{DateTime, Utc};
 
@@ -139,7 +141,7 @@ pub fn packets_of(
 /// for the instants `in_window` accepts.
 pub fn station_window_flow(
     predicate: &StationPredicate,
-    packets: &[WindowPacket],
+    packets: &[impl Borrow<WindowPacket>],
     in_window: impl Fn(DateTime<Utc>) -> bool,
 ) -> WindowFlow {
     counted(packets, in_window, |packet, moving, t, edge| {
@@ -157,7 +159,7 @@ pub fn station_window_flow(
 pub fn subtree_window_flow(
     predicates: &[StationPredicate],
     addressed: impl Fn(&WindowPacket, &Step) -> bool,
-    packets: &[WindowPacket],
+    packets: &[impl Borrow<WindowPacket>],
     in_window: impl Fn(DateTime<Utc>) -> bool,
 ) -> WindowFlow {
     counted(packets, in_window, |packet, moving, t, edge| {
@@ -173,13 +175,14 @@ pub fn subtree_window_flow(
 /// the window holds: a move is counted where the record holds the whole
 /// stay it belongs to (module header).
 fn counted(
-    packets: &[WindowPacket],
+    packets: &[impl Borrow<WindowPacket>],
     in_window: impl Fn(DateTime<Utc>) -> bool,
     admits: impl Fn(&WindowPacket, &StampedStep, DateTime<Utc>, Edge) -> bool,
 ) -> WindowFlow {
     packets
         .iter()
-        .flat_map(|packet| packet.steps.iter().map(move |moving| (packet, moving)))
+        .map(Borrow::borrow)
+        .flat_map(|packet: &WindowPacket| packet.steps.iter().map(move |moving| (packet, moving)))
         .fold(WindowFlow::default(), |flow, (packet, moving)| {
             let flipped = moving.ready_at.is_some_and(&in_window);
             let completed = moving.step.completed_at.is_some_and(&in_window);
@@ -217,7 +220,7 @@ fn stands(packet: &WindowPacket, moving: &StampedStep) -> bool {
 /// made, naming the packet: never a figure.
 pub fn marked_flow(
     marks: &StationFlowMarks,
-    packets: &[WindowPacket],
+    packets: &[impl Borrow<WindowPacket>],
     in_window: impl Fn(DateTime<Utc>) -> bool,
 ) -> Result<MarkedFlow, String> {
     Ok(MarkedFlow {
@@ -228,12 +231,13 @@ pub fn marked_flow(
 
 fn marked(
     mark: &FlowMark,
-    packets: &[WindowPacket],
+    packets: &[impl Borrow<WindowPacket>],
     in_window: impl Fn(DateTime<Utc>) -> bool,
 ) -> Result<u64, String> {
     packets
         .iter()
-        .filter(|packet| mark.counts(&packet.job))
+        .map(Borrow::borrow)
+        .filter(|packet: &&WindowPacket| mark.counts(&packet.job))
         .filter(|packet| {
             packet.steps.iter().any(|s| {
                 s.step.spec_slug.as_deref() == Some(mark.step.as_str())
@@ -272,15 +276,17 @@ fn there(
     }
     match &predicate.step {
         None => true,
-        Some(clause) if holds_finished_work(clause) => packet
-            .steps
-            .iter()
-            .flat_map(|s| as_of(s, t, edge))
-            .any(|s| clause.matches(&s)),
+        Some(clause) if holds_finished_work(clause) => packet.steps.iter().any(|s| {
+            as_of(s, t, edge)
+                .iter()
+                .any(|status| clause.matches_as(&s.step, *status))
+        }),
         // The moving step itself is working at both edges; which of
         // ready or active it was the record does not say, so either one
         // the clause names is enough.
-        Some(clause) => working(&moving.step).any(|s| clause.matches(&s)),
+        Some(clause) => WORKING
+            .iter()
+            .any(|status| clause.matches_as(&moving.step, *status)),
     }
 }
 
@@ -294,34 +300,23 @@ fn holds_finished_work(clause: &StepMatch) -> bool {
             .any(|s| matches!(s, StepStatus::Ready | StepStatus::Active))
 }
 
-/// The step as working: ready, then active.
-fn working(step: &Step) -> impl Iterator<Item = Step> + '_ {
-    [StepStatus::Ready, StepStatus::Active]
-        .into_iter()
-        .map(move |status| Step {
-            status,
-            ..step.clone()
-        })
-}
+/// A working step is one of these; the record does not say which.
+const WORKING: &[StepStatus] = &[StepStatus::Ready, StepStatus::Active];
 
-/// The step as it stood at `t`, read from `edge` — every status the stamps
-/// leave open (ready or active while working). A step with neither stamp
+/// Every status the step could have had at `t`, read from `edge`: the stamps
+/// leave ready or active open while it was working. A step with neither stamp
 /// keeps the status it holds now: the record has nothing earlier to say.
-fn as_of(stamped: &StampedStep, t: DateTime<Utc>, edge: Edge) -> Vec<Step> {
+fn as_of(stamped: &StampedStep, t: DateTime<Utc>, edge: Edge) -> &[StepStatus] {
     let reached = |at: DateTime<Utc>| match edge {
         Edge::After => at <= t,
         Edge::Before => at < t,
     };
     let step = &stamped.step;
-    let with = |status| Step {
-        status,
-        ..step.clone()
-    };
     match (stamped.ready_at, step.completed_at) {
-        (_, Some(done)) if reached(done) => vec![with(StepStatus::Completed)],
-        (Some(ready), _) if reached(ready) => working(step).collect(),
-        (Some(_), _) | (None, Some(_)) => vec![with(StepStatus::Pending)],
-        (None, None) => vec![step.clone()],
+        (_, Some(done)) if reached(done) => &[StepStatus::Completed],
+        (Some(ready), _) if reached(ready) => WORKING,
+        (Some(_), _) | (None, Some(_)) => &[StepStatus::Pending],
+        (None, None) => std::slice::from_ref(&step.status),
     }
 }
 
@@ -423,6 +418,64 @@ mod tests {
                 unrecorded: 0,
             }
         );
+    }
+
+    /// The record leaves ready or active open while a step works, so a
+    /// station that names either one alone holds it then.
+    #[test]
+    fn a_working_step_is_held_by_a_station_that_names_either_working_status() {
+        let working = packet(
+            "backlog-item",
+            JobStatus::Open,
+            vec![stamped("build", "task", Some(3), None)],
+        );
+        for named in [StepStatus::Ready, StepStatus::Active] {
+            let mut clause = live_clause("task");
+            clause.step.as_mut().unwrap().status_in = vec![named];
+            let flow = station_window_flow(&clause, std::slice::from_ref(&working), window(2, 5));
+            assert_eq!(flow.arrived, 1, "{named:?}");
+        }
+    }
+
+    /// The status a step had at an instant, from its two stamps: pending
+    /// before the first of them, and what it holds now when it has none.
+    #[test]
+    fn a_steps_status_at_an_instant_is_read_off_its_stamps() {
+        use StepStatus::{Completed, Pending, Skipped};
+        let ready = stamped("build", "task", Some(3), None);
+        let done = stamped("build", "task", Some(3), Some(5));
+        let unstamped = stamped("build", "task", None, Some(5));
+        for (case, step, hour, edge, want) in [
+            (
+                "before it was ready",
+                &ready,
+                2,
+                Edge::After,
+                &[Pending][..],
+            ),
+            (
+                "as it became ready",
+                &ready,
+                3,
+                Edge::Before,
+                &[Pending][..],
+            ),
+            ("once it was ready", &ready, 3, Edge::After, WORKING),
+            ("as it completed", &done, 5, Edge::Before, WORKING),
+            ("once completed", &done, 5, Edge::After, &[Completed][..]),
+            (
+                "completed, never stamped ready",
+                &unstamped,
+                4,
+                Edge::After,
+                &[Pending][..],
+            ),
+        ] {
+            assert_eq!(as_of(step, at(hour), edge), want, "{case}");
+        }
+        let mut neither = stamped("build", "task", None, None);
+        neither.step.status = Skipped;
+        assert_eq!(as_of(&neither, at(4), Edge::After), &[Skipped]);
     }
 
     /// A station that holds FINISHED work (`design-decided`: the review

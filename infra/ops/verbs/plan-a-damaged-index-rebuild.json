@@ -1,0 +1,18 @@
+{
+  "about": "READ-ONLY: renders what rebuild-a-damaged-index WOULD do to ONE damaged index of the live database, and changes nothing (infra/forge/rebuild-a-damaged-index.sh --plan <schema.index>; backlog 8eb77136, design 61132475, Q1 answered yes by David 2026-12-25). It runs infra/postgres/index-rebuild.py in the live instance's own boss container, namespace boss, a literal in the script: no parameter names another instance, so the playground is out of reach. The name is matched against the catalog as data, never written into SQL. THE PLAN NAMES the index, its table and definition, the damage in Postgres's own words, the sizes to two figures, whether the disk has room, what the rebuild waits for, and the statement, with one before it for each unfinished copy an earlier rebuild of this index left behind, which is removed first. The damage is judged with the check's own code, and always asks whether every row is in the index: two of the four damaged indexes of 2026-12-27 were found by that question alone. For an index of the event outbox that lacks a row, it says whether that event was delivered. The newest finished backup is said beside the plan, not in it, because one finishes every night. IT REFUSES (exit 78, no plan) an index that passes; a damaged table underneath; a unique index whose table (up to 2 GB) holds one key twice, naming each such key and its rows, and for the event outbox what became of each event; an index of Postgres itself or of its store for long values; an index that is not an ordinary B-tree; the unfinished copy itself, when it is the index asked for (ask for the index it was to replace); too little free disk (three times the index, and 5 GB left over); and, as not now, a schema change owed or running, another index being built, or a transaction open for over a minute, the nightly audit check and backup among them. A read that could not be made is CANNOT ANSWER (exit 1), never a plan. No clock is in the bytes; their sha256 rides stderr as plan-sha256, and that is what the passkey signs (design 17835005). It only reads: each statement in a read-only transaction with its own limit. Timeout 510 is the program's 420, 60 to report and the read before it, inside the ten minutes an approval lasts.",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/rebuild-a-damaged-index.sh",
+    "--plan",
+    "{1}"
+  ],
+  "params": [
+    {
+      "name": "index",
+      "pattern": "^[a-z_][a-z0-9_]{0,62}\\.[a-z_][a-z0-9_]{0,62}$"
+    }
+  ],
+  "timeout": 510
+}

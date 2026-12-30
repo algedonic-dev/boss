@@ -22,6 +22,7 @@ pub mod http;
 pub mod refusals;
 pub mod role_reports;
 pub mod service_read;
+pub mod signed_change;
 
 // Re-export everything from boss-policy-client so the historical
 // `use boss_policy::{Action, Decision, ...}` paths keep compiling.

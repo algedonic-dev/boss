@@ -309,6 +309,72 @@ pub(crate) async fn reserve_flow_vector_in_tx(
     .map(Some)
 }
 
+/// Whether some open packet waits for the kept slot
+/// ([`flow::waits_for_kept_slot`]). A read that fails refuses the claim,
+/// as every other read of the plan does: it is never "nobody waits". A
+/// car's review history is read only behind a run that ended without a
+/// verdict, and whole, since a part cannot say which verdict stands.
+async fn kept_slot_awaited(
+    tx: &mut sqlx::PgConnection,
+    kept: &[String],
+    budget: Option<StatementBudget>,
+) -> Result<bool, JobsError> {
+    /// A run as the standing-verdict judgement reads it.
+    const RUN: &str = "jsonb_build_object('id',id,'kind',kind,'status',status,\
+                       'opened_at',opened_at,'metadata',metadata)";
+    refresh(tx, budget).await.map_err(storage)?;
+    let packets: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id',j.id,'kind',j.kind,'metadata',j.metadata,'steps',\
+           (SELECT jsonb_agg(jsonb_build_object('id',x.id,'title',x.title,'spec_slug',x.spec_slug,\
+                             'status',x.status,'metadata',x.metadata) ORDER BY x.sort_order,x.id)\
+              FROM steps x WHERE x.job_id=j.id)) \
+         FROM jobs j WHERE j.status NOT IN ('closed','cancelled') AND EXISTS (\
+           SELECT 1 FROM steps s WHERE s.job_id=j.id AND s.status='ready' \
+             AND s.metadata->>'agent_profile' = ANY($1))",
+    )
+    .bind(kept)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(storage)?;
+    for packet in &packets {
+        let run = match crate::car_release::reviewer_of_record(packet)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        {
+            Some(id) => {
+                refresh(tx, budget).await.map_err(storage)?;
+                sqlx::query_scalar::<_, Value>(&format!("SELECT {RUN} FROM jobs WHERE id=$1"))
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(storage)?
+            }
+            None => None,
+        };
+        let car = packet["id"].as_str().unwrap_or_default();
+        let history: Vec<Value> = match &run {
+            Some(run) if crate::car_release::ended_without_verdict(run) => {
+                refresh(tx, budget).await.map_err(storage)?;
+                sqlx::query_scalar(&format!(
+                    "SELECT {RUN} FROM jobs WHERE kind='agent-run' AND {}",
+                    crate::postgres::review_car_sql(1)
+                ))
+                .bind(car)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(storage)?
+            }
+            _ => Vec::new(),
+        };
+        let standing = run
+            .as_ref()
+            .map(|run| crate::car_release::standing_run(car, run, &history));
+        if flow::waits_for_kept_slot(kept, packet, standing) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Advisory reads run the same planner in a read-only snapshot. The
 // reservation path locks each pool and judges it on a fresh statement.
 async fn plan_bill(
@@ -321,6 +387,12 @@ async fn plan_bill(
     lock_pools: bool,
 ) -> Result<(flow::ResolvedBill, Vec<Demand>), JobsError> {
     let bill = &flow::waive_workerless(bill, metadata);
+    let bill = &if bill.kept_slot_profiles.is_empty() {
+        bill.clone()
+    } else {
+        let waits = kept_slot_awaited(tx, &bill.kept_slot_profiles, budget).await?;
+        flow::keep_while_awaited(bill, waits)
+    };
     // EVERY POOL IS JUDGED ON THE CLAIM STATION'S LINE (backlog 30c1efe8):
     // the station rows are read once here, and each pool's books along
     // the line are read beside its held amount.

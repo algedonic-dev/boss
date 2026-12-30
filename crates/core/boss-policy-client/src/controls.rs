@@ -214,6 +214,10 @@ controls! {
     READ_POOL: Read "pool";
     PUBLISH_POOL: Publish "pool";
     RETIRE_POOL: Retire "pool";
+    /// Which version of each pool is active and the models it lists: what
+    /// `GET /api/pools` serves a caller READ_POOL refused (backlog
+    /// 32258e45). No whole row, no history and no write.
+    READ_POOL_ACTIVE: Read "pool-active";
 
     // Inventory and procurement have no row predicate. The writes use
     // `procurement::signer` (134b88e6), including vendor CRM updates
@@ -417,5 +421,7 @@ mod tests {
         assert_eq!(READ_POLICY_RULE.resource(), Resource::policy_rule());
         assert_eq!(READ_WORKFLOW_DRAFT.action(), Action::Read);
         assert_eq!(READ_WORKFLOW_DRAFT.resource(), Resource::workflow_draft());
+        assert_eq!(READ_POOL_ACTIVE.action(), Action::Read);
+        assert_eq!(READ_POOL_ACTIVE.resource(), Resource::pool_active());
     }
 }

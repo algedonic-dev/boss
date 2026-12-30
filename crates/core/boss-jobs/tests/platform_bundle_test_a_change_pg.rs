@@ -235,9 +235,10 @@ fn the_gates_station_declares_test_a_change_and_the_protocol_names_it_owner() {
             want("green", &["receipt", "verdict", "sha"]),
             want("red", &["receipt", "verdict", "failed-checks"]),
             want("refused", &["reason"]),
+            want("turned-away", &["reason"]),
             want("lost", &["reason"]),
         ],
-        "the four outcomes 4d416279 names, each with its fields"
+        "the four outcomes 4d416279 names and the intake's own, each with its fields"
     );
 }
 
@@ -273,8 +274,7 @@ fn the_protocol_takes_every_verdict_a_gate_can_leave_but_a_withdrawal() {
 #[test]
 fn the_five_duties_are_the_defaults_own_steps_before_the_test() {
     let default = load_workflows(
-        boss_testing::repo_root()
-            .join("infra/platform/station-protocols/default-station-admission.toml"),
+        boss_testing::repo_root().join("infra/platform/workflows/default-station-admission.toml"),
     )
     .expect("the staged default parses")
     .remove(0);

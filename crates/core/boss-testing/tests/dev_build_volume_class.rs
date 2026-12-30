@@ -384,19 +384,38 @@ fn the_pair_class_places_two_copies_on_the_data_nodes_two_durable_drives() {
     );
 }
 
-/// The claim that replaces boss-backups (backlog aa52a676; designs
-/// 4cafc140 Q2 and 9ec9f701 Q1), declared one car before the backup
-/// mounted it. The backup writes this one; the old claim stays declared
-/// beside it, mounted by nothing, until three verified dumps stand here.
+/// The claim that replaced boss-backups (backlog aa52a676; designs
+/// 4cafc140 Q2 and 9ec9f701 Q1). Three dumps on it were read back whole
+/// from the bucket (2026-12-17, 12-24 and 12-25), so NO MANIFEST DECLARES
+/// THE OLD ONE: retire-volume-claim removes only a claim the tree does not
+/// declare, and a file that declared it again would have the converge make
+/// it again, empty.
 #[test]
-fn the_fresh_backup_claim_is_cut_from_the_pair_class_at_the_old_claims_size() {
-    let claim_in = |file: &str, name: &str| -> Value {
-        documents(file)
-            .into_iter()
-            .find(|d| d["kind"] == "PersistentVolumeClaim" && d["metadata"]["name"] == name)
-            .unwrap_or_else(|| panic!("{file} declares PersistentVolumeClaim {name}"))
+fn the_backup_claim_is_cut_from_the_pair_class_and_the_old_one_is_undeclared() {
+    let dir = repo_root().join("infra/cluster/manifests");
+    let files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".yaml"))
+        .collect();
+    let declared: Vec<(String, Value)> = files
+        .iter()
+        .flat_map(|name| {
+            let file = format!("infra/cluster/manifests/{name}");
+            documents(&file).into_iter().map(move |d| (file.clone(), d))
+        })
+        .filter(|(_, d)| d["kind"] == "PersistentVolumeClaim")
+        .collect();
+    let named = |claim: &str| -> Vec<&(String, Value)> {
+        declared
+            .iter()
+            .filter(|(_, d)| d["metadata"]["name"] == claim)
+            .collect()
     };
-    let fresh = claim_in(PAIR_FILE, "boss-backups-2");
+    let fresh = named("boss-backups-2");
+    assert_eq!(fresh.len(), 1, "{fresh:?}");
+    let (file, fresh) = fresh[0];
+    assert_eq!(file, PAIR_FILE);
     assert_eq!(fresh["metadata"]["namespace"], "boss", "{fresh}");
     assert_eq!(fresh["spec"]["storageClassName"], PAIR_CLASS, "{fresh}");
     assert_eq!(
@@ -404,12 +423,12 @@ fn the_fresh_backup_claim_is_cut_from_the_pair_class_at_the_old_claims_size() {
         serde_json::json!(["ReadWriteOnce"]),
         "{fresh}"
     );
-    let old = claim_in("infra/cluster/manifests/boss-backup.yaml", "boss-backups");
-    assert_eq!(
-        fresh["spec"]["resources"]["requests"]["storage"],
-        old["spec"]["resources"]["requests"]["storage"],
-        "a smaller claim would not hold what the old one holds: {fresh}"
+    assert!(
+        named("boss-backups").is_empty(),
+        "{:?}",
+        named("boss-backups")
     );
+
     let cron = documents("infra/cluster/manifests/boss-backup.yaml")
         .into_iter()
         .find(|d| d["kind"] == "CronJob" && d["metadata"]["name"] == "boss-pg-backup")

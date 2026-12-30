@@ -333,6 +333,75 @@ async fn the_rule_holds_on_the_postgres_registry() {
     the_rule_holds(Arc::new(reg)).await;
 }
 
+/// A tenant's row has the same signed road (backlog 6c9e0a57). Its file
+/// names no owner and its draft carries the live row's, so the signed
+/// bytes are read as that team's. Until 2026-12-30 they were read as the
+/// platform's, and `reopen-a-period`, which rightly asks for a passkey,
+/// had no publish that could succeed.
+async fn a_protected_tenant_row_publishes_on_its_signature(reg: Arc<dyn WorkflowRegistry>) {
+    let owned = |label: &str, owner: &str| {
+        let text = row_toml("reopening", label, true).replace("owning_team = \"platform\"\n", "");
+        let row = boss_jobs::seed_loader::parse_workflows(&text, owner, "seeds/workflows.toml")
+            .expect("the tenant row parses")
+            .remove(0);
+        (text, row)
+    };
+    let jobs = Arc::new(InMemoryJobs::new());
+    let app = || app(reg.clone(), jobs.clone(), vec![]);
+    let (_, first) = owned("Reopening v1", "acme");
+    reg.create_draft(first, &actor(), chrono::Utc::now())
+        .await
+        .unwrap();
+    reg.publish("reopening", &actor(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let live_v = reg
+        .get_active("reopening")
+        .await
+        .unwrap()
+        .version
+        .to_string();
+    let path = "seeds/workflows.toml";
+    let (text, next) = owned("Reopening v2", "acme");
+    let packet = signed_packet(&jobs, "reopening", path, &text, &live_v).await;
+    let body = json!({"approval": packet, "spec_path": path, "spec_toml": text});
+
+    // The signature covers the row, never a change of its owner.
+    let (_, moved) = owned("Reopening v2", "platform");
+    reg.create_draft(moved, &actor(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let (status, said) = publish(app(), "reopening", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(said.contains("is not the row publish-a-protocol"), "{said}");
+    let moved = reg.list_versions("reopening").await.unwrap();
+    let moved = moved.last().unwrap().version;
+    reg.discard_draft("reopening", moved, &actor(), chrono::Utc::now())
+        .await
+        .unwrap();
+
+    // Unsigned it is still refused; signed, it goes live under its owner.
+    reg.create_draft(next, &actor(), chrono::Utc::now())
+        .await
+        .unwrap();
+    let (status, said) = publish(app(), "reopening", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(said.contains("passkey-protected"), "{said}");
+    let (status, said) = publish(app(), "reopening", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let live = reg.get_active("reopening").await.unwrap();
+    assert_eq!(
+        (live.label.as_str(), live.owning_team.as_str()),
+        ("Reopening v2", "acme")
+    );
+}
+
+#[tokio::test]
+async fn a_protected_tenant_row_publishes_on_its_signature_in_memory() {
+    a_protected_tenant_row_publishes_on_its_signature(Arc::new(InMemoryWorkflows::for_fixture()))
+        .await;
+}
+
 /// (h) RETIRING a protected row does not shed its passkey (review R2 of
 /// car 8715776d). "No live row" used to read as "nothing to protect", so
 /// retire-then-publish was a two-step strip: retire the presence row on

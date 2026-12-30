@@ -554,3 +554,101 @@ async fn a_claim_that_drops_the_run_edge_voids_in_its_own_write_and_a_rebuild_re
     rebuild_jobs_and_steps(&db.pool).await.expect("rebuild");
     assert_eq!(stamps(&db.pool, &step).await, before);
 }
+
+/// THE CLAIM'S FACT IS THE ROW IT WROTE (backlog ef44f52e). A record
+/// merged between the claimant's read and its claim is on the row, so it
+/// is on the claim's event too, and a rebuild ends on the same step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_records_the_row_it_wrote_not_the_callers_earlier_read() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let j = job("00000000-0000-0000-0000-00000000c855");
+    let s = es();
+    repo.create_job_at(
+        &j,
+        Utc::now(),
+        &[s.event(events::JOB_CREATED, serde_json::to_value(&j).unwrap())],
+    )
+    .await
+    .unwrap();
+    let step = approve_step(&j, "approved");
+    repo.add_step_at(
+        &step,
+        Utc::now(),
+        &[s.event(events::STEP_CREATED, events::step_state_payload(&step))],
+    )
+    .await
+    .unwrap();
+
+    // The claimant reads, and somebody else writes before it claims.
+    let mut claimed = repo.get_step(&step.id).await.unwrap().unwrap();
+    let between = json!({"note": "written after the read"});
+    repo.merge_step_metadata_at(&step.id, between.as_object().unwrap(), &es())
+        .await
+        .unwrap();
+    claimed.assignee_id = Some("emp-other".into());
+    claimed.status = StepStatus::Active;
+    let claim = es();
+    let updated = claim.event(events::STEP_UPDATED, events::step_state_payload(&claimed));
+    let answered = repo
+        .claim_step_at(&step.id, "emp-other", &claim, &[updated])
+        .await
+        .unwrap();
+    assert_eq!(answered.metadata["note"], between["note"]);
+
+    drain_outbox(&db.pool).await;
+    let before = repo.get_step(&step.id).await.unwrap().unwrap();
+    wipe_projection(&db.pool).await;
+    rebuild_jobs_and_steps(&db.pool).await.expect("rebuild");
+    assert_eq!(repo.get_step(&step.id).await.unwrap().unwrap(), before);
+}
+
+/// A REPLAYED ROW WHOSE STAMPS DO NOT READ STOPS THE REBUILD (backlog
+/// 4174c4a9). Read as no stamps, it carried no void, and a dead stamp in
+/// the next payload came back alive. The trigger stands in for the defect
+/// that would write such a row: every payload here parses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_stops_on_stamps_it_cannot_read() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let j = job("00000000-0000-0000-0000-00000000c856");
+    let s = es();
+    repo.create_job_at(
+        &j,
+        Utc::now(),
+        &[s.event(events::JOB_CREATED, serde_json::to_value(&j).unwrap())],
+    )
+    .await
+    .unwrap();
+    let step = approve_step(&j, "approved");
+    repo.add_step_at(
+        &step,
+        Utc::now(),
+        &[s.event(events::STEP_CREATED, events::step_state_payload(&step))],
+    )
+    .await
+    .unwrap();
+    repo.append_sign_off(
+        &step.id,
+        &stamp_on(&step, "emp-david", Utc::now()),
+        &es(),
+        &[],
+    )
+    .await
+    .unwrap();
+    drain_outbox(&db.pool).await;
+    wipe_projection(&db.pool).await;
+    for sql in [
+        "CREATE FUNCTION spoil_sign_offs() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN NEW.sign_offs := '[{\"not\": \"a stamp\"}]'::jsonb; RETURN NEW; END $$",
+        "CREATE TRIGGER spoil BEFORE INSERT ON steps \
+         FOR EACH ROW EXECUTE FUNCTION spoil_sign_offs()",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    let refused = rebuild_jobs_and_steps(&db.pool)
+        .await
+        .expect_err("a rebuild that cannot read a stamp does not guess")
+        .to_string();
+    assert!(refused.contains("do not parse as stamps"), "{refused}");
+}

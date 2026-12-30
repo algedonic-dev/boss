@@ -433,6 +433,8 @@ pub fn answer(facts: &Facts<'_>) -> Option<Answer> {
         .others
         .iter()
         .filter(|o| id(o) != lost_id)
+        // A measurement speaks for no change, so it answers no loss.
+        .filter(|o| !crate::stranded::is_measurement(&o["metadata"]))
         .filter(|o| match (opened_at(o), lost_opened) {
             (Some(o), Some(l)) => o > l,
             // An undated run cannot be ordered; count it as newer, the
@@ -1047,6 +1049,22 @@ mod tests {
         let others = [other("older", 120, json!({}))];
         assert!(matches!(
             answer(&facts(&run, &others)),
+            Some(Answer::Relaunch { .. })
+        ));
+    }
+
+    /// Nor does a measurement taken since: it says nothing of the change.
+    #[test]
+    fn a_measurement_since_the_loss_does_not_stop_the_relaunch() {
+        let run = lost_run();
+        let mut source = json!({"branch": "fix/a-thing"});
+        let mut since = other("measured", 5, json!({}));
+        since["metadata"] = crate::stranded::tests::resident_green(source.clone());
+        assert!(declined(answer(&facts(&run, &[since.clone()]))).contains("newer gate-run"));
+        source["measurement_only"] = crate::stranded::measurement_declaration("Time it").unwrap();
+        since["metadata"] = crate::stranded::tests::resident_green(source);
+        assert!(matches!(
+            answer(&facts(&run, &[since])),
             Some(Answer::Relaunch { .. })
         ));
     }

@@ -51,6 +51,16 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
+/// A packet declaring a tenant repository leaves the platform builder
+/// profile at dispatch. Null has the effect of deleting the declaration.
+pub const TENANT_REPO_KEY: &str = "tenant_repo";
+
+pub fn declared_tenant_repo(metadata: &serde_json::Value) -> Option<&serde_json::Value> {
+    metadata
+        .get(TENANT_REPO_KEY)
+        .filter(|value| !value.is_null())
+}
+
 /// How hard the agent should think. A closed set: serde refuses any
 /// other word at parse, naming the step in the seed loader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,17 +243,7 @@ pub fn resolved(
     step: &boss_core::job::Step,
     active: Option<&crate::registry::WorkflowSpec>,
 ) -> boss_core::job::Step {
-    if projected(&step.metadata).is_some() {
-        return step.clone();
-    }
-    let declared = step.spec_slug.as_deref().and_then(|slug| {
-        let row_step = active?.steps.iter().find(|s| s.title == slug)?;
-        if !same_contract(&step.fields, &row_step.fields) {
-            return None;
-        }
-        row_step.agent.as_ref()
-    });
-    let Some(declared) = declared else {
+    let Some(declared) = declared(step, active) else {
         return step.clone();
     };
     let mut metadata = match &step.metadata {
@@ -257,6 +257,19 @@ pub fn resolved(
         metadata: serde_json::Value::Object(metadata),
         ..step.clone()
     }
+}
+
+/// The active row's block for a step that carries none of its own, where
+/// the two declare one contract: what [`resolved`] lays over the step.
+fn declared<'a>(
+    step: &boss_core::job::Step,
+    active: Option<&'a crate::registry::WorkflowSpec>,
+) -> Option<&'a AgentSpec> {
+    let slug = step.spec_slug.as_deref()?;
+    let row_step = active?.steps.iter().find(|s| s.title == slug)?;
+    let block = row_step.agent.as_ref()?;
+    (projected(&step.metadata).is_none() && same_contract(&step.fields, &row_step.fields))
+        .then_some(block)
 }
 
 /// Whether a pinned step and the active row's step declare the same
@@ -280,6 +293,26 @@ pub fn resolved_steps(
     active: Option<&crate::registry::WorkflowSpec>,
 ) -> Vec<boss_core::job::Step> {
     steps.iter().map(|s| resolved(s, active)).collect()
+}
+
+/// Whether [`resolved`] would change `step`.
+pub fn resolves(
+    step: &boss_core::job::Step,
+    active: Option<&crate::registry::WorkflowSpec>,
+) -> bool {
+    declared(step, active).is_some()
+}
+
+/// [`resolved_steps`], copying only the packets whose steps it changes: a
+/// queue judges the whole open population to answer for a few members.
+pub fn resolved_view<'a>(
+    steps: &'a [boss_core::job::Step],
+    active: Option<&crate::registry::WorkflowSpec>,
+) -> std::borrow::Cow<'a, [boss_core::job::Step]> {
+    match steps.iter().any(|step| resolves(step, active)) {
+        true => resolved_steps(steps, active).into(),
+        false => steps.into(),
+    }
 }
 
 /// The migrations that insert `agent_rate_card` rows: the seed, then
@@ -557,6 +590,24 @@ mod tests {
             resolved(&unknown, Some(&active_row(Some(builder())))),
             unknown
         );
+    }
+
+    /// The view copies a packet's steps only where a block is laid over one
+    /// of them, wherever it stands, and answers what `resolved_steps` does.
+    #[test]
+    fn a_view_lays_the_block_over_and_copies_no_other_packet() {
+        let row = active_row(Some(builder()));
+        let mut triage = step_carrying(serde_json::json!({}));
+        triage.spec_slug = Some("triage".into());
+        let pinned = [triage.clone(), step_carrying(serde_json::json!({}))];
+        let view = resolved_view(&pinned, Some(&row));
+        assert_eq!(*view, resolved_steps(&pinned, Some(&row)));
+        assert!(projected(&view[1].metadata).is_some());
+        for (steps, active) in [(&pinned[..1], Some(&row)), (&pinned[..], None)] {
+            let view = resolved_view(steps, active);
+            assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(*view, *steps);
+        }
     }
 
     #[test]

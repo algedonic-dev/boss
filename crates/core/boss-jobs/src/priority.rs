@@ -167,14 +167,17 @@ pub fn move_patch(
 /// `p`'s own word when it is one of the four, else the legacy word with
 /// the highest number at or below `p` (`scheduled` below 100). The Pg
 /// adapter writes `jobs.priority_number` itself, and that is the column
-/// every read selects (car 2b-2b-2c); the word stays only because its
+/// every job read selects (car 2b-2b-2c); the word stays only because its
 /// column is NOT NULL behind a CHECK of the four, until the car that
 /// drops it (design 67f17da0 D6).
 ///
-/// WHY THE WORD AT OR BELOW. Nothing reads the word since 0dab1d3d — every
-/// image a deploy can roll back to selects the number — so the word is
-/// never a priority anyone acts on. At or below means a stray reader of
-/// it can only under-read a packet (a High 500 as `standard`, a Critical
+/// WHY THE WORD AT OR BELOW. No job read selects the word since 0dab1d3d
+/// — every image a deploy can roll back to selects the number — so the
+/// word is never a priority a guard or a queue acts on. One reader is
+/// left: a saved view filters on and returns the text column (boss-views
+/// `query.rs`; review 6108c1ac A2, corrected here 2026-12-17 after
+/// review c74399ea A3). At or below means that reader, or any stray one,
+/// can only under-read a packet (a High 500 as `standard`, a Critical
 /// 750 as `standard`), never escalate one; and the word is a function of
 /// the number, so a write that keeps the number keeps the word, and the
 /// migration's trigger (which renumbers only a word that changed while

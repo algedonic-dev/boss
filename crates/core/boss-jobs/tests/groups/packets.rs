@@ -166,6 +166,8 @@ mod a_step_declares_what_its_kind_requires;
 mod a_step_put_carrying_metadata_is_refused;
 #[path = "../a_step_write_answers_only_inside_the_callers_scope.rs"]
 mod a_step_write_answers_only_inside_the_callers_scope;
+#[path = "../a_step_write_lands_only_while_its_packet_reads_as_judged.rs"]
+mod a_step_write_lands_only_while_its_packet_reads_as_judged;
 #[path = "../a_step_write_must_name_its_own_packet.rs"]
 mod a_step_write_must_name_its_own_packet;
 #[path = "../a_tenant_merge_waits_for_an_independent_review.rs"]

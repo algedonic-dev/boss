@@ -105,4 +105,9 @@ ExecStart=-/var/lib/boss/tree/current/infra/estate/observe-nodefs.sh
 # is recorded unread, not a failed unit. Five nodes' summaries are
 # bounded at 20s each, inside the ten minutes above.
 ExecStart=-/var/lib/boss/tree/current/infra/estate/observe-volumes.sh
+# Each cluster node's memory errors over the last hour, from its kernel
+# log through the Talos API (backlog a954fcb4: w-3 logged them for hours
+# and nothing said so). FOURTH and `-` for the same reasons. One Talos
+# call a node, bounded at 20s each, inside the ten minutes above.
+ExecStart=-/var/lib/boss/tree/current/infra/estate/observe-memory.sh
 ExecStopPost=-/var/lib/boss/tree/current/infra/boss-step.sh maintenance-estate-observe-host run

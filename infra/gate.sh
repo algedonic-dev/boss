@@ -14,14 +14,13 @@
 #                                 # Not a gate — nothing compiles. Run
 #                                 # it before spending 17 minutes of
 #                                 # cluster time on a formatting slip.
-#   infra/gate.sh --lint          # --quick PLUS workspace clippy when
-#                                 # the change implies a crate. Checks
-#                                 # dependent test targets too; warm
-#                                 # artifacts need no rebuild. Clippy
+#   infra/gate.sh --lint          # --quick PLUS clippy on the crates
+#                                 # the change implies. Clippy
 #                                 # is the red class
 #                                 # that buys the least: prefer this to
 #                                 # --quick before pushing. Also the
-#                                 # declared pins, the tests that read
+#                                 # pre-flight pins, the crates' own
+#                                 # pins, the tests that read
 #                                 # a changed file (never one opening a
 #                                 # test database) and apps/web's unit
 #                                 # suite. Still not a gate — the
@@ -952,6 +951,9 @@ require_headroom() {
     exit 2
 }
 
+# A worker's tests can leave too little room for the pre-flight that must
+# follow them; the helper says what goes and why that is safe.
+[ "$LINT" -eq 0 ] || wt_drop_unread_incremental "$(pwd -P)"
 require_headroom "to start"
 
 # ---------------------------------------------------------------------
@@ -1369,7 +1371,8 @@ file_input_scan() { # <want_tests: 0|1>
                 joined = (substr(rest, 1, RSTART - 1) ~ /\.join\($/)
                 named = (substr(rest, 1, RSTART - 1) ~ /^[[:space:]]*(pub(\([a-z]+\))? )?(const|static) [A-Z0-9_]+: &[^=]*str = $/)
                 rest = substr(rest, RSTART + RLENGTH)
-                if (spec !~ /\//) continue
+                # A test can also join a root document such as CLAUDE.md.
+                if (spec !~ /\// && !(want_tests && test != "" && joined && spec ~ /^[[:alnum:]_-]+\.md$/)) continue
                 # A literal with whitespace in it is a sentence that
                 # mentions a path, not a path.
                 if (spec ~ /[[:space:]]/) continue
@@ -1394,6 +1397,20 @@ file_input_scan() { # <want_tests: 0|1>
         want_tests && test != "" && (closes || $0 == indent "}") { flush_test(FNR); closes = 0 }
         END { if (test != "") flush_test(0) }
     ' /dev/null
+}
+
+# The bounded START fixture checks its source reads against the citations
+# printed by the renderer (f99ef3bb, cc50af09). Select its crate pins
+# from those same reads, including crate paths the reader map skips.
+# This augments only preflight's pin plan, so the gate's suite scope
+# still comes from crates_from_paths.
+start_source_pin_crates() { # <changed paths, newline separated>
+    local reads
+    reads=$(file_input_scan 1) || return 1
+    printf '%s\n' "$reads" | awk -v paths="$1" '
+        BEGIN { n = split(paths, changed, "\n"); for (i = 1; i <= n; i++) want[changed[i]] = 1 }
+        ($1 in want) && $2 == "boss-cli" && $4 == "an_invariant_source_change_reads_its_bounded_start_headroom_before_the_gate" { print $2 }
+    ' | sort -u
 }
 
 # THE TESTS THAT READ A CHANGED FILE, for `--lint` (backlog 136d6b5b).
@@ -1513,6 +1530,26 @@ reader_tests() { # <changed path>... (every changed path when none)
     [ -n "$runs" ] || return 0
     runs=$(printf '%s\n' "$runs" | python3 infra/gate-runner/test-targets.py) || return 1
     printf '%s\n' "$runs" | sed 's/^/run /'
+}
+
+# The CLI model settings travel together, even when only one file moves
+# (backlog a0d18d46). Use the canonical pricing, placement and session
+# checks. A missing reader, one that needs the database, or a read the
+# map cannot place keeps the full gate.
+agent_cli_model_readers() {
+    local paths rows required
+    local -a config_files=()
+    paths=$(python3 infra/gate-runner/agent-cli-model-change.py "$AUTO_TRUNK") || return 1
+    mapfile -t config_files <<< "$paths"
+    rows=$(reader_tests "${config_files[@]}") || return 1
+    if grep -qv '^run ' <<< "$rows"; then return 1; fi
+    for required in the_cli_agents_are_registrable_and_priced dev_session_sh the_cli_sessions_reach_their_doors; do
+        if ! grep -Eq "^run [^ ]+ [^ ]+ ${required}$" <<< "$rows"; then
+            echo "gate: cannot place required CLI config reader $required" >&2
+            return 1
+        fi
+    done
+    printf '%s\n' "$rows" | cut -d' ' -f2-
 }
 
 # Which line ranges of Rust OPEN a test database, read as code: stdin is
@@ -2251,6 +2288,18 @@ tree_wide_pins() {
     printf '%s\n' "$mapped" | sort
 }
 
+# `<crate>/<file>` for each tests/ file whose header says `--lint` runs
+# it. It is a tree-wide pin first: `--lint` takes only the ones
+# `tree_wide_pins` also names, so a pre-flight pin the gate does not run
+# cannot exist (the_preflight_runs_the_tree_wide_pins.rs refuses the
+# marker without the other). A pin earns the line by having gone red in
+# builders' pre-flights, and says how often beside it.
+PREFLIGHT_PIN_FILE_PATTERN='^//! pre-flight pin( —|$)'
+preflight_pin_files() {
+    grep -lE "$PREFLIGHT_PIN_FILE_PATTERN" crates/*/*/tests/*.rs 2>/dev/null \
+        | sed -n 's|^crates/[^/]*/\([^/]*\)/tests/\([^/]*\)\.rs$|\1/\2|p'
+}
+
 # `<crate> <selector> <name>` for the test under each line matching
 # <marker> in the .rs files below the given `crates/<tier>/<crate>/src`
 # directories: the first `fn <name>` on a non-comment line below it, in
@@ -2468,6 +2517,12 @@ run_tree_wide_pins() {
     run_declared_pins "tree-wide pin" whole ${TREE_WIDE[@]+"${TREE_WIDE[@]}"}
 }
 
+# The tree-wide pins `--lint` runs (see `preflight_pin_files`). By module,
+# not `whole`: each shares its group's binary with pins left to the gate.
+run_preflight_pins() {
+    run_declared_pins "pre-flight pin" module ${PREFLIGHT_PINS[@]+"${PREFLIGHT_PINS[@]}"}
+}
+
 # The crate pins `--lint` found for the crates the tree implies (see
 # `crate_pins`), through the same runner and the same refusals.
 run_crate_pins() {
@@ -2482,9 +2537,20 @@ run_reader_tests() {
 # Build <record>s' packages and targets in one cargo invocation, its JSON
 # list of them added to <listing>. Every package, then the union of
 # selectors: the lib, each bin, each test target, once each.
+#
+# PIN_BUILD_JOBS, when set, is the width the compile may take: the
+# pre-flight sets what its memory holds (`wt_test_build_jobs`, backlog
+# 99711220). It is read HERE so a set that builds its own after a red
+# shared build is held to it too; the runs keep CARGO_BUILD_JOBS. The gate
+# sets nothing.
+PIN_BUILD_JOBS=""
 build_declared_pins() { # <label> <listing> <crate selector name>...
-    local label="$1" listing="$2" crate sel sels
+    local label="$1" listing="$2" crate sel sels ambient="${CARGO_BUILD_JOBS:-}"
     shift 2
+    if [ -n "${PIN_BUILD_JOBS:-}" ] && [ "$PIN_BUILD_JOBS" != "$ambient" ]; then
+        local -x CARGO_BUILD_JOBS="$PIN_BUILD_JOBS"
+        echo "gate: the pin build runs $PIN_BUILD_JOBS jobs wide, not ${ambient:-one per CPU}: a test binary takes up to 6.4 GiB to compile, and this container's memory holds no more of them at once"
+    fi
     local -a build=()
     for crate in $(printf '%s\n' "$@" | cut -d' ' -f1 | sort -u); do build+=(-p "$crate"); done
     sels=$(printf '%s\n' "$@" | cut -d' ' -f2 | sort -u)
@@ -2500,11 +2566,13 @@ build_declared_pins() { # <label> <listing> <crate selector name>...
     fi
 }
 
-# The pre-flight's one build of everything it will run: the tree-wide
-# pins, the crate pins and the reader tests (see ONE BUILD above).
-run_pin_build() {
+# The one build of everything a mode will run: the tree-wide pins it
+# names here, the crate pins and the reader tests (see ONE BUILD above).
+# The pre-flight names its pre-flight pins; a model-only gate names every
+# tree-wide pin, because it runs every one out of this build.
+run_pin_build() { # <crate selector name>...
     build_declared_pins "declared pin and reader test" "$PIN_LISTING" \
-        ${TREE_WIDE[@]+"${TREE_WIDE[@]}"} ${CRATE_PINS[@]+"${CRATE_PINS[@]}"} ${READERS[@]+"${READERS[@]}"}
+        "$@" ${CRATE_PINS[@]+"${CRATE_PINS[@]}"} ${READERS[@]+"${READERS[@]}"}
 }
 
 # <grouping> says how a tests/ file grouped into a larger binary of its
@@ -3228,8 +3296,25 @@ fi
 AUTO_LINTS_ONLY=0
 AUTO_SKIP_FIXTURE=0
 AUTO_DATA_ONLY=0
+AUTO_AGENT_CLI_MODEL_ONLY=0
 if [ "$AUTO" -eq 1 ]; then
     scope_self_test
+    cli_changes=$(changed_paths | awk '/^infra\/dev\/cli\// && $0 != "infra/dev/cli/gemini-cli.toml"')
+    if [ -n "$cli_changes" ]; then
+        if cli_readers=$(agent_cli_model_readers); then
+            mapfile -t READERS <<< "$cli_readers"
+            mapfile -t NAMED < <(printf '%s\n' "$cli_readers" | cut -d' ' -f1 | sort -u)
+            AUTO_SKIP_FIXTURE=1
+            AUTO_DATA_ONLY=1
+            AUTO_AGENT_CLI_MODEL_ONLY=1
+            echo "gate: --auto agent CLI models only — reader tests: $(printf '%s\n' "$cli_readers" | cut -d' ' -f3 | paste -sd ' ' -)"
+        else
+            AUTO=0
+            echo "gate: --auto could not qualify this agent CLI change for reader tests only; running the full gate"
+        fi
+    fi
+fi
+if [ "$AUTO" -eq 1 ] && [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 0 ]; then
     DERIVED=$(crates_from_paths)
     if [ -n "$DERIVED" ]; then
         for c in $DERIVED; do SCOPE+=(-p "$c"); NAMED+=("$c"); done
@@ -3316,7 +3401,9 @@ if [ "$INTEGRATION_PACKAGING_UNREAD" -eq 0 ] && { [ "$AUTO" -eq 1 ] || [ "${#SCO
     tw_tests=""
     while read -r tw_crate tw_sel tw_test; do
         [ -n "$tw_crate" ] || continue
-        case " ${NAMED[*]:-} " in *" ${tw_crate} "*) continue ;; esac
+        if [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 0 ]; then
+            case " ${NAMED[*]:-} " in *" ${tw_crate} "*) continue ;; esac
+        fi
         TREE_WIDE+=("${tw_crate} ${tw_sel} ${tw_test}")
         tw_tests="${tw_tests} ${tw_test}"
     done <<< "$tw_records"
@@ -3855,6 +3942,7 @@ write_receipt() {
   "mode": "${mode}",
   "scope": "${NAMED[*]:-}",
   "data_only": $( [ "${AUTO_DATA_ONLY:-0}" -eq 1 ] && echo true || echo false ),
+  "agent_cli_models_only": $( [ "${AUTO_AGENT_CLI_MODEL_ONLY:-0}" -eq 1 ] && echo true || echo false ),
   "head": "$(git -C "$GATE_REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)",
   "dirty": $( [ -n "$(git -C "$GATE_REPO_ROOT" status --porcelain 2>/dev/null)" ] && echo true || echo false ),
   "host": "$(hostname 2>/dev/null || echo unknown)",
@@ -5036,6 +5124,13 @@ fi
 # the_gate_builds_the_web_app_once (backlog efd7f75c: the install runs
 # once, as a timed check) on this car's first pre-flight, and would drift
 # from the gate's the next time either changed.
+#
+# IT SAYS THE MACHINE IS LOADED, as the gate-runner does. A builder's
+# worker shares its node with other builds, and the unscaled 30 s a test
+# ended two pre-flights red on 2026-12-30 with nothing failed in them
+# (backlog d58b1b29). A test that hangs still ends red, later. A caller
+# that states the load itself, as 0 or as empty, is taken at its word:
+# only a name nobody set reads as loaded.
 preflight_web_unit() {
     local install
     install=$(sed -n "s/^check \"web install\" bash -c '\(.*\)'\$/\1/p" "${BASH_SOURCE[0]}")
@@ -5047,7 +5142,7 @@ preflight_web_unit() {
         echo "pre-flight: the gate's frozen web install failed in apps/web (output above), so the web unit tests did not run" >&2
         return 1
     }
-    (cd apps/web && bun run test:unit)
+    (cd apps/web && BOSS_WEB_GATE_LOAD="${BOSS_WEB_GATE_LOAD-1}" bun run test:unit)
 }
 
 if [ "$LINT" -eq 1 ]; then
@@ -5077,7 +5172,7 @@ if [ "$LINT" -eq 1 ]; then
         note_uncommitted_modifications
         gh_annotate_rest
         echo "pre-flight: ${#FAILED[@]} check(s) failed: ${FAILED[*]}" >&2
-        echo "pre-flight: stopped after fmt and the lint roster — clippy, the tree-wide pins, the crate pins, the reader tests and the web unit suite did NOT run and are still owed; fix these and run it again." >&2
+        echo "pre-flight: stopped after fmt and the lint roster — clippy, the pre-flight pins, the crate pins, the reader tests and the web unit suite did NOT run and are still owed; fix these and run it again." >&2
         exit 1
     fi
     LINT_CRATES=$(crates_from_paths)
@@ -5093,11 +5188,28 @@ if [ "$LINT" -eq 1 ]; then
     fi
     if [ -n "$LINT_CRATES" ] || [ "$LINT_NO_BASE" -eq 1 ]; then
         lint_scope="${LINT_CRATES//$'\n'/ }"
+        # THE CRATES THE CHANGE IMPLIES, NOT THEIR DEPENDENTS (backlog
+        # 46e496d6). The whole workspace was the scope until 2026-12-29,
+        # for the literal a core-type edit breaks in another crate
+        # (4669e9d7). Read over 595 pre-flight logs of ten days: clippy
+        # went red 21 times, all 21 in a crate the change itself touched
+        # and none in a dependent alone, at a median 316 s a run. The
+        # gate still runs the whole workspace. With no base, or a changed
+        # root Cargo.toml (every crate's lints and dependencies), no
+        # narrower scope is known, so the workspace is checked here too.
+        LINT_CLIPPY=()
+        for cl_crate in $LINT_CRATES; do LINT_CLIPPY+=(-p "$cl_crate"); done
+        cl_changed=$(changed_paths) || { echo "gate: cannot read paths for pre-flight clippy" >&2; exit 1; }
+        if [ "$LINT_NO_BASE" -eq 1 ] || printf '%s\n' "$cl_changed" | grep -qxF Cargo.toml; then
+            LINT_CLIPPY=(--workspace)
+        fi
         echo ""
-        echo "pre-flight: workspace clippy, including dependents of ${lint_scope:-every crate (no base to scope from)}"
-        # The SAME invocation the gate runs in car mode — a second
-        # spelling here would be a check that disagrees with the check
-        # it is meant to predict.
+        if [ "${LINT_CLIPPY[0]}" = --workspace ]; then
+            echo "pre-flight: workspace clippy (${lint_scope:-no base to scope from})"
+        else
+            echo "pre-flight: clippy on ${lint_scope} — the crates that depend on them are the gate's"
+        fi
+        # The gate's flags, over a narrower set.
         #
         # --all-targets, not --tests (backlog 7e535a67, 2026-09-27):
         # --tests checks a bin only as a test harness, where
@@ -5106,29 +5218,34 @@ if [ "$LINT" -eq 1 ]; then
         # lib and bins in their normal cfg; on a warm tree it cost the
         # same within noise (boss-jobs after a lib.rs touch, 16-20 s
         # either way). The pin is clippy_checks_every_target_the_build_compiles.
-        check "clippy" cargo clippy --workspace --all-features --all-targets -- -D warnings
+        check "clippy" cargo clippy "${LINT_CLIPPY[@]}" --all-features --all-targets -- -D warnings
     else
         echo ""
         echo "pre-flight: no crate implied by the tree — skipping clippy (nothing to compile)"
     fi
-    # THE TREE-WIDE PINS, EVERY ONE, WHATEVER THE TREE IMPLIES (backlog
-    # 2f0c722a). Protocol-retro adc3812b measured 19 of 61 failed W41
-    # car gates (31%) red on a standing source-scan pin the builder's
-    # change broke — `an_executable_is_written_by_write_exec`, the
-    # machine-token sender pins, `every_door_is_a_declared_control` —
-    # each answerable here in seconds with no database, each paid for
-    # with a full car gate and a re-gate. The set is the one every
-    # scoped gate owes, derived from the pins' own `tree-wide pin`
-    # headers by `tree_wide_pins` and run by the same
-    # `run_tree_wide_pins`, so no list of pins lives here (§9a) and the
-    # pre-flight runs the gate's own invocation. They are read-only
-    # scans and open no test database — held so by
+    # THE PRE-FLIGHT PINS: the tree-wide pins that catch builders, and no
+    # others (backlog 46e496d6). Every tree-wide pin ran here from
+    # 2f0c722a until 2026-12-29, when 111 of them took a median 415 s to
+    # run and most of a 470 s build to compile, and the gate then ran
+    # them all again. Read over the 595 pre-flight logs of ten days, 21
+    # runs went red on one, and a handful of source scans were most of
+    # that. Each of those says so in its own header, beside its
+    # `tree-wide pin` line, with a `//! pre-flight pin` line; no list of
+    # them lives here (§9a). The rest stay the gate's, which runs every
+    # tree-wide pin at every scope, and the count left to it is printed.
+    # They are read-only scans and open no test database — held so by
     # the_preflight_runs_the_tree_wide_pins.rs — so this stays safe on a
     # pod whose 127.0.0.1 may be a forward to production.
-    TREE_WIDE=()
+    PREFLIGHT_PINS=()
+    pp_left=0
     tw_records=$(tree_wide_pins) || { echo "gate: cannot resolve integration pin membership" >&2; exit 1; }
+    pp_declared=" $(preflight_pin_files | tr '\n' ' ')"
     while read -r tw_crate tw_sel tw_test; do
-        [ -n "$tw_crate" ] && TREE_WIDE+=("${tw_crate} ${tw_sel} ${tw_test}")
+        [ -n "$tw_crate" ] || continue
+        case "${tw_sel}${pp_declared}" in
+            test:*" ${tw_crate}/${tw_test} "*) PREFLIGHT_PINS+=("${tw_crate} ${tw_sel} ${tw_test}") ;;
+            *) pp_left=$((pp_left + 1)) ;;
+        esac
     done <<< "$tw_records"
     # AND THE IMPLIED CRATES' CRATE PINS (backlog e2d091f7). The gate's
     # scoped `cargo test -p` runs every test of the crates this tree
@@ -5142,17 +5259,9 @@ if [ "$LINT" -eq 1 ]; then
     if [ "$LINT_NO_BASE" -eq 1 ]; then
         cp_crates=$(printf '%s\n' crates/*/*/src | cut -d/ -f3)
     else
-        cp_crates=$LINT_CRATES
-        # The bounded START tests live in boss-cli, but the shared input
-        # contract (including its byte bound) lives in boss-jobs. The reader
-        # map skips crates/, so select those crate pins on this path too
-        # (f99ef3bb, cc50af09). The gate's suite scope stays as derived.
         cp_changed=$(changed_paths) || { echo "gate: cannot read paths for pre-flight crate pins" >&2; exit 1; }
-        case $'\n'"$cp_changed"$'\n' in
-            *$'\ncrates/core/boss-jobs/src/execution_inputs.rs\n'*)
-                cp_crates=$(printf '%s\n' "$cp_crates" boss-cli | sort -u)
-                ;;
-        esac
+        cp_source_crates=$(start_source_pin_crates "$cp_changed") || { echo "gate: cannot read bounded START sources for pre-flight crate pins" >&2; exit 1; }
+        cp_crates=$(printf '%s\n' "$LINT_CRATES" "$cp_source_crates" | sort -u)
     fi
     # shellcheck disable=SC2086 # crate names are words by construction
     cp_records=$(crate_pins $cp_crates) || { echo "gate: cannot resolve crate pin membership" >&2; exit 1; }
@@ -5175,7 +5284,7 @@ if [ "$LINT" -eq 1 ]; then
         case "$rd_kind" in
             run)
                 rd_rec="${rd_a} ${rd_b} ${rd_c}"
-                case $'\n'"$(printf '%s\n' ${TREE_WIDE[@]+"${TREE_WIDE[@]}"} ${CRATE_PINS[@]+"${CRATE_PINS[@]}"})"$'\n' in
+                case $'\n'"$(printf '%s\n' ${PREFLIGHT_PINS[@]+"${PREFLIGHT_PINS[@]}"} ${CRATE_PINS[@]+"${CRATE_PINS[@]}"})"$'\n' in
                     *$'\n'"${rd_rec}"$'\n'*) ;;
                     *) READERS+=("$rd_rec") ;;
                 esac
@@ -5189,17 +5298,20 @@ if [ "$LINT" -eq 1 ]; then
     # ONE BUILD at `run_tree_wide_pins`). Its own check, so a target that
     # does not compile is named as the build's failure and timed as the
     # build's time.
-    if [ $((${#TREE_WIDE[@]} + ${#CRATE_PINS[@]} + ${#READERS[@]})) -gt 0 ]; then
+    if [ $((${#PREFLIGHT_PINS[@]} + ${#CRATE_PINS[@]} + ${#READERS[@]})) -gt 0 ]; then
         PIN_LISTING=$(mktemp) || { echo "gate: cannot make a temp file for the pin build's target list" >&2; exit 1; }
         echo ""
-        check "pin build" run_pin_build
+        PIN_BUILD_JOBS=$(wt_test_build_jobs "${CARGO_BUILD_JOBS:-}")
+        check "pin build" run_pin_build ${PREFLIGHT_PINS[@]+"${PREFLIGHT_PINS[@]}"}
         # Red, it is no build to share: each set below builds its own.
         if [ "$CHECK_STATUS" -ne 0 ]; then rm -f "$PIN_LISTING"; PIN_LISTING=""; fi
     fi
-    if [ "${#TREE_WIDE[@]}" -gt 0 ]; then
+    if [ $((${#PREFLIGHT_PINS[@]} + pp_left)) -gt 0 ]; then
         echo ""
-        echo "pre-flight: ${#TREE_WIDE[@]} tree-wide pin(s), the set every scoped gate runs"
-        check "tree-wide pins" run_tree_wide_pins
+        echo "pre-flight: ${#PREFLIGHT_PINS[@]} pre-flight pin(s); the other ${pp_left} tree-wide pin(s) did NOT run and are the gate's"
+    fi
+    if [ "${#PREFLIGHT_PINS[@]}" -gt 0 ]; then
+        check "pre-flight pins" run_preflight_pins
     fi
     if [ "${#CRATE_PINS[@]}" -gt 0 ]; then
         cp_in=$(printf '%s\n' "${CRATE_PINS[@]}" | cut -d' ' -f1 | sort -u | tr '\n' ' ')
@@ -5255,7 +5367,7 @@ if [ "$LINT" -eq 1 ]; then
         echo "pre-flight: fix these before spending a gate on them." >&2
         exit 1
     fi
-    echo "pre-flight: clean; crate changes compile their workspace dependents too."
+    echo "pre-flight: clean; the gate still runs clippy on dependent crates and the other tree-wide pins."
     echo "pre-flight: the build and the test suites are still unproven — this is NOT a gate."
     exit 0
 fi
@@ -5272,13 +5384,20 @@ fi
 # so scoping the gate to the changed crate scoped the check away and the
 # first thing to notice was a train. Running it unscoped here puts a
 # fixture break in front of the agent who caused it.
-if [ "$AUTO_SKIP_FIXTURE" -eq 1 ]; then
+if [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 1 ]; then
+    echo "gate: skipping fixture — CLI model readers require no test database"
+elif [ "$AUTO_SKIP_FIXTURE" -eq 1 ]; then
     echo "gate: skipping fixture — no crate and no schema change to break it"
 else
     check "fixture" cargo test -p boss-testing --features postgres --test fixture_smoke --no-fail-fast
 fi
 
-if [ "$AUTO_LINTS_ONLY" -eq 1 ]; then
+if [ "$AUTO_AGENT_CLI_MODEL_ONLY" -eq 1 ]; then
+    PIN_LISTING=$(mktemp) || { echo "gate: cannot make a temp file for the pin build's target list" >&2; exit 1; }
+    check "pin build" run_pin_build ${TREE_WIDE[@]+"${TREE_WIDE[@]}"}
+    if [ "$CHECK_STATUS" -ne 0 ]; then rm -f "$PIN_LISTING"; PIN_LISTING=""; fi
+    check "reader tests" run_reader_tests
+elif [ "$AUTO_LINTS_ONLY" -eq 1 ]; then
     echo "gate: skipping clippy / build / test — nothing changed implies a crate"
 elif [ "${#SCOPE[@]}" -eq 0 ]; then
     # Full gate — the CI shape.
@@ -5347,6 +5466,7 @@ fi
 if [ "${#TREE_WIDE[@]}" -gt 0 ]; then
     check "tree-wide pins" run_tree_wide_pins
 fi
+[ -z "$PIN_LISTING" ] || rm -f "$PIN_LISTING"
 
 # THE WEB SUITE. Unit + build + the mocked Playwright suite; before
 # this gate ran svelte-check alone, so a car could pass here and red the

@@ -227,14 +227,40 @@ pub(crate) fn design_job_body(
 /// to say `/it/design`, the generic list, and on 25022367 the design it
 /// named never reached that list (backlog ac141c99). The full id rides
 /// only inside that path.
-pub(crate) fn feedback_question(design_title: &str, design_id: &str) -> String {
+pub(crate) fn feedback_question(
+    design_title: &str,
+    design_id: &str,
+    questions: &[Value],
+) -> String {
+    const MAX_PREVIEW_BYTES: usize = 2_048;
+
     let short = &design_id[..8.min(design_id.len())];
-    format!(
+    let mut question = format!(
         "Decide design '{design_title}' ({short}) at /ux/jobs/{design_id} — answering its \
-         questions there completes this step: answered as it proposes, the build goes ahead; \
-         answered in other words, they are recorded here and the build waits for the design's \
-         fold to state what is built."
-    )
+         questions there completes this step. If you accept the proposals, the build goes ahead \
+         as proposed. If you answer in your own words, those answers are recorded and the build \
+         waits for the design's fold to state what will be built.\n\n\
+         To decide directly on this feedback step, set the verdict to approved to proceed with \
+         the build, declined to stop the request, or answered to resolve the feedback without \
+         a build."
+    );
+    let start = question.len();
+    for q in questions {
+        let (Some(anchor), Some(title), Some(proposal)) = (
+            q["anchor"].as_str(),
+            q["title"].as_str(),
+            q["proposal"].as_str(),
+        ) else {
+            continue;
+        };
+        let line = format!("\n\n{anchor}. {title}\nProposal: {proposal}");
+        if question.len() - start + line.len() > MAX_PREVIEW_BYTES {
+            question.push_str("\n\nRead the remaining proposals in the design.");
+            break;
+        }
+        question.push_str(&line);
+    }
+    question
 }
 
 /// One step write this verb owes: method, path, body.
@@ -282,11 +308,12 @@ pub(crate) fn feedback_question_write(
     review_step: &str,
     design_title: &str,
     design_id: &str,
+    questions: &[Value],
 ) -> StepWrite {
     step_merge(
         feedback,
         review_step,
-        json!({ "question": feedback_question(design_title, design_id) }),
+        json!({ "question": feedback_question(design_title, design_id, questions) }),
     )
 }
 
@@ -345,17 +372,16 @@ fn is_open(step: &Value) -> bool {
 /// Two protocol versions are live at once (in-flight packets keep
 /// theirs). Before f90ca046, routing to `design` opened
 /// `design-review` directly, so an OPEN review is the whole test.
-/// Since it, the route opens the executor's `draft-design` and the
-/// review is `ready_when = steps.draft-design.done` — so an open
-/// DRAFT is the other way in, and the verb completes it with the
-/// design's id after filing. Neither open is a refusal that names the
-/// fix: triage the packet to `design`, or it was already decided.
-pub(crate) fn answerable(packet: &Value) -> std::result::Result<DesignRoute, String> {
-    let short = packet
-        .get("id")
-        .and_then(Value::as_str)
-        .map(|id| &id[..8.min(id.len())])
-        .unwrap_or("?");
+/// Since it, the route opens the executor's `draft-design`, which
+/// the verb completes with the design id. A draft that declares
+/// `recorded` can take a question-free design without asking anyone.
+/// When neither step is open the edge is recorded on its own.
+pub(crate) fn answerable(
+    packet: &Value,
+    no_questions: bool,
+) -> std::result::Result<DesignRoute, String> {
+    let id = packet.get("id").and_then(Value::as_str);
+    let short = id.map(|id| &id[..8.min(id.len())]).unwrap_or("?");
     let kind = packet.get("kind").and_then(Value::as_str).unwrap_or("?");
     let review = step_by_slug(packet, "design-review").ok_or_else(|| {
         format!(
@@ -366,6 +392,19 @@ pub(crate) fn answerable(packet: &Value) -> std::result::Result<DesignRoute, Str
              queryable"
         )
     })?;
+    let draft = step_by_slug(packet, "draft-design");
+    let open_draft = draft.filter(|step| is_open(step));
+    if no_questions
+        && (is_open(review) || open_draft.is_some_and(|step| !draft_records(step, true)))
+    {
+        let packet_ref = id.unwrap_or("<packet>");
+        return Err(format!(
+            "packet {short} ({kind}) would open or keep a human design review with \
+             --no-questions. File its proposals as --question entries. To check whether the \
+             packet can move to a published version whose draft declares `recorded`, run \
+             `boss job convert {packet_ref} --dry-run`."
+        ));
+    }
     if is_open(review) {
         return Ok(DesignRoute {
             review: Some(review.clone()),
@@ -373,8 +412,7 @@ pub(crate) fn answerable(packet: &Value) -> std::result::Result<DesignRoute, Str
             records_only: None,
         });
     }
-    let draft = step_by_slug(packet, "draft-design");
-    if let Some(draft) = draft.filter(|d| is_open(d)) {
+    if let Some(draft) = open_draft {
         return Ok(DesignRoute {
             review: Some(review.clone()),
             draft: Some(draft.clone()),
@@ -786,7 +824,8 @@ pub async fn run(
             )
             .await?
             .with_context(|| format!("--answers: reading packet {id}"))?;
-            let route = answerable(&packet).map_err(|e| anyhow::anyhow!("--answers: {e}"))?;
+            let route =
+                answerable(&packet, no_questions).map_err(|e| anyhow::anyhow!("--answers: {e}"))?;
             Some((id, route))
         }
         None => None,
@@ -846,7 +885,8 @@ pub async fn run(
                     .get("id")
                     .and_then(Value::as_str)
                     .context("the answered packet's design-review step has no id")?;
-                let (method, path, md) = feedback_question_write(feedback, sid, &title, &id);
+                let (method, path, md) =
+                    feedback_question_write(feedback, sid, &title, &id, &parsed);
                 api(&http, method, &path, Some(md)).await.with_context(|| {
                     format!(
                         "writing the question onto {}'s design-review (the design {short} is \
@@ -891,18 +931,6 @@ pub async fn run(
                      design at /ux/jobs/{id}, and deciding the design completes it",
                     &feedback[..8]
                 );
-                // Said, not hidden: a packet pinned to a version before
-                // ac141c99 cannot take `recorded`, so its review opens
-                // for a person on a design with nothing to decide, and
-                // closes when this design's fold publishes it.
-                if no_questions {
-                    println!(
-                        "boss design: {}'s draft declares no `{RECORDED}` (an earlier version), \
-                         so its design-review opens for a person and closes when {short} is \
-                         folded",
-                        &feedback[..8]
-                    );
-                }
             }
         }
     }
@@ -1577,11 +1605,13 @@ mod tests {
     /// materialized — can be dropped.
     #[test]
     fn the_feedbacks_design_review_gets_a_real_question_through_the_merge_door() {
+        let proposal = parse_question("Q1|Where does it land?|Use the converged station").unwrap();
         let (method, path, md) = feedback_question_write(
             "61366e5a-d15f-472c-a667-f4cc007ef8f8",
             "s-review",
             "A car lands where its change goes live",
             "c6bd173e-3dc9-426f-8fff-866a3b2a6117",
+            &[proposal],
         );
         assert_eq!(method, reqwest::Method::PATCH);
         assert_eq!(
@@ -1603,6 +1633,25 @@ mod tests {
             q.contains("completes this step"),
             "and says that deciding the design is what completes it: {q}"
         );
+        assert!(q.contains("Q1. Where does it land?\nProposal: Use the converged station"));
+        // Both linked-completion rules route otherwise answers to the build
+        // with a hold until the fold (backlog 541db596).
+        assert!(
+            q.contains(concat!(
+                "If you accept the proposals, the build goes ahead as proposed. ",
+                "If you answer in your own words, those answers are recorded and ",
+                "the build waits for the design's fold to state what will be built.",
+            )),
+            "{q}"
+        );
+        assert!(
+            q.contains(concat!(
+                "To decide directly on this feedback step, set the verdict to ",
+                "approved to proceed with the build, declined to stop the request, ",
+                "or answered to resolve the feedback without a build.",
+            )),
+            "{q}"
+        );
         // WHERE to decide it is the design's own packet page, which
         // carries its review — never the generic list (backlog
         // ac141c99: "Decide design 195276f0 at /it/design" sent David to
@@ -1620,6 +1669,19 @@ mod tests {
             q.matches("c6bd173e-3dc9").count(),
             1,
             "the full id appears once, in the path; the prose names the short one: {q}"
+        );
+    }
+
+    #[test]
+    fn a_long_proposal_leaves_the_link_and_bounds_the_inline_question() {
+        let proposal = parse_question(&format!("Q1|Where?|{}", "é".repeat(2_048))).unwrap();
+        let id = "c6bd173e-3dc9-426f-8fff-866a3b2a6117";
+        let text = feedback_question("A car lands", id, &[proposal]);
+        assert!(text.contains(&format!("/ux/jobs/{id}")));
+        let without_preview = feedback_question("A car lands", id, &[]);
+        assert_eq!(
+            text,
+            format!("{without_preview}\n\nRead the remaining proposals in the design.")
         );
     }
 
@@ -1713,7 +1775,7 @@ mod tests {
             step("triage", "completed"),
             step("design-review", "ready"),
         ]);
-        let route = answerable(&v1).expect("an open review is answerable");
+        let route = answerable(&v1, false).expect("an open review is answerable");
         assert_eq!(
             route.review.as_ref().expect("a review to write onto")["spec_slug"],
             json!("design-review")
@@ -1727,7 +1789,7 @@ mod tests {
             step("draft-design", "ready"),
             step("design-review", "pending"),
         ]);
-        let route = answerable(&v2).expect("an open draft is answerable");
+        let route = answerable(&v2, false).expect("an open draft is answerable");
         assert_eq!(
             route.review.as_ref().expect("a review to write onto")["status"],
             json!("pending")
@@ -1744,17 +1806,25 @@ mod tests {
             step("draft-design", "completed"),
             step("design-review", "active"),
         ]);
-        assert!(answerable(&drafted).expect("open review").draft.is_none());
+        assert!(
+            answerable(&drafted, false)
+                .expect("open review")
+                .draft
+                .is_none()
+        );
 
         // Not routed to design (both pending), or already decided:
         // the fact is RECORDED and the verb says what it will not
         // cause. Refusing here used to push the author into freeform
         // metadata, which is worse in every way (c0d2787a q2).
         for (draft, review) in [("pending", "pending"), ("completed", "completed")] {
-            let route = answerable(&packet(vec![
-                step("draft-design", draft),
-                step("design-review", review),
-            ]))
+            let route = answerable(
+                &packet(vec![
+                    step("draft-design", draft),
+                    step("design-review", review),
+                ]),
+                false,
+            )
             .expect("a packet with a design route is recordable even when nothing is open");
             assert!(
                 route.review.is_none() && route.draft.is_none(),
@@ -1775,13 +1845,42 @@ mod tests {
 
         // A kind a design cannot DECIDE is still a refusal — `answers`
         // does not apply — and it names the relation that does.
-        let err = answerable(&json!({ "id": "abc", "kind": "ship-a-change", "steps": [] }))
-            .expect_err("no design-review step");
+        let err = answerable(
+            &json!({ "id": "abc", "kind": "ship-a-change", "steps": [] }),
+            false,
+        )
+        .expect_err("no design-review step");
         assert!(err.contains("ship-a-change"), "{err}");
         assert!(
             err.contains("occasioned_by"),
             "a refusal points at the door that fits: {err}"
         );
+    }
+
+    #[test]
+    fn a_question_free_design_never_opens_a_legacy_human_review() {
+        for legacy in [
+            packet(vec![step("design-review", "ready")]),
+            packet(vec![
+                step("draft-design", "ready"),
+                step("design-review", "pending"),
+            ]),
+        ] {
+            let error = answerable(&legacy, true).expect_err("legacy review has nothing to answer");
+            assert!(error.contains("--no-questions") && error.contains("--question"));
+            assert!(
+                error.contains("boss job convert 54f0ab33-335e-46a7-a49f-d9afd3107d54"),
+                "{error}"
+            );
+            assert!(answerable(&legacy, false).is_ok());
+        }
+
+        let mut draft = step("draft-design", "ready");
+        draft["fields"] = json!([{ "name": "disposition", "field_type": "filed|recorded" }]);
+        let modern = packet(vec![draft, step("design-review", "pending")]);
+        assert!(answerable(&modern, true).is_ok());
+        let settled = packet(vec![step("design-review", "completed")]);
+        assert!(answerable(&settled, true).unwrap().records_only.is_some());
     }
 
     /// `--markdown` takes the doc's TEXT, and the natural misreading of

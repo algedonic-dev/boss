@@ -112,6 +112,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// re-read, which a static record cannot otherwise show.
 /// `STUB_RACE_ONCE` answers the FIRST step PUT of a run 409 with that
 /// value as its `code` — the step race lost once (car 88123ae0).
+/// `STUB_DOWN` answers 503 to every write but the claim: the system of
+/// record going down while the verb runs (backlog 2956a189).
 /// `STUB_REFUSE_URL` answers 403 to every write whose url ends with it —
 /// the `written_by` refusal (backlog aa816dd4).
 /// `STUB_ASSIGN_REFUSAL` is a person's assignment landing after the
@@ -168,6 +170,7 @@ if [ -n "${STUB_ASSIGN_REFUSAL:-}" ] && [ "$m" = PUT ] \
     && [ "$(printf '%s' "$b" | jq -r '.automatic_assignment? == true')" = true ]; then
     code=409; said=$STUB_ASSIGN_REFUSAL
 fi
+if [ -n "${STUB_DOWN:-}" ]; then code=503; said=policy-unreachable; fi
 case "$url" in
     */claim)
         if [ -n "${STUB_REFUSE_CLAIM:-}" ]; then code=409
@@ -350,6 +353,7 @@ impl Fixture {
             .env("HOST_ID", "forge")
             .env("BOSS_JOBS_URL", "http://sor.invalid")
             .env("OPS_VERBS_DIR", &self.verbs)
+            .env("OPS_ANSWERS_DIR", self.answers())
             .env("STUB_DIR", &self.root);
         for (k, v) in env {
             cmd.env(k, v);
@@ -367,6 +371,21 @@ impl Fixture {
             .map(|l| serde_json::from_str(l).expect("a logged write is JSON"))
             .collect();
         (text, writes)
+    }
+
+    /// Where this fixture's runner keeps an answer it has not delivered.
+    fn answers(&self) -> PathBuf {
+        self.root.join("answers")
+    }
+
+    /// The names of the answers kept there now.
+    fn kept(&self) -> Vec<String> {
+        std::fs::read_dir(self.answers())
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// How many times the plan verb ran in the last `run`.
@@ -789,6 +808,63 @@ fn a_plan_stderr_that_is_not_utf8_is_named_by_its_count_and_hash() {
         "the stderr is named by its count and hash: {patch}"
     );
     assert_eq!(patch["body"]["plan"], PLAN, "{patch}");
+}
+
+#[test]
+fn a_plan_stderr_over_cap_is_named_without_loading_it_into_jq() {
+    needs_tools!();
+    let figures = FIGURES.repeat(4);
+    let stderr = format!("{figures}plan-sha256: {}\n", sha256_hex(PLAN.as_bytes()));
+
+    for (case, cap, expected_read) in [
+        ("at-cap", stderr.len(), true),
+        ("above-cap", stderr.len() - 1, false),
+    ] {
+        let f = Fixture::new(&format!("plan-stderr-{case}"));
+        let context = f.root.join("figures.txt");
+        std::fs::write(&context, &figures).unwrap();
+        // Observe raw-file access even if the final JSON was already bounded.
+        // Forward every call to real jq, so the assertions cover its actual output.
+        boss_testing::write_exec(
+            &f.root.join("bin/jq"),
+            r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        */plan-err) printf 'read\n' >> "$STUB_DIR/plan-err-reads" ;;
+    esac
+done
+PATH=${PATH#*:}
+export PATH
+exec jq "$@"
+"#,
+        );
+        f.packet(declaring_plan_stderr(
+            job("ready", approve_meta(None), json!([]), "pending"),
+            Some(boss_jobs::runner_credential::PRINCIPAL),
+        ));
+
+        let (out, writes) = f.run(&[
+            ("PLAN_CONTEXT_FILE", context.to_str().unwrap()),
+            ("OPS_OUTPUT_CAP", &cap.to_string()),
+        ]);
+        let patch = approve_patch(&writes, &out);
+        assert_eq!(patch["body"]["plan"], PLAN, "{case}: {patch}");
+        let expected = if expected_read {
+            stderr.clone()
+        } else {
+            format!(
+                "the plan verb printed {} bytes on stderr (sha256 {}), not shown here: more than OPS_OUTPUT_CAP={cap}",
+                stderr.len(),
+                sha256_hex(stderr.as_bytes())
+            )
+        };
+        assert_eq!(patch["body"]["plan_stderr"], expected, "{case}: {patch}");
+        assert_eq!(
+            f.root.join("plan-err-reads").exists(),
+            expected_read,
+            "{case}: jq payload access"
+        );
+    }
 }
 
 /// A refusal is printed LAST (finding F3 of review 43b607db): a 5-disk
@@ -1673,6 +1749,7 @@ fn the_shipped_approval_verbs_hold_the_contract_and_the_disk_verb_reaches_its_pl
         ),
         ("remove-longhorn-orphan", "plan-a-longhorn-orphan-removal"),
         ("publish-tenant", "plan-a-tenant-publish"),
+        ("rebuild-a-damaged-index", "plan-a-damaged-index-rebuild"),
         ("rebuild-a-failed-replica", "plan-a-failed-replica-rebuild"),
         ("retire-a-user-volume", "plan-a-user-volume-retirement"),
         ("wipe-a-partition", "plan-a-partition-wipe"),
@@ -2284,6 +2361,59 @@ fn an_execute_claimed_by_a_pass_that_never_answered_records_claimed_outcome_unkn
     assert!(out.contains("claimed, outcome unknown"), "{out}");
     assert!(out.contains("held=1"), "{out}");
 
+    // On a request that has the step, what the passkey will sign is copied
+    // from the approval onto it first, and the note is what readies it.
+    let mut with_step = j.clone();
+    with_step["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "s-settle", "spec_slug": "settle", "title": "Settle", "status": "pending", "metadata": {}}));
+    f.packet(with_step.clone());
+    let (out, writes) = f.run(&[]);
+    assert_eq!(writes.len(), 2, "{writes:?}\n{out}");
+    assert!(
+        writes[0]["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/steps/s-settle/metadata")),
+        "the step before the note: {writes:?}"
+    );
+    let approved = &with_step["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["spec_slug"] == "approve")
+        .expect("an approve step")["metadata"];
+    assert_eq!(
+        writes[0]["body"],
+        json!({"verb": approved["verb"], "host": approved["host"], "args": approved["args"],
+            "claimed_by": "automation:ops-runner:forge:20260924T101500Z-4242"})
+    );
+    assert!(approved["verb"].is_string() && approved["args"].is_array());
+    assert!(writes[1]["body"]["execute_outcome_unknown"].is_object());
+
+    // A request marked before it had the step is ready to settle after
+    // conversion. The runner must supply the signed fields exactly once.
+    let filled = writes[0]["body"].clone();
+    let mut late = with_step.clone();
+    late["metadata"]["execute_outcome_unknown"] = rec.clone();
+    let settle = late["steps"].as_array().unwrap().len() - 1;
+    late["steps"][settle]["status"] = json!("ready");
+    f.packet(late.clone());
+    let (out, writes) = f.run(&[]);
+    assert_eq!(writes.len(), 1, "{writes:?}\n{out}");
+    assert!(
+        writes[0]["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/steps/s-settle/metadata"))
+    );
+    assert_eq!(writes[0]["body"], filled);
+    assert!(out.contains("held=1"), "{out}");
+    late["steps"][settle]["metadata"] = filled;
+    f.packet(late);
+    let (out, writes) = f.run(&[]);
+    assert!(writes.is_empty(), "it is filled once: {writes:?}\n{out}");
+    assert!(f.applied().is_none(), "{out}");
+
     // Recorded once: a second pass over the same record writes nothing.
     j["metadata"]["execute_outcome_unknown"] = rec.clone();
     f.packet(j);
@@ -2294,6 +2424,238 @@ fn an_execute_claimed_by_a_pass_that_never_answered_records_claimed_outcome_unkn
     );
     assert!(f.applied().is_none(), "{out}");
     assert!(out.contains("held=1"), "{out}");
+}
+
+const DOWN: &[(&str, &str)] = &[("STUB_DOWN", "1"), ("OPS_WRITE_BACKOFF", "0")];
+
+/// The approved write runs and the system of record goes down under it,
+/// so no write of the answer lands. Returns the fixture, the claimant
+/// that ran it, and the job as that claim left it: active, unanswered.
+fn ran_while_the_record_went_down(case: &str) -> (Fixture, String, Value) {
+    let f = Fixture::new(case);
+    let mut j = approved_job();
+    f.packet(j.clone());
+    let (out, writes) = f.run(DOWN);
+    assert!(f.applied().is_some(), "the write ran: {out}");
+    assert!(out.contains("answered=0"), "{out}");
+    let claimant = writes_to(&writes, "s-execute")[0]["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    j["steps"][2]["status"] = json!("active");
+    j["steps"][2]["assignee_id"] = json!(claimant);
+    f.packet(j.clone());
+    (f, claimant, j)
+}
+
+/// THE ANSWER OUTLIVES THE OUTAGE (backlog 2956a189). shutdown-node took
+/// the system of record down with its node on 2026-12-27: the verb ended
+/// in 74 s, every write of its answer got 503, the pass exited and its
+/// answer went with its temporary directory, and the request was
+/// recorded "claimed, outcome unknown" for good. The next pass that
+/// reaches the record delivers that answer, under the claim that earned
+/// it, and runs nothing.
+#[test]
+fn an_answer_the_record_was_down_for_is_delivered_by_the_next_pass() {
+    needs_tools!();
+    let (f, claimant, _) = ran_while_the_record_went_down("kept-delivered");
+    assert_eq!(f.kept(), ["aaaaaaaa-0000-4000-8000-000000000000.json"]);
+
+    // Still down: kept, and nothing is run or called unknown.
+    let (out, _) = f.run(DOWN);
+    assert!(f.applied().is_none(), "never run again: {out}");
+    assert_eq!(f.kept().len(), 1, "{out}");
+
+    let (out, writes) = f.run(&[]);
+    assert!(f.applied().is_none(), "never run again: {out}");
+    let md = execute_completion(&writes, &out);
+    assert_eq!(md["disposition"], "answered", "{md}\n{out}");
+    assert_eq!(md["exit_code"], "0", "{md}");
+    assert_eq!(md["output"], "applied\n", "{md}");
+    assert_eq!(md["claimed_as"], claimant, "{md}");
+    assert_eq!(md["answer_kept"], "yes", "in the answer's own write: {md}");
+    assert_eq!(
+        md["approved_plan_sha256"],
+        sha256_hex(PLAN.as_bytes()),
+        "{md}"
+    );
+    assert!(
+        writes
+            .iter()
+            .all(|w| w["body"].get("execute_outcome_unknown").is_none()),
+        "the outcome is known: {writes:?}"
+    );
+    assert!(
+        out.contains("answered=1") && out.contains("failed=0"),
+        "{out}"
+    );
+    assert!(f.kept().is_empty(), "a delivered answer is not kept: {out}");
+}
+
+/// THE REPLY WAS LOST, NOT THE ANSWER (review of car f94fde9c, F1). The
+/// server completed execute and closed the request, and the pass never
+/// heard, so no later pass walks that request. The next one reads it: a
+/// step that holds the whole kept answer clears the file; one that holds
+/// anything else, or cannot be read, leaves it and says so.
+#[test]
+fn a_kept_answer_its_closed_request_already_holds_is_cleared() {
+    needs_tools!();
+    for (case, holds, left) in [
+        ("whole", json!({}), 0),
+        ("late", json!({"answer_kept": "yes"}), 0),
+        ("another", json!({"output": "something else"}), 1),
+        ("none", json!(null), 1),
+    ] {
+        let (f, _, mut j) = ran_while_the_record_went_down(&format!("kept-settled-{case}"));
+        let id = j["id"].as_str().unwrap().to_string();
+        let file = f.answers().join(&f.kept()[0]);
+        let kept: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        j["status"] = json!("closed");
+        j["steps"][2]["status"] = json!("completed");
+        let mut md = j["steps"][2]["metadata"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(over) = holds.as_object() {
+            md.extend(kept["payload"].as_object().unwrap().clone());
+            md.extend(over.clone());
+        }
+        j["steps"][2]["metadata"] = json!(md);
+        std::fs::write(f.root.join("jobs.json"), r#"{"data": [], "total": 0}"#).unwrap();
+        std::fs::write(f.root.join(format!("job-{id}.json")), j.to_string()).unwrap();
+        let (out, writes) = f.run(&[]);
+        assert!(f.applied().is_none() && writes.is_empty(), "{case}: {out}");
+        assert_eq!(f.kept().len(), left, "{case}: {out}");
+        let said = [
+            "already holds the answer",
+            "is not what its closed request recorded",
+        ][left];
+        assert!(out.contains(said), "{case}: {out}");
+    }
+}
+
+/// An answer delivered at once is not kept either.
+#[test]
+fn a_delivered_answer_leaves_nothing_on_the_host() {
+    needs_tools!();
+    let f = Fixture::new("kept-none");
+    f.packet(approved_job());
+    let (out, _) = f.run(&[]);
+    assert!(f.applied().is_some(), "{out}");
+    assert!(f.answers().is_dir(), "it was kept until it landed: {out}");
+    assert!(f.kept().is_empty(), "{out}");
+}
+
+/// A kept answer is one claim's. An execute active under ANOTHER pass of
+/// this runner does not take it: that pass's outcome is still unknown.
+#[test]
+fn a_kept_answer_is_never_delivered_under_another_passs_claim() {
+    needs_tools!();
+    let (f, _, mut j) = ran_while_the_record_went_down("kept-other-claim");
+    j["steps"][2]["assignee_id"] = json!("automation:ops-runner:forge:20260924T101500Z-4242");
+    f.packet(j);
+    let (out, writes) = f.run(&[]);
+    assert!(f.applied().is_none(), "{out}");
+    assert!(writes_to(&writes, "s-execute").is_empty(), "{writes:?}");
+    assert!(
+        writes
+            .iter()
+            .any(|w| w["body"].get("execute_outcome_unknown").is_some()),
+        "{writes:?}\n{out}"
+    );
+}
+
+/// A released execute is ready again inside its approval's window. The
+/// verb ran, so the kept answer is delivered and the write is not run a
+/// second time under the same signature.
+#[test]
+fn a_released_execute_takes_the_kept_answer_and_is_not_run_twice() {
+    needs_tools!();
+    let (f, claimant, _) = ran_while_the_record_went_down("kept-released");
+    f.packet(approved_job());
+    let (out, writes) = f.run(&[]);
+    assert!(f.applied().is_none(), "never run again: {out}");
+    let md = execute_completion(&writes, &out);
+    assert_eq!(md["claimed_as"], claimant, "{md}");
+}
+
+/// A kept answer nobody can read still says the verb ran.
+#[test]
+fn an_unreadable_kept_answer_runs_nothing_and_fails_the_pass() {
+    needs_tools!();
+    // Cut short, and emptied: some jq reads no document at all as a pass.
+    for left in ["{", ""] {
+        let (f, _, _) = ran_while_the_record_went_down("kept-unreadable");
+        std::fs::write(f.answers().join(&f.kept()[0]), left).unwrap();
+        f.packet(approved_job());
+        let (out, writes) = f.run(&[]);
+        assert!(f.applied().is_none(), "never run again: {out}");
+        assert!(writes.is_empty(), "{writes:?}");
+        assert!(
+            out.contains("cannot use") && out.contains("failed=1"),
+            "{out}"
+        );
+    }
+}
+
+/// A verb that needs no approval is never claimed, so losing its answer
+/// left its execute ready and the next pass RAN IT AGAIN.
+#[test]
+fn a_plain_verb_whose_answer_was_kept_is_not_run_again() {
+    needs_tools!();
+    let f = Fixture::new("kept-plain");
+    let apply = f.root.join("apply.sh").display().to_string();
+    f.verb_file(
+        "tidy",
+        json!({"about": "MUTATING — test fixture.", "hosts": ["forge"], "argv": [apply], "params": []}),
+    );
+    let mut j = approved_job();
+    j["metadata"]["verb"] = json!("tidy");
+    j["metadata"]["args"] = json!([]);
+    f.packet(j);
+    let (out, _) = f.run(DOWN);
+    assert!(f.applied().is_some(), "{out}");
+    let (out, writes) = f.run(&[]);
+    assert!(f.applied().is_none(), "never run again: {out}");
+    let md = execute_completion(&writes, &out);
+    assert_eq!(md["output"], "applied\n", "{md}");
+}
+
+/// The unit names where an answer is kept, and a verb's own script never
+/// sees that directory as its own: boss-step.sh writes to the one named.
+#[test]
+fn the_unit_keeps_its_answers_and_no_verb_inherits_the_directory() {
+    needs_tools!();
+    let unit =
+        std::fs::read_to_string(repo_root().join("infra/ops/boss-ops-runner.service")).unwrap();
+    assert!(
+        unit.lines()
+            .any(|l| l == "StateDirectory=boss/ops-runner-answers"),
+        "{unit}"
+    );
+    let f = Fixture::new("kept-unit");
+    let say = f.root.join("say.sh");
+    boss_testing::write_exec(&say, "#!/bin/sh\necho \"state=${STATE_DIRECTORY:-none}\"\n");
+    f.verb_file(
+        "say",
+        json!({"about": "READ-ONLY.", "hosts": ["forge"], "argv": [say.display().to_string()], "params": []}),
+    );
+    let mut j = approved_job();
+    j["metadata"]["verb"] = json!("say");
+    j["metadata"]["args"] = json!([]);
+    f.packet(j);
+    let dir = f.answers().display().to_string();
+    let unit_env = [("OPS_ANSWERS_DIR", ""), ("STATE_DIRECTORY", dir.as_str())];
+    f.run(&[&unit_env[..], DOWN].concat());
+    assert_eq!(f.kept().len(), 1);
+    let (out, writes) = f.run(&unit_env);
+    let md = execute_completion(&writes, &out);
+    assert_eq!(md["output"], "state=none\n", "{md}");
+
+    // Run by hand, with neither named, it keeps nothing and says so.
+    let (out, _) = f.run(&[&[("OPS_ANSWERS_DIR", "")][..], DOWN].concat());
+    assert!(out.contains("no state directory"), "{out}");
+    assert!(f.kept().is_empty(), "{out}");
 }
 
 /// CLAIMED, ANSWERED, NOT YET COMPLETED (the adversarial review of car

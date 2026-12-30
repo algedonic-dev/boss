@@ -44,8 +44,8 @@
 #                    stamp, by kind prefix, and — for rows that name a
 #                    job — the cross-tab of `_simulated` against the
 #                    partition of THAT job; rows naming no job, by
-#                    prefix; the same marker read from event_outbox
-#                    and event_facts; and the measured `elapsed_ms`.
+#                    prefix; the same marker read from event_outbox;
+#                    and the measured `elapsed_ms`.
 #                    Why it must be measured and not assumed: the bool
 #                    resolved from the CLOCK MODE at publish time (each
 #                    module's http.rs: "resolved by the publisher's
@@ -436,9 +436,9 @@ SQL
 # themselves as `id`, boss-jobs rebuild.rs). `_partition` is read
 # beside `_simulated` because the rebuilder prefers it when present
 # (boss-core partition.rs from_event_payload) — so the cross-tab shows
-# both facts the replay would use. event_outbox and event_facts carry
-# the same envelope: one grouped pass each, and the note beside each
-# says how it relates to the log, so a count that differs is read as a
+# both facts the replay would use. event_outbox carries the same
+# envelope and event_facts none, so it is only counted; the note beside
+# each says how it relates to the log, so a count that differs is read as a
 # lag, not a second opinion. Nothing here is a per-row subquery.
 #
 # The marker expression lives once, expanded into the (unquoted)
@@ -466,10 +466,6 @@ ob AS (
            (dead_lettered_at IS NOT NULL AND dead_letter_resolved_at IS NULL) AS dead_lettered,
            count(*) AS n
     FROM event_outbox GROUP BY 1, 2, 3
-),
-ef AS (
-    SELECT (${LOG_MARKER_SQL}) AS sim, count(*) AS n
-    FROM event_facts GROUP BY 1
 )
 SELECT json_build_object(
     'audit_log', json_build_object(
@@ -500,9 +496,8 @@ SELECT json_build_object(
         'note', 'the same envelope as audit_log: the relay copies each row into audit_log and stamps delivered_at, and the relay deletes a delivered row once it is older than its retention window (a week by default) and audit_log holds the same fact (backlog eec0c1f3; each batch is an events.outbox.pruned fact), so rows here are about the last week of the log, never all of it: fewer rows than audit_log is retention, not a relay gap. pending is the relay lag, and a gap shows there, as undrained rows, not as a difference in totals. dead_lettered is apart from pending: rows the bus refused and the relay set aside, in audit_log but never published, and not yet redelivered or resolved (boss events redeliver) — not lag, since the relay has finished with them'
     ),
     'event_facts', json_build_object(
-        'rows', (SELECT coalesce(sum(n), 0)::bigint FROM ef),
-        'by_simulated', (SELECT coalesce(json_object_agg(sim, n ORDER BY sim), '{}'::json) FROM (SELECT sim, sum(n)::bigint AS n FROM ef GROUP BY 1) x),
-        'note', 'a projection of audit_log with payload kept whole (43-event-facts.sql): fewer rows than audit_log is projection lag, and the marker split must match audit_log for the rows it holds'
+        'rows', (SELECT count(*) FROM event_facts),
+        'note', 'a projection of audit_log that keeps no payload and so no marker of its own (design fc3b2692): fewer rows than audit_log is projection lag'
     )
 )
 SQL

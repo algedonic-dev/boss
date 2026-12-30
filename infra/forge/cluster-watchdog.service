@@ -68,13 +68,16 @@ RuntimeDirectoryMode=0700
 # when it is exactly a build name, which costs nothing.
 # EVERYTHING THIS UNIT KEEPS IS ROOT'S, UNDER ONE DIRECTORY systemd
 # makes before every start (so no tick can find it missing): the dark
-# count, the blind marker, and the three directories it replays from.
-# install.sh carries the count and the marker across from the old home,
-# once (it says how, and why only those two).
+# count, the blind marker, the hands marker (the hands alerts already
+# raised this dark episode, backlog 0fa069da), and the three directories
+# it replays from. install.sh carries the count and the blind marker
+# across from the old home, once (it says how, and why only those two);
+# the hands marker postdates that move and has nothing to carry.
 StateDirectory=boss/watchdog
 StateDirectoryMode=0700
 Environment=WATCHDOG_STATE=/var/lib/boss/watchdog/dark
 Environment=WATCHDOG_BLIND_STATE=/var/lib/boss/watchdog/blind
+Environment=WATCHDOG_HANDS_STATE=/var/lib/boss/watchdog/hands
 # What the run leaves its packet — `cluster_read`, whether it could read
 # the cluster and so could act — merged onto the run step by the
 # ExecStopPost hook. Under /run, like every other root unit's.

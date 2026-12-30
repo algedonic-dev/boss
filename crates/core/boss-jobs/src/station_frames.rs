@@ -4,7 +4,7 @@
 //! order even when wall times tie. The steps themselves stay on the
 //! same job and are rebuilt from their ordinary step events.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use boss_core::event::Event;
 use boss_core::job::{Job, JobId, JobStatus, Step, StepField, StepId};
@@ -66,6 +66,11 @@ pub struct FramePushed {
     pub workflow_kind: String,
     pub workflow_version: i32,
     pub step_ids: Vec<StepId>,
+    /// Digests of what the duties' answers depend on, as the packet stood
+    /// when this frame was admitted ([`crate::admission_record`]). Empty,
+    /// and absent from the event, for a protocol that declares none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packet: BTreeMap<String, String>,
 }
 
 impl FramePushed {
@@ -80,29 +85,71 @@ pub struct AdmissionPlan {
     pub steps: Vec<Step>,
 }
 
-pub(crate) const DEFAULT_ADMISSION_WORKFLOW: &str = "default-station-admission";
+pub const DEFAULT_ADMISSION_WORKFLOW: &str = "default-station-admission";
 
 /// The default protocol's third duty (design 187ab077 D4), by the step
 /// name `stations::validate_bundled_admission_protocols` already holds an
 /// extension to.
-const PRIORITY_AND_TAGS_DUTY: &str = "check-priority-and-tags";
+pub(crate) const PRIORITY_AND_TAGS_DUTY: &str = "check-priority-and-tags";
 
 /// Where that duty's step carries what BOSS read of the packet when the
 /// station admitted it.
-const MEASURED_AT_ADMISSION: &str = "measured_at_admission";
+pub(crate) const MEASURED_AT_ADMISSION: &str = "measured_at_admission";
 
-/// What the packet recorded of duty 3's two subjects at admission
-/// (backlog 631e65d8). A FINDING, NEVER A DECISION: it moves no step and
-/// fills no declared field, so whoever completes the duty still says
-/// present or missing. Which kinds a station requires is not settled here.
-/// On 2026-12-16 no open backlog item of 1,648 recorded all six, so a
-/// duty that returned on any absence would have returned every one.
-fn measured_at_admission(job: &Job, at: DateTime<Utc>) -> serde_json::Value {
-    serde_json::json!({
+/// Freeze the tag read and the pinned protocol's opt-in requirement
+/// judgment on the duty. The protocol still waits for the duty to finish
+/// before advancing; a row without a required set keeps its old read.
+fn measured_at_admission(
+    workflow: &WorkflowSpec,
+    job: &Job,
+    at: DateTime<Utc>,
+) -> Result<serde_json::Value, AdmissionError> {
+    let (finding, requirements) = crate::tag_kinds::Finding::measure(
+        job,
+        workflow
+            .metadata
+            .get(crate::tag_kinds::REQUIRED_ADMISSION_TAG_KINDS),
+    )
+    .map_err(AdmissionError::TagRequirements)?;
+    let mut measured = serde_json::json!({
         "at": at,
         "priority": job.priority,
-        "tag_kinds": crate::tag_kinds::Finding::of(job),
-    })
+        "tag_kinds": finding,
+    });
+    if let Some(requirements) = requirements {
+        measured["tag_requirements"] = serde_json::json!(requirements);
+    }
+    Ok(measured)
+}
+
+/// An opted-in frame uses the measurement made at hand-off, even if the
+/// packet's tags or the active version of the protocol have since changed.
+/// Legacy frames with no requirements still take the executor's decision.
+pub(crate) fn validate_admission_tag_completion(step: &Step, required: bool) -> Result<(), String> {
+    if !required {
+        return Ok(());
+    }
+    if step.status != boss_core::job::StepStatus::Completed {
+        return Err("a configured admission tag duty must be completed with its finding".into());
+    }
+    let finding = &step.metadata[MEASURED_AT_ADMISSION];
+    let requirements = &finding["tag_requirements"];
+    let expected = match (
+        finding["tag_kinds"]["read"].as_str(),
+        requirements["outcome"].as_str(),
+        requirements["blocking"].as_array().map(Vec::is_empty),
+    ) {
+        (Some("judged"), Some("present"), Some(true))
+        | (Some("not-declared-for-kind"), Some("not-applicable"), Some(true)) => "present",
+        (Some("judged"), Some("missing"), Some(false)) => "missing",
+        _ => return Err("the configured admission tag finding is missing or unreadable".into()),
+    };
+    if step.metadata["disposition"].as_str() != Some(expected) {
+        return Err(format!(
+            "the recorded admission tag finding requires disposition `{expected}`"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -132,14 +179,18 @@ pub enum AdmissionError {
     /// Fields and shapes only, never the text (backlog e9e1bdcb).
     #[error("a frame step would hold a value its kind refuses: {0}")]
     RefusedValue(String),
+    #[error("cannot judge the pinned protocol's admission tags: {0}")]
+    TagRequirements(String),
 }
 
 /// Prepare one frame and its new rows from an acceptance snapshot.
 ///
-/// An undeclared station can plan the default when the caller has read
-/// that workflow. An absent selection keeps the station on its existing
-/// path during rollout. The writer must read the station, active workflow
-/// and packet in its transaction, then record the rows with the push.
+/// The station's protocol is [`StationSpec::admission_kind`]'s answer, and
+/// a station that has none gets no frame. An undeclared station plans the
+/// default when the caller has read that workflow. An absent selection
+/// keeps the station on its existing path during rollout. The writer must
+/// read the station, active workflow and packet in its transaction, then
+/// record the rows with the push.
 /// These rows are evaluated against the frame's pinned version and step
 /// IDs, independently of the packet's workflow.
 pub fn plan_admission(
@@ -150,12 +201,16 @@ pub fn plan_admission(
     admitted_at: DateTime<Utc>,
     next_step_id: impl FnMut() -> StepId,
 ) -> Result<Option<AdmissionPlan>, AdmissionError> {
-    let declared = station.admits_with.as_deref();
-    let kind = match (declared, active_workflow) {
-        (Some(kind), _) => kind,
-        (None, Some(_)) => DEFAULT_ADMISSION_WORKFLOW,
-        (None, None) => return Ok(None),
+    let Some(kind) = station.admission_kind() else {
+        return Ok(None);
     };
+    if station.admits_with.is_none() && active_workflow.is_none() {
+        return Ok(None);
+    }
+    // Judged by the protocol, not by whether the row spells it out: the
+    // one station that owns the default, the root, may also declare it
+    // (backlog 6f709551).
+    let shared = kind == DEFAULT_ADMISSION_WORKFLOW;
     if job.status != JobStatus::Open {
         return Err(AdmissionError::ClosedPacket);
     }
@@ -172,11 +227,12 @@ pub fn plan_admission(
         .ok_or_else(|| AdmissionError::NoActiveWorkflow(kind.to_owned()))?;
     validate_admission_protocol(station, protocol_owner(workflow))
         .map_err(AdmissionError::Declaration)?;
-    // The shared default may admit tenant-defined subject kinds. Declared
-    // workflows and any explicit list still constrain the subject kind.
-    if (declared.is_some() || !workflow.subject_kinds.is_empty())
-        && !workflow.subject_kinds.contains(&job.subject.kind)
-    {
+    // The shared default may admit tenant-defined subject kinds. A
+    // station's own workflow and any explicit list still constrain the
+    // subject kind.
+    let admits_subject = (shared && workflow.subject_kinds.is_empty())
+        || workflow.subject_kinds.contains(&job.subject.kind);
+    if !admits_subject {
         return Err(AdmissionError::SubjectKind(job.subject.kind.clone()));
     }
     if workflow.steps.is_empty() {
@@ -204,17 +260,28 @@ pub fn plan_admission(
         None,
     );
     let mut ids: HashSet<_> = existing_steps.iter().map(|step| step.id).collect();
-    for step in &mut steps {
+    for (spec_step, step) in workflow.steps.iter().zip(&mut steps) {
         if step.id.inner().as_uuid().is_nil() || !ids.insert(step.id) {
             return Err(AdmissionError::StepId(step.id));
         }
         step.sort_order += last_order + 1;
+        // The shared protocol's owner is not the station doing the work.
+        // Stamp the admitting station where the frame's duties have no
+        // declared address or hand-off of their own.
+        if shared
+            && spec_step.terminal.is_none()
+            && let Some(metadata) = step.metadata.as_object_mut()
+            && !metadata.contains_key(crate::station_tree::AT_KEY)
+            && !metadata.contains_key(crate::station_tree::FULFILLED_BY_KEY)
+        {
+            metadata.insert(crate::station_tree::AT_KEY.into(), station_id.into());
+        }
         if step.spec_slug.as_deref() == Some(PRIORITY_AND_TAGS_DUTY)
             && let Some(metadata) = step.metadata.as_object_mut()
         {
             metadata.insert(
                 MEASURED_AT_ADMISSION.into(),
-                measured_at_admission(job, admitted_at),
+                measured_at_admission(workflow, job, admitted_at)?,
             );
         }
     }
@@ -236,6 +303,7 @@ pub fn plan_admission(
         workflow_kind: workflow.kind.clone(),
         workflow_version: workflow.version,
         step_ids: steps.iter().map(|step| step.id).collect(),
+        packet: crate::admission_record::as_admitted(workflow, job),
     };
     Ok(Some(AdmissionPlan { frame, steps }))
 }
@@ -397,9 +465,11 @@ pub fn replay(job_id: JobId, events: &[Event]) -> Result<Vec<StationFrame>, Repl
     Ok(history)
 }
 
-/// How many candidate packets one read of the packets standing at a
-/// parent judges. Past it the answer says it did not read them all
-/// rather than naming fewer as if they were every one.
+/// How many standing packets one read judges, longest wait first. Each
+/// costs its whole step and frame history inside the publish's answer,
+/// and a person reads the list, so it stops at a hundred; `total` still
+/// counts every one, and the wait on each packet's own terminal is the
+/// lasting record. Past it the answer says it did not read them all.
 pub const STANDING_READ_BOUND: usize = 100;
 
 /// A packet standing at a parent station with no route on (design
@@ -427,25 +497,42 @@ pub struct StandingWithoutRoute {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct StandingAtParent {
     pub packets: Vec<StandingWithoutRoute>,
-    /// False when more candidates existed than one read judges
-    /// (`STANDING_READ_BOUND`): the list is then not every packet.
+    /// How many open packets stand there, listed or not.
+    pub total: usize,
+    /// Packets that stand there and whose own record did not read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<UnreadPacket>,
+    /// False when more stand there than one read judges
+    /// (`STANDING_READ_BOUND`) or one did not read: the list is then not
+    /// every packet.
     pub read_whole: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnreadPacket {
+    pub job_id: JobId,
+    pub why: String,
 }
 
 /// PURE: whether one packet stands at `parent` with no route on, judged
 /// from its frame events in audit order, the frames they replay to and
 /// its steps. It stands when its LAST frame event is a pop, the frame
 /// open beneath it is `parent`'s, and that pop recorded no live route
-/// for the parent or one that routed nothing. A frame a hand-off step
-/// admitted is not standing: its return resumed the hand-off (074cb7c8),
-/// and a `return` row the parent could not take yet names its own wait
-/// (`held_for_parent_route`), so neither is a packet without a route.
+/// for the parent or one that routed nothing. A frame whose return
+/// resumed its hand-off step is not standing while that step's own
+/// protocol has a step open to go on with (074cb7c8). One whose hand-off
+/// had been skipped resumed nothing, so it is (e8ff389d); so is one whose
+/// resumed hand-off opened nothing, as Engineering's `enter` opens
+/// nothing for a red gate (89723c2c). A
+/// `return` row the parent could not take yet names its own wait
+/// (`held_for_parent_route`), so it is not a packet without a route.
 pub fn standing_without_route(
     events: &[Event],
     frames: &[StationFrame],
     steps: &[Step],
     parent: &str,
 ) -> Option<StandingWithoutRoute> {
+    use boss_core::job::StepStatus;
     let last = events
         .iter()
         .rfind(|event| event.kind == STATION_FRAME_PUSHED || event.kind == STATION_FRAME_POPPED)
@@ -457,7 +544,7 @@ pub fn standing_without_route(
             .is_some_and(|recorded| recorded.event_id == last.id)
     })?;
     let recorded = frame.returned.as_ref()?;
-    frames
+    let open = frames
         .iter()
         .rfind(|open| open.returned.is_none())
         .filter(|open| open.admitted.station == parent)?;
@@ -471,11 +558,22 @@ pub fn standing_without_route(
         }
         Some(_) => return None,
     };
-    if steps
-        .iter()
-        .any(|step| step.kind == AT_STATION && hand_off_push_id(step.id) == frame.id)
-    {
-        return None;
+    let resumed = steps.iter().find(|step| {
+        step.kind == AT_STATION
+            && step.status != StepStatus::Skipped
+            && hand_off_push_id(step.id) == frame.id
+    });
+    if let Some(hand_off) = resumed {
+        // The protocol the hand-off belongs to: the parent's, or the
+        // packet's own when the hand-off is not a step of that frame.
+        let the_parents = |step: &Step| open.admitted.step_ids.contains(&step.id);
+        let goes_on = steps.iter().any(|step| {
+            matches!(step.status, StepStatus::Ready | StepStatus::Active)
+                && the_parents(step) == the_parents(hand_off)
+        });
+        if goes_on {
+            return None;
+        }
     }
     Some(StandingWithoutRoute {
         job_id: frame.admitted.job_id,
@@ -730,15 +828,114 @@ mod tests {
         assert_eq!(admitted.steps[0].status, StepStatus::Ready);
     }
 
+    /// Backlog 6f709551 F2: the default is the shared protocol whether the
+    /// station names it or not. Only the station that owns it can name it
+    /// (`validate_admission_protocol`), and that is the root.
     #[test]
-    fn proposed_default_is_viable_and_stays_out_of_the_live_seed() {
+    fn a_station_that_declares_the_default_admits_as_one_that_declares_nothing() {
+        let (mut station, own, mut job) = admission_fixture();
+        let mut default = staged_default();
+        station.id = protocol_owner(&default).map(str::to_owned);
+        job.subject = Subject::new("fixture-extension-kind", "a-packet");
+        let plan = |station: &StationSpec, workflow: &WorkflowSpec| {
+            plan_admission(
+                station,
+                Some(workflow),
+                &job,
+                &[],
+                DateTime::UNIX_EPOCH,
+                StepId::new,
+            )
+        };
+        for declared in [None, Some(DEFAULT_ADMISSION_WORKFLOW.to_owned())] {
+            station.admits_with = declared.clone();
+            let admitted = plan(&station, &default).unwrap().unwrap();
+            assert_eq!(admitted.frame.workflow_kind, DEFAULT_ADMISSION_WORKFLOW);
+            for duty in &admitted.steps[..5] {
+                assert_eq!(
+                    duty.metadata.get(crate::station_tree::AT_KEY),
+                    Some(&json!(station.id)),
+                    "{declared:?}: {:?}",
+                    duty.spec_slug
+                );
+            }
+        }
+
+        // Another station cannot name it, and a list it states still binds.
+        let mut other = station.clone();
+        other.id = Some("another-station".into());
+        assert!(matches!(
+            plan(&other, &default),
+            Err(AdmissionError::Declaration(_))
+        ));
+        default.subject_kinds = vec!["custom".into()];
+        assert!(matches!(
+            plan(&station, &default),
+            Err(AdmissionError::SubjectKind(_))
+        ));
+
+        // A station's own protocol keeps its subject check, empty or not.
+        let (station, ..) = admission_fixture();
+        for subject_kinds in [vec![], own.subject_kinds.clone()] {
+            let own = WorkflowSpec {
+                subject_kinds,
+                ..own.clone()
+            };
+            assert!(matches!(
+                plan(&station, &own),
+                Err(AdmissionError::SubjectKind(_))
+            ));
+        }
+    }
+
+    /// Backlog 6f709551 F3: the default is for a standing station with an
+    /// id. Any other row that declares nothing gets no frame and is not
+    /// refused, live default or not; one that declares a protocol is.
+    #[test]
+    fn a_station_that_is_not_standing_or_has_no_id_gets_no_default_frame() {
+        let (standing, own, job) = admission_fixture();
+        let default = staged_default();
+        let plan = |station: &StationSpec, workflow: &WorkflowSpec| {
+            plan_admission(
+                station,
+                Some(workflow),
+                &job,
+                &[],
+                DateTime::UNIX_EPOCH,
+                StepId::new,
+            )
+        };
+        let id = standing.id.clone();
+        for (why, mode, id) in [
+            ("ad-hoc", Some(StationMode::AdHoc), id.clone()),
+            ("no mode", None, id),
+            ("no id", Some(StationMode::Standing), None),
+            ("blank id", Some(StationMode::Standing), Some(" ".into())),
+        ] {
+            let declaring = StationSpec {
+                mode,
+                id,
+                ..standing.clone()
+            };
+            assert!(plan(&declaring, &own).is_err(), "{why} declares its own");
+            let bare = StationSpec {
+                admits_with: None,
+                ..declaring
+            };
+            let planned = plan(&bare, &default);
+            assert!(matches!(planned, Ok(None)), "{why}: {planned:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_is_viable_and_in_the_live_seed() {
         use crate::registry::{platform_bundle_path, reevaluate_station_frame};
         use crate::seed_loader::load_workflows;
 
         let (mut station, _, job) = admission_fixture();
         station.admits_with = None;
         let path = boss_testing::repo_root()
-            .join("infra/platform/station-protocols/default-station-admission.toml");
+            .join("infra/platform/workflows/default-station-admission.toml");
         let rows = load_workflows(path).unwrap();
         let [default] = rows.as_slice() else {
             panic!("expected one default station protocol");
@@ -748,7 +945,7 @@ mod tests {
             load_workflows(platform_bundle_path())
                 .unwrap()
                 .iter()
-                .all(|workflow| workflow.kind != default.kind)
+                .any(|workflow| workflow.kind == default.kind)
         );
 
         let at = DateTime::UNIX_EPOCH;
@@ -761,11 +958,10 @@ mod tests {
             priority,
             bundle,
             decision,
-            admitted,
-            returned,
+            terminals @ ..,
         ] = plan.steps.as_slice()
         else {
-            panic!("expected five admission duties and two terminal steps");
+            panic!("expected five admission duties followed by their terminal steps");
         };
         assert_eq!(
             [belongs, duplicate, priority, bundle, decision].map(|step| step.spec_slug.as_deref()),
@@ -779,8 +975,54 @@ mod tests {
         );
         assert_eq!(belongs.status, StepStatus::Ready);
         assert_eq!(duplicate.status, StepStatus::Pending);
-        assert_eq!(admitted.status, StepStatus::Pending);
-        assert_eq!(returned.status, StepStatus::Pending);
+        for duty in &default.steps[..5] {
+            assert_eq!(duty.authority_role.as_deref(), Some("platform-admin"));
+            assert_eq!(
+                duty.agent.as_ref().map(|agent| agent.profile.as_str()),
+                Some("analyst"),
+                "{}",
+                duty.title
+            );
+            assert!(duty.metadata_defaults.get("at").is_none(), "{}", duty.title);
+        }
+        let admitting_station = station.id.as_deref().unwrap();
+        let inside = [admitting_station.to_owned()].into_iter().collect();
+        let root = [crate::station_tree::protocol_owner(default)
+            .unwrap()
+            .to_owned()]
+        .into_iter()
+        .collect();
+        for duty in &plan.steps[..5] {
+            assert_eq!(duty.metadata["at"], admitting_station);
+            assert!(crate::station_queue::step_addressed_in(
+                &inside,
+                Some(default),
+                duty
+            ));
+            assert!(!crate::station_queue::step_addressed_in(
+                &root,
+                Some(default),
+                duty
+            ));
+        }
+        assert_eq!(
+            terminals
+                .iter()
+                .filter_map(|step| step.spec_slug.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                "admitted",
+                "return-not-here",
+                "return-duplicate",
+                "return-missing",
+                "returned",
+            ]
+        );
+        assert!(
+            terminals
+                .iter()
+                .all(|step| step.status == StepStatus::Pending)
+        );
         let frame = StationFrame {
             id: Uuid::new_v4(),
             pushed_at: at,
@@ -788,21 +1030,33 @@ mod tests {
             returned: None,
             last_return: None,
         };
-        let opened_admitted = (StepStatus::Ready, StepStatus::Skipped);
-        let opened_returned = (StepStatus::Skipped, StepStatus::Ready);
+        // Every path: each way the duties can end, under either decision.
         for (duties, disposition, expected) in [
-            (&["not-here"][..], "admit", opened_returned),
-            (&["here", "duplicate"][..], "admit", opened_returned),
-            (&["here", "unique", "missing"][..], "admit", opened_returned),
+            (&["not-here"][..], "admit", "not-here"),
+            (&["not-here"][..], "return", "not-here"),
+            (&["here", "duplicate"][..], "admit", "duplicate"),
+            (&["here", "duplicate"][..], "return", "duplicate"),
+            (&["here", "unique", "missing"][..], "admit", "missing"),
+            (&["here", "unique", "missing"][..], "return", "missing"),
             (
                 &["here", "unique", "present", "single"][..],
                 "admit",
-                opened_admitted,
+                "admitted",
+            ),
+            (
+                &["here", "unique", "present", "single"][..],
+                "return",
+                "returned",
+            ),
+            (
+                &["here", "unique", "present", "bundle"][..],
+                "admit",
+                "admitted",
             ),
             (
                 &["here", "unique", "present", "bundle"][..],
                 "return",
-                opened_returned,
+                "returned",
             ),
         ] {
             let mut steps = plan.steps.clone();
@@ -821,15 +1075,133 @@ mod tests {
             steps[4].status = StepStatus::Completed;
             steps[4].metadata["disposition"] = json!(disposition);
             reevaluate_station_frame(&job, &frame, default, &mut steps).unwrap();
-            assert_eq!((steps[5].status, steps[6].status), expected, "{duties:?}");
+            assert_eq!(
+                told(default, &steps),
+                [Some(expected)],
+                "{duties:?}, {disposition}"
+            );
         }
     }
 
     /// The staged default row, as the platform would seed it.
     fn staged_default() -> WorkflowSpec {
         let path = boss_testing::repo_root()
-            .join("infra/platform/station-protocols/default-station-admission.toml");
+            .join("infra/platform/workflows/default-station-admission.toml");
         crate::seed_loader::load_workflows(path).unwrap().remove(0)
+    }
+
+    /// The outcome each open step tells the parent; `None` is an open duty.
+    /// Read off `terminal`, never the step's title: with the titles right,
+    /// a wrong outcome name on `admitted` or `returned` passed every test
+    /// (item bc47a52b).
+    fn told<'a>(protocol: &'a WorkflowSpec, steps: &[Step]) -> Vec<Option<&'a str>> {
+        assert_eq!(protocol.steps.len(), steps.len());
+        protocol
+            .steps
+            .iter()
+            .zip(steps)
+            .filter(|(_, step)| step.status == StepStatus::Ready)
+            .map(|(spec, _)| spec.terminal.as_ref().map(|end| end.outcome.as_str()))
+            .collect()
+    }
+
+    /// ONE FRAME RETURNS ONE OUTCOME (item 1575de95). An answer written
+    /// early on a duty that is then skipped stays on it, so an outcome that
+    /// asks only for the answer opened beside the true one, and the parent
+    /// was told whichever completed first.
+    #[test]
+    fn an_early_answer_on_a_skipped_duty_opens_no_second_outcome() {
+        use crate::registry::reevaluate_station_frame;
+
+        let (mut station, _, job) = admission_fixture();
+        station.admits_with = None;
+        let default = staged_default();
+        let at = DateTime::UNIX_EPOCH;
+        let plan = plan_admission(&station, Some(&default), &job, &[], at, StepId::new)
+            .unwrap()
+            .unwrap();
+        let frame = StationFrame {
+            id: Uuid::new_v4(),
+            pushed_at: at,
+            admitted: plan.frame,
+            returned: None,
+            last_return: None,
+        };
+        for (duties, early, expected) in [
+            (&["not-here"][..], &[(1, "duplicate")][..], "not-here"),
+            (&["not-here"][..], &[(2, "missing")][..], "not-here"),
+            (
+                &["not-here"][..],
+                &[(1, "duplicate"), (2, "missing")][..],
+                "not-here",
+            ),
+            (
+                &["here", "duplicate"][..],
+                &[(2, "missing")][..],
+                "duplicate",
+            ),
+        ] {
+            let mut steps = plan.steps.clone();
+            for (index, answer) in early {
+                assert_eq!(steps[*index].status, StepStatus::Pending);
+                steps[*index].metadata["disposition"] = json!(answer);
+            }
+            for (index, answer) in duties.iter().enumerate() {
+                steps[index].status = StepStatus::Completed;
+                steps[index].metadata["disposition"] = json!(answer);
+                reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            }
+            assert_eq!(steps[4].status, StepStatus::Ready, "{duties:?}, {early:?}");
+            steps[4].status = StepStatus::Completed;
+            steps[4].metadata["disposition"] = json!("return");
+            reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            assert_eq!(
+                told(&default, &steps),
+                [Some(expected)],
+                "{duties:?}, {early:?}"
+            );
+        }
+    }
+
+    /// The admitting station is written on the shared default's duties and
+    /// nowhere else: not on its outcomes, not over a duty that names its
+    /// own address or hand-off, and never on a station's own protocol.
+    #[test]
+    fn only_an_unaddressed_duty_of_the_default_is_given_the_admitting_station() {
+        use crate::station_tree::{AT_KEY, FULFILLED_BY_KEY};
+
+        let (declaring, own, job) = admission_fixture();
+        let plan = |station: &StationSpec, workflow: &WorkflowSpec| {
+            let at = DateTime::UNIX_EPOCH;
+            plan_admission(station, Some(workflow), &job, &[], at, StepId::new)
+                .unwrap()
+                .unwrap()
+                .steps
+        };
+        for step in plan(&declaring, &own) {
+            assert_eq!(step.metadata.get(AT_KEY), None, "{:?}", step.spec_slug);
+        }
+
+        let mut station = declaring.clone();
+        station.admits_with = None;
+        let mut default = staged_default();
+        default.steps[1].metadata_defaults[AT_KEY] = json!("elsewhere");
+        default.steps[3].metadata_defaults[FULFILLED_BY_KEY] = json!("another-kind");
+        let steps = plan(&station, &default);
+        let written: Vec<_> = steps
+            .iter()
+            .map(|step| step.metadata.get(AT_KEY).and_then(|at| at.as_str()))
+            .collect();
+        let here = station.id.as_deref();
+        assert_eq!(
+            written[..5],
+            [here, Some("elsewhere"), here, None, here],
+            "the five duties"
+        );
+        assert!(
+            written[5..].iter().all(Option::is_none),
+            "the outcomes are no one's work: {written:?}"
+        );
     }
 
     /// Duty 3 of the default admission protocol (187ab077 D4, 631e65d8):
@@ -871,6 +1243,11 @@ mod tests {
                     "authority": "infra/platform/admission-tag-kinds.toml",
                     "absent": ["defect-class", "trust-area"],
                     "unregistered": ["size"],
+                },
+                "tag_requirements": {
+                    "outcome": "present",
+                    "blocking": [],
+                    "advisory": ["defect-class", "trust-area", "size"],
                 },
             }),
             "an untagged outcome reads as upkeep, as every job read serves it"
@@ -943,7 +1320,153 @@ mod tests {
             steps[0].metadata[MEASURED_AT_ADMISSION]["tag_kinds"]["read"],
             "judged"
         );
+        assert!(
+            steps[0].metadata[MEASURED_AT_ADMISSION]
+                .get("tag_requirements")
+                .is_none()
+        );
         assert!(steps[1].metadata.get(MEASURED_AT_ADMISSION).is_none());
+    }
+
+    #[test]
+    fn admission_tag_completion_accepts_the_recorded_disposition() {
+        let mut step = Step::new(JobId::new(), "task", "Check intake", 0);
+        step.status = StepStatus::Completed;
+        for (read, outcome, disposition, blocking) in [
+            ("judged", "present", "present", json!([])),
+            ("judged", "missing", "missing", json!(["source-lane"])),
+            (
+                "not-declared-for-kind",
+                "not-applicable",
+                "present",
+                json!([]),
+            ),
+        ] {
+            step.metadata = json!({
+                "disposition": disposition,
+                MEASURED_AT_ADMISSION: {
+                    "tag_kinds": { "read": read },
+                    "tag_requirements": { "outcome": outcome, "blocking": blocking }
+                }
+            });
+            assert_eq!(validate_admission_tag_completion(&step, true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn configured_admission_tag_completion_requires_a_readable_finding() {
+        let mut step = Step::new(JobId::new(), "task", "Check intake", 0);
+        step.status = StepStatus::Completed;
+        assert!(validate_admission_tag_completion(&step, true).is_err());
+        assert_eq!(validate_admission_tag_completion(&step, false), Ok(()));
+
+        step.metadata = json!({
+            MEASURED_AT_ADMISSION: { "tag_kinds": { "read": "unread" } }
+        });
+        assert!(validate_admission_tag_completion(&step, true).is_err());
+    }
+
+    #[test]
+    fn the_staged_admission_records_tag_findings_and_routes_on_the_duty_answer() {
+        use crate::registry::reevaluate_station_frame;
+
+        let (mut station, _, mut job) = admission_fixture();
+        station.admits_with = None;
+        let default = staged_default();
+        let at = DateTime::UNIX_EPOCH;
+        job.kind = "backlog-item".into();
+        assert_eq!(
+            default.metadata["required_admission_tag_kinds"],
+            json!(["area", "company-outcome", "source-lane"])
+        );
+
+        for (metadata, blocking, advisory, bundle_status) in [
+            (
+                json!({ "area": "jobs", "input_channel": "design-resolution", "size": "vast" }),
+                json!([]),
+                json!(["defect-class", "trust-area", "size"]),
+                StepStatus::Ready,
+            ),
+            (
+                json!({ "company_outcome": "unknown-outcome", "input_channel": "unknown-lane", "size": "small" }),
+                json!(["area", "company-outcome", "source-lane"]),
+                json!(["defect-class", "trust-area"]),
+                StepStatus::Skipped,
+            ),
+        ] {
+            job.metadata = metadata;
+            let plan = plan_admission(&station, Some(&default), &job, &[], at, StepId::new)
+                .unwrap()
+                .unwrap();
+            let frame = StationFrame {
+                id: Uuid::new_v4(),
+                pushed_at: at,
+                admitted: plan.frame,
+                returned: None,
+                last_return: None,
+            };
+            let mut steps = plan.steps;
+            let requirements = &steps[2].metadata[MEASURED_AT_ADMISSION]["tag_requirements"];
+            assert_eq!(requirements["blocking"], blocking);
+            assert_eq!(requirements["advisory"], advisory);
+            let is_missing = bundle_status == StepStatus::Skipped;
+            for (index, result) in [
+                "here",
+                "unique",
+                if is_missing { "missing" } else { "present" },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(steps[index].status, StepStatus::Ready);
+                steps[index].status = StepStatus::Completed;
+                steps[index].metadata["disposition"] = json!(result);
+                reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            }
+            assert_eq!(steps[3].status, bundle_status);
+            assert_eq!(
+                steps[4].status,
+                if is_missing {
+                    StepStatus::Ready
+                } else {
+                    StepStatus::Pending
+                }
+            );
+            if !is_missing {
+                steps[3].status = StepStatus::Completed;
+                steps[3].metadata["disposition"] = json!("single");
+                reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            }
+            assert_eq!(steps[4].status, StepStatus::Ready);
+            steps[4].status = StepStatus::Completed;
+            steps[4].metadata["disposition"] = json!(if is_missing { "return" } else { "admit" });
+            reevaluate_station_frame(&job, &frame, &default, &mut steps).unwrap();
+            assert_eq!(
+                told(&default, &steps),
+                [Some(if is_missing { "missing" } else { "admitted" })]
+            );
+        }
+    }
+
+    #[test]
+    fn an_unregistered_requirement_in_a_pinned_protocol_refuses_the_plan() {
+        let (mut station, _, mut job) = admission_fixture();
+        station.admits_with = None;
+        job.kind = "backlog-item".into();
+        let mut default = staged_default();
+        default.metadata["required_admission_tag_kinds"] = json!(["not-in-the-registry"]);
+        let result = plan_admission(
+            &station,
+            Some(&default),
+            &job,
+            &[],
+            DateTime::UNIX_EPOCH,
+            StepId::new,
+        );
+        assert!(
+            result.is_err(),
+            "an unknown tag must never pass a required check"
+        );
     }
 
     fn push(job: JobId, version: i32, step: StepId) -> Event {
@@ -1030,6 +1553,7 @@ mod tests {
             workflow_kind: "marshal-a-car".into(),
             workflow_version: 2,
             step_ids: vec![step],
+            packet: BTreeMap::new(),
         };
         let stamp = EventStamp::new("jobs", ActorId::Automation("station".into()))
             .with_timestamp(DateTime::UNIX_EPOCH);
@@ -1170,14 +1694,31 @@ mod tests {
                 None
             );
 
-            // A hand-off step admitted the frame: its return resumed it.
+            // A hand-off step admitted the frame: its return resumed it,
+            // and a step of the same protocol is open to go on with.
             let hand_off = Step::new(job, AT_STATION, "Hand off", 1);
             let handed = push(job, hand_off_push_id(hand_off.id), "child");
             let resumed = pop(job, &handed, None);
-            assert_eq!(
-                judge(job, &[parent.0.clone(), handed.0, resumed], &[hand_off]),
-                None
-            );
+            let events = [parent.0.clone(), handed.0.clone(), resumed];
+            let mut after = Step::new(job, "task", "After the hand-off", 2);
+            for (status, stands) in [
+                (StepStatus::Ready, false),
+                (StepStatus::Active, false),
+                // Nothing opened, so nothing takes the packet on (89723c2c).
+                (StepStatus::Pending, true),
+                (StepStatus::Completed, true),
+            ] {
+                after.status = status;
+                let steps = [hand_off.clone(), after.clone()];
+                let standing = judge(job, &events, &steps);
+                assert_eq!(standing.is_some(), stands, "{status:?}");
+            }
+            // An open step of the parent's own protocol is not the
+            // packet's hand-off going on.
+            after.id = parent.1;
+            after.status = StepStatus::Ready;
+            let standing = judge(job, &events, &[hand_off, after]).unwrap();
+            assert_eq!(standing.frame, handed.0.id);
 
             // No frame of the parent's is open beneath the return.
             let alone = push(job, Uuid::new_v4(), "child");

@@ -27,6 +27,9 @@
 //! - `no_red_failure_route` — optional bounded route key for ONE item
 //!   when a failed close has no shaped RED line. Undeclared rules keep
 //!   the original no-item behavior (backlog e4a9a9b3).
+//! - `priority` — optional: the band every item is filed at, `standard`
+//!   undeclared. The database's check of itself files `critical`, because a
+//!   damaged index loses writes until someone acts (backlog 8eb77136).
 //! - `one_item_per` — optional, `route` (undeclared) or `finding`. Under
 //!   `finding` step 4 keys each item on its RED line rather than its
 //!   route (`red_finding`), for a chore whose findings all print under
@@ -329,6 +332,13 @@ pub(crate) fn cause_item_body(
             ),
         },
     })
+}
+
+/// PURE: `body` filed at the priority its rule declares.
+fn at_priority(body: &serde_json::Value, priority: &str) -> serde_json::Value {
+    let mut body = body.clone();
+    body["priority"] = json!(priority);
+    body
 }
 
 /// PURE: the backlog-item one red route becomes.
@@ -822,6 +832,7 @@ impl ChoreFileReds {
         step: &str,
         design: &str,
         area: &str,
+        priority: &str,
         ctx: &InvocationContext,
     ) -> Result<(), HandlerError> {
         let rule = &ctx.rule_name;
@@ -844,7 +855,7 @@ impl ChoreFileReds {
                 "kind": "backlog-item",
                 "title": format!("{} failed without a RED finding", str_field(chore, "title")),
                 "subject": {"subject_kind": "custom", "id": "bosspipeline"},
-                "owner_id": owner, "priority": "standard", "status": "open", "tags": [],
+                "owner_id": owner, "priority": priority, "status": "open", "tags": [],
                 "metadata": {
                     "input_channel": super::common::lane_label(InputChannel::PipelineFailure),
                     "area": area, "design": design, RED_ROUTE: route,
@@ -932,6 +943,16 @@ impl Handler for ChoreFileReds {
             Some(route)
         } else {
             None
+        };
+        let priority = if args.iter().any(|(k, _)| k == "priority") {
+            let declared = arg_string(args, "priority")?;
+            boss_core::priority::bands()
+                .map_err(|e| HandlerError::Permanent(format!("the priority bands: {e}")))?
+                .setting(declared)
+                .map_err(|e| HandlerError::Permanent(format!("the rule's priority: {e}")))?;
+            declared
+        } else {
+            "standard"
         };
         // Undeclared, an item per ROUTE, as every crawl-shaped rule wants;
         // `finding` is for a chore whose RED lines all share one route and
@@ -1040,7 +1061,7 @@ impl Handler for ChoreFileReds {
                 ctx.event_payload.get("outcome").and_then(|v| v.as_str()) == Some("failed")
             }) {
                 return self
-                    .file_unshaped_failure(route, &chore, step, design, area, ctx)
+                    .file_unshaped_failure(route, &chore, step, design, area, priority, ctx)
                     .await;
             }
             self.annotate(
@@ -1161,7 +1182,7 @@ impl Handler for ChoreFileReds {
                 &self.client,
                 self.base(),
                 held,
-                body.clone(),
+                at_priority(body, priority),
                 &occ,
                 Default::default(),
                 rule,
@@ -1521,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_break_glass_rule_declares_the_no_red_failure_route() {
+    fn only_two_rules_declare_the_no_red_failure_route() {
         let root = boss_testing::repo_root();
         let rules = root.join("infra/dispatcher/rules");
         let mut declarations = Vec::new();
@@ -1539,25 +1560,69 @@ mod tests {
                         .and_then(|x| x.get("no_red_failure_route"))
                         .is_some()
                     {
-                        declarations.push(rule["name"].as_str().unwrap().to_string());
-                        assert_eq!(
-                            action["args"]["no_red_failure_route"].as_str(),
-                            Some("\"break-glass-deposit\"")
-                        );
-                        assert_eq!(
-                            rule["when"].as_str(),
-                            Some(
-                                "kind = \"maintenance-break-glass-deposit\" AND outcome = \"failed\""
-                            )
-                        );
+                        let text = |v: &toml::Value| v.as_str().unwrap().to_string();
+                        declarations.push((
+                            text(&rule["name"]),
+                            text(&action["args"]["no_red_failure_route"]),
+                            text(&rule["when"]),
+                        ));
                     }
                 }
             }
         }
+        declarations.sort();
         assert_eq!(
             declarations,
-            ["file-backlog-items-on-break-glass-deposit-red"]
+            [
+                (
+                    "file-backlog-items-on-break-glass-deposit-red",
+                    "break-glass-deposit",
+                    "maintenance-break-glass-deposit",
+                ),
+                (
+                    "file-backlog-items-on-database-damage",
+                    "check:died",
+                    "maintenance-database-integrity",
+                ),
+            ]
+            .map(|(rule, route, kind)| (
+                rule.to_string(),
+                format!("\"{route}\""),
+                format!("kind = \"{kind}\" AND outcome = \"failed\""),
+            ))
         );
+    }
+
+    /// The priority a rule declares is on every item it files, the one for
+    /// a red route and the one for a run that printed none; undeclared, it
+    /// stays `standard`; a word that is no band files nothing.
+    #[tokio::test]
+    async fn a_declared_priority_is_on_every_item_the_rule_files() {
+        for (output, declared, wanted) in [
+            (RED_OUTPUT, Some("critical"), "critical"),
+            (NO_RED_OUTPUT, Some("critical"), "critical"),
+            (RED_OUTPUT, None, "standard"),
+            (NO_RED_OUTPUT, None, "standard"),
+        ] {
+            let (base, writes) = mock_jobs(vec![crawl(output)]).await;
+            let mut a = fallback_args();
+            a.extend(declared.map(|p| ("priority".to_string(), Value::String(p.into()))));
+            handler(base).invoke(&a, &ctx()).await.unwrap();
+            let filed = posts(&writes.lock().unwrap());
+            assert!(!filed.is_empty(), "{declared:?}");
+            for item in filed {
+                assert_eq!(item["priority"], wanted, "{declared:?}: {item}");
+            }
+        }
+        let (base, writes) = mock_jobs(vec![crawl(RED_OUTPUT)]).await;
+        let mut a = args();
+        a.push(("priority".into(), Value::String("critcal".into())));
+        let refused = handler(base).invoke(&a, &ctx()).await;
+        assert!(
+            matches!(refused, Err(HandlerError::Permanent(_))),
+            "{refused:?}"
+        );
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

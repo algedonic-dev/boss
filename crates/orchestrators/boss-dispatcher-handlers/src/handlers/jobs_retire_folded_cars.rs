@@ -117,17 +117,6 @@ fn md<'a>(job: &'a Value, key: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// PURE: does `train`, a packet read by id, record a pr-train that
-/// ARRIVED — closed through its `arrived` terminal, the record of the
-/// event this handler answers ([`arrived_train`] judges that event's
-/// payload)? Anything else — in transit, cancelled, not a train — is
-/// `false`: no evidence is not a pass.
-fn train_arrived(train: &Value) -> bool {
-    train.get("kind").and_then(Value::as_str) == Some("pr-train")
-        && train.get("status").and_then(Value::as_str) == Some("closed")
-        && md(train, "outcome") == "arrived"
-}
-
 impl JobsRetireFoldedCars {
     pub fn new(jobs_base: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
@@ -240,7 +229,7 @@ impl JobsRetireFoldedCars {
     /// A car still folded into a carrier this arrival did not list aboard
     /// it, from a FRESH read: retired when its carrier — read by id, open
     /// or closed — rode a train that reads ARRIVED on the record (this
-    /// one, or an earlier one by its own row: [`train_arrived`]) and
+    /// one, or an earlier one by its own row: [`car_fold::train_arrived`]) and
     /// [`car_fold::carried_home`] judges the carriage, exactly as the
     /// carriers aboard this train are judged. `true` once retired.
     ///
@@ -280,7 +269,7 @@ impl JobsRetireFoldedCars {
                     .read_car(rode, rule)
                     .await
                     .map_err(|e| format!("its carrier's train {rode} could not be read: {e}"))?;
-                if !train_arrived(&t) {
+                if !car_fold::train_arrived(&t) {
                     return Err(format!("its carrier's train {rode} has not arrived"));
                 }
             }
@@ -682,6 +671,34 @@ mod tests {
                     .await
                     .get(car_retire::LANDED_TWIN_MARKER)
                     .is_none()
+            );
+        }
+    }
+
+    /// A car reserved for a person or stopped by one is left exactly as it
+    /// was found, its proof and its carrier's landing both good: no write
+    /// on it is refused half way (backlog 36845335).
+    #[tokio::test]
+    async fn a_reserved_or_stopped_car_gets_no_write_when_its_carrier_arrives() {
+        for (key, value) in [
+            (car::RELEASER, json!("emp-david")),
+            (car::OPERATOR_STOP, json!(true)),
+        ] {
+            let s = folded_into_a_carrier_boarded_at(H1).await;
+            let mut review = read_step(&s, &s.review).await;
+            review.metadata[key] = value;
+            s.jobs.update_step(&review).await.unwrap();
+            let before = (job_md(&s).await, read_step(&s, &s.twin).await.metadata);
+            let retired = JobsRetireFoldedCars::new(&s.base)
+                .retire_carried(TRAIN, "test")
+                .await
+                .unwrap();
+            assert!(retired.is_empty(), "{key}: {retired:?}");
+            assert_eq!(read_step(&s, &s.review).await.metadata, review.metadata);
+            assert_eq!(
+                (job_md(&s).await, read_step(&s, &s.twin).await.metadata),
+                before,
+                "{key}"
             );
         }
     }

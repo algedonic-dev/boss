@@ -29,7 +29,8 @@ use boss_core::job::{Job, JobId, JobStatus, Priority, Subject};
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
 use boss_jobs::dispatcher_firings::{
-    DispatcherFiringsRepository, InMemoryDispatcherFirings, LastFiring, RETENTION_DAYS,
+    DispatcherFiringsError, DispatcherFiringsRepository, InMemoryDispatcherFirings, LastFiring,
+    RETENTION_DAYS, RuleLastFiring, UnroutedDeadLetters,
 };
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::{InMemoryJobs, JobsRepository};
@@ -606,4 +607,45 @@ async fn get_unsigned(app: &axum::Router) -> (StatusCode, Value) {
     let status = resp.status();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// A firing record whose two reads each answer only once both are asked.
+struct AskedTogether(tokio::sync::Barrier);
+
+#[async_trait::async_trait]
+impl DispatcherFiringsRepository for AskedTogether {
+    async fn last_firing(&self, _: &str) -> Result<Option<LastFiring>, DispatcherFiringsError> {
+        Ok(None)
+    }
+
+    async fn last_firings(&self) -> Result<Vec<RuleLastFiring>, DispatcherFiringsError> {
+        self.0.wait().await;
+        Ok(Vec::new())
+    }
+
+    async fn unrouted_dead_letters(
+        &self,
+        _: DateTime<Utc>,
+    ) -> Result<Vec<UnroutedDeadLetters>, DispatcherFiringsError> {
+        self.0.wait().await;
+        Ok(Vec::new())
+    }
+}
+
+/// The page waits for its slowest read, not for their sum: one after
+/// another they were 3.9 to 6.2 s (backlog aad6c5db).
+#[tokio::test]
+async fn the_firings_and_the_dead_letters_are_read_together() {
+    let policy = FakePolicyClient::builder()
+        .allow("operator", Action::Read, Resource::job(), Scope::All)
+        .build();
+    let record = Arc::new(AskedTogether(tokio::sync::Barrier::new(2)));
+    let (app, _) = app_with_ports(Some(record), Arc::new(policy));
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), get(&app, "operator"));
+    let (status, body) = read.await.expect("one read waited for the other to end");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (&body["firings"], &body["dead_letters"]),
+        (&json!([]), &json!([]))
+    );
 }

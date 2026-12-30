@@ -317,8 +317,15 @@
 
     const stampFor = (role) => stamps.find((s) => s && s.role === role);
     const outstanding = () => required.filter((r) => !stampFor(r) || stale.has(r));
-    const missingRequired = () =>
-      declared.filter((f) => f.required && !nonEmptyString(fieldValues[f.name]));
+    // The decision and timestamp are supplied by the action. The comment
+    // is supplied by the signer in its own field and may be required too.
+    const commentField = (Array.isArray(step.fields) ? step.fields : []).find(
+      (f) => f && f.name === 'comment' && f.required,
+    );
+    const missingRequired = () => [
+      ...declared.filter((f) => f.required && !nonEmptyString(fieldValues[f.name])),
+      ...(commentField && !nonEmptyString(commentTa.value) ? [commentField] : []),
+    ];
 
     const contextDiv = h('div', { className: 'step-signoff-context' });
     const fieldsDiv = h('div', { className: 'step-signoff-fields' });
@@ -330,9 +337,10 @@
     const commentTa = h('textarea', {
       className: 'step-signoff-comment',
       rows: '2',
-      placeholder: 'Comment (optional)…',
+      placeholder: commentField ? 'Comment (required)…' : 'Comment (optional)…',
     });
     commentTa.value = String((step.metadata || {}).comment || '');
+    if (commentField) commentTa.addEventListener('input', () => renderActions());
 
     // `signed` is false for the packet's own text (its briefing or filed
     // message): that is job metadata, outside the step's shape hash, so a

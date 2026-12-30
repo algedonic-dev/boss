@@ -487,8 +487,56 @@
     const isDone = step.status === 'completed';
 
     const headerDiv = h('div', { className: 'srd-head' });
+    const feedbackDiv = h('div', null);
     const bodyDiv = h('div', { className: 'srd-panes' });
     const actionsDiv = h('div', { className: 'step-actions' });
+
+    let packetRead;
+    function readPacket() {
+      packetRead ||= fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        headers: { accept: 'application/json' },
+      }).then((response) => response.ok ? response.json() : null);
+      return packetRead;
+    }
+
+    async function loadFeedback() {
+      const packet = await readPacket().catch(() => null);
+      const sourceId = packet?.metadata?.answers;
+      if (typeof sourceId !== 'string' ||
+          !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sourceId)) return;
+
+      const href = `/jobs/${sourceId}`;
+      try {
+        const response = await fetch(`/api/jobs/${sourceId}`, {
+          headers: { accept: 'application/json' },
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const source = await response.json();
+        if (source?.id !== sourceId) throw new Error('response names a different packet');
+        const metadata = source.metadata || {};
+        const text = [...new Set([metadata.message, metadata.summary, metadata.description])]
+          .filter((value) => typeof value === 'string' && value.trim());
+        const decisions = Object.entries(metadata)
+          .filter(([key, value]) => key.startsWith('decided_') && typeof value === 'string' && value.trim())
+          .sort(([a], [b]) => a.localeCompare(b));
+        feedbackDiv.replaceChildren(h(
+          'section',
+          { className: 'srd-docmeta' },
+          h('h3', null, source.kind === 'user-feedback' ? 'Source feedback' : 'Source item'),
+          h('a', { href }, source.title || sourceId),
+          text.map((value) => h('pre', { className: 'srd-rawmd' }, value)),
+          decisions.length ? h('h4', null, 'Recorded decisions') : null,
+          decisions.map(([, value]) => h('pre', { className: 'srd-rawmd' }, value)),
+        ));
+      } catch (error) {
+        feedbackDiv.replaceChildren(h(
+          'p',
+          { className: 'srd-error' },
+          `Could not read source context (${error.message}). `,
+          h('a', { href }, 'Open the source packet'),
+        ));
+      }
+    }
 
     function resolutionFor(anchor) {
       const r = resolutions.find((x) => x.anchor === anchor);
@@ -1077,12 +1125,9 @@
         };
         if (!doc.markdown) {
           try {
-            const jr = await fetch(`/api/jobs/${jobId}`, {
-              headers: { accept: 'application/json' },
-            });
-            if (jr.ok) {
-              const job = await jr.json();
-              const jm = (job && job.metadata) || {};
+            const job = await readPacket();
+            if (job) {
+              const jm = job.metadata || {};
               doc.markdown = String(jm.markdown || '');
               if (!sm.title && jm.title) doc.title = String(jm.title);
             }
@@ -1141,11 +1186,9 @@
         // review as an empty step and dead-ended here. Answers still
         // write to the step, so the review stays self-carried.
         try {
-          const jr = await fetch(`/api/jobs/${jobId}`, {
-            headers: { accept: 'application/json' },
-          });
-          if (jr.ok) {
-            const jm = ((await jr.json()) || {}).metadata || {};
+          const job = await readPacket();
+          if (job) {
+            const jm = job.metadata || {};
             const jq = Array.isArray(jm.questions) ? jm.questions : [];
             const jmd = String(jm.markdown || '');
             if (jq.length > 0 || jmd) {
@@ -1212,6 +1255,7 @@
       'div',
       { className: 'step-surface step-review-design' },
       headerDiv,
+      feedbackDiv,
       bodyDiv,
       actionsDiv,
     );
@@ -1222,7 +1266,9 @@
     renderBody();
     renderActions();
     container.appendChild(root);
-    void load();
+    void load().then(() => {
+      if (doc) void loadFeedback();
+    });
 
     return function cleanup() {
       root.remove();

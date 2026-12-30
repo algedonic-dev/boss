@@ -668,8 +668,9 @@ pub(crate) const ABANDONED_CAR: &str = "abandoned_car";
 
 /// The `action` an approval carries when what it asks is to withdraw the
 /// car its `source` names (review 4cfc2534 F1). Filed as `boss job file
-/// --kind approval --source car:<car> --metadata <file>` with this in the
-/// file beside `question`, `context_md` and `proposed`.
+/// --kind approval --decider <person> --source car:<car> --metadata <file>`
+/// with this in the file beside `question`, `context_md` and `proposed`.
+/// An approval that names no decider is refused at filing.
 pub(crate) const WITHDRAW_ACTION: &str = "withdraw-car";
 
 /// PURE: judge `--rejected-by-review` (backlog 058719b6). Both packets
@@ -871,7 +872,8 @@ fn judge_withdrawal_decision(car: &Value, decision: &Value) -> Result<String, St
     if kind != "approval" {
         return Err(format!(
             "--decision {d8} is a {kind} packet, not an approval — a withdrawal is decided \
-             on an approval that asks it: `boss job file --kind approval --source car:<car>` \
+             on an approval that asks it: `boss job file --kind approval --decider <person> \
+             --source car:<car>` \
              with `action: {WITHDRAW_ACTION}` in its metadata, answered `approved`"
         ));
     }
@@ -1443,6 +1445,18 @@ pub(crate) async fn retire(
         None => println!("  branch: {branch} is kept — no machine-proven head to release it at"),
     }
 
+    // BEFORE THE FIRST WRITE, the conversion below included, and in the dry
+    // run too (backlog 36845335).
+    judge_brake(
+        &crate::steps::Wire::live()?,
+        &twin,
+        crate::identity::caller()
+            .map(|c| c.id)
+            .as_deref()
+            .unwrap_or("an unnamed caller"),
+    )
+    .await?;
+
     // A car pinned to a version without the terminal is MOVED first —
     // through the conversion door, which previews, refuses an unsafe
     // move by step, and records the re-pin on the packet (7cf202a9).
@@ -1520,6 +1534,35 @@ pub(crate) async fn retire(
     }
     notes(&current, &retirement, cross.is_some());
     Ok(())
+}
+
+/// May `by` lift the brake this retirement lifts? Asked of the rule
+/// the merge door asks when the lift reaches it
+/// ([`boss_jobs::car_release::may_retire_as`]), so the two cannot answer
+/// differently.
+///
+/// WHY (backlog 36845335, 2026-12-16). Car 4ca585bc was folded into a
+/// carrier that had landed, its release reserved for emp-david. The dry
+/// run passed. The act then wrote the evidence, ended the fold, and was
+/// refused at its third write, "Nothing was written": the car stayed
+/// held and no longer said it rides a landed carrier.
+async fn judge_brake(
+    reader: &impl crate::review_verdict::ExecutorRecordReader,
+    car: &Value,
+    by: &str,
+) -> Result<()> {
+    if boss_jobs::car_release::held_review(car).is_none() {
+        return Ok(());
+    }
+    boss_jobs::car_release::may_retire_as(reader, car, by)
+        .await
+        .map_err(|why| {
+            anyhow!(
+                "boss car retire: REFUSED before its first write — {why} If its work already \
+                 landed inside another car, do not release it: whoever it is reserved for ends \
+                 it with Close on the car's own page."
+            )
+        })
 }
 
 /// `boss car retire --rejected-by-review` through any [`Door`] (backlog
@@ -1728,6 +1771,7 @@ fn conditional_withdrawal(
                 .keys()
                 .map(|key| expectation(review_metadata, key))
                 .collect(),
+            metadata_sha256: None,
         }),
     })
 }
@@ -3113,6 +3157,11 @@ pub(crate) mod tests {
                 *d = json!({"id": DECISION, "kind": "backlog-item", "status": "open",
                     "title": "No door abandons a held car whose approach was rejected"})
             }),
+            // Filing refuses an approval that names nobody (65396fb4).
+            (
+                "`boss job file --kind approval --decider <person> --source car:<car>`",
+                |d| d["kind"] = json!("backlog-item"),
+            ),
             ("asks `release`", |d| {
                 d["metadata"]["action"] = json!("release")
             }),

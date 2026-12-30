@@ -13,12 +13,15 @@
 # track (boss_jobs::cadence::departs_a_train), which is why the yard
 # describes THIS rule as "Boards at 06:05 / 18:05 UTC".
 #
+# Version 3 was published live on 2026-09-21 with the same values; this
+# file says so since backlog d4b0fd79, so the next bump does not collide.
+#
 # To change this rule, bump `version`.
 # ---------------------------------------------------------------------------
 
 [[cadence_rule]]
 name = "train-window"
-version = 2
+version = 3
 status = "active"
 verb = "run"
 basis = "clock"

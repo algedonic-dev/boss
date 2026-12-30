@@ -19,10 +19,18 @@ def load(name, path):
 
 HERE = Path(__file__).resolve().parent
 FACTORY = load("dev_worker_factory", HERE / "dev-build.py")
+SEEDS = load("dev_seed", HERE / "dev-seed.py")
+READER = load("worker_declaration", HERE.parent / "consist-worker/declaration.py")
 
 
 def recognized(job):
-    return FACTORY.native_job_matches(job)
+    # A worker being deleted is still this factory's (backlog 691d0ba4);
+    # `native_job_matches` itself goes on refusing one.
+    try:
+        standing = READER.standing(job)
+        return FACTORY.native_job_matches(standing) or SEEDS.recognized(FACTORY, READER, standing)
+    except (KeyError, TypeError, AttributeError):
+        return False
 
 
 def main():

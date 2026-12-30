@@ -1457,24 +1457,23 @@ async fn a_claim_for_someone_no_registry_knows_is_refused() {
     assert!(calendar.live().is_empty());
 }
 
-/// S3: an `individual` audience is claim-for authority — its executor
-/// may start the step for anyone with no `step-assign` grant. So every
-/// one the platform bundle declares names an automation, never a person
-/// or an agent login, who would hold that authority by virtue of a
-/// protocol row. Kept here, beside the rule it guards, rather than on
-/// the tail of `platform_bundle.rs` (§9a's contended tail line).
+/// S3: a literal `individual` audience grants claim-for authority, so
+/// only automations may be named this way in the platform bundle.
+/// An audience bound at filing leaves declared_executor empty and
+/// grants no claim-for authority (backlog 65396fb4).
 #[test]
-fn every_individual_executor_in_the_platform_bundle_is_an_automation() {
+fn every_literal_individual_executor_in_the_platform_bundle_is_an_automation() {
     let rows = boss_jobs::seed_loader::load_workflows(boss_jobs::registry::platform_bundle_path())
         .expect("the platform bundle parses");
-    let declared: Vec<String> = rows
+    let declared: Vec<_> = rows
         .iter()
         .flat_map(|w| {
-            w.steps.iter().filter_map(move |s| match &s.audience {
-                Some(Audience::Individual(id)) => {
-                    Some(format!("{} v{} step {}: {id}", w.kind, w.version, s.title))
-                }
-                _ => None,
+            w.steps.iter().filter_map(move |s| {
+                let audience = s.audience.as_ref()?;
+                let Audience::Individual(id) = audience else {
+                    return None;
+                };
+                audience.bound_field().is_none().then_some((w, s, id))
             })
         })
         .collect();
@@ -1482,9 +1481,10 @@ fn every_individual_executor_in_the_platform_bundle_is_an_automation() {
         !declared.is_empty(),
         "a bundle with no individual audience proves nothing"
     );
-    let offenders: Vec<&String> = declared
-        .iter()
-        .filter(|d| !d.contains(": automation:"))
+    let offenders: Vec<_> = declared
+        .into_iter()
+        .filter(|(_, _, id)| !id.starts_with("automation:"))
+        .map(|(w, s, id)| format!("{} v{} step {}: {id}", w.kind, w.version, s.title))
         .collect();
     assert!(
         offenders.is_empty(),

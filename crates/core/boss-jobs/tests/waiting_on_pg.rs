@@ -174,3 +174,53 @@ async fn list_filters_by_waiting_on_including_prefix_writers() {
     kinds.sort();
     assert_eq!(kinds, vec!["ship-a-change", "user-feedback"]);
 }
+
+/// A wait for a date is stored and ended through the one door that writes
+/// it (backlog f1e06d91), and a record naming someone else as its writer
+/// stores nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferral_is_stored_and_ended_only_as_its_writer_signs_it() {
+    use boss_jobs::block;
+
+    const AT: &str = "2026-12-29T13:00:00Z";
+    let db = TestDb::new().await;
+    let repo = boss_jobs::postgres::PgJobs::new(db.pool.clone());
+    let item = job(
+        "cccccccc-3333-4000-8000-0000000000cc",
+        "backlog-item",
+        serde_json::json!({ "area": "cli" }),
+    );
+    repo.create_job(&item).await.expect("create");
+    let stamp = boss_core::publisher::EventStamp::new(
+        "jobs",
+        boss_core::actor::ActorId::automation("test"),
+    );
+    let writes =
+        |read: &serde_json::Value, patch| block::guarded_deferral(read, patch, Uuid::new_v4());
+    let defer = |by| block::defer_patch("2027-01-05", "readings", by, None, by, AT);
+
+    let forged = writes(&item.metadata, defer("emp-1"));
+    let refused = repo
+        .conditional_job_metadata_at(&item.id, &forged, None, &stamp)
+        .await;
+    assert!(refused.is_err(), "another's name");
+    let stored = repo.get_job(&item.id).await.unwrap().unwrap();
+    assert_eq!(stored.metadata, item.metadata);
+
+    let signed = writes(&item.metadata, defer("automation:test"));
+    repo.conditional_job_metadata_at(&item.id, &signed, None, &stamp)
+        .await
+        .expect("recorded");
+    let stored = repo.get_job(&item.id).await.unwrap().unwrap();
+    assert!(matches!(
+        block::withheld(&stored),
+        block::Withheld::Deferred(_)
+    ));
+
+    let end = block::end_deferral_patch(&stored.metadata, "read", None, "automation:test", AT);
+    repo.conditional_job_metadata_at(&item.id, &writes(&stored.metadata, end), None, &stamp)
+        .await
+        .expect("ended");
+    let stored = repo.get_job(&item.id).await.unwrap().unwrap();
+    assert_eq!(block::withheld(&stored), block::Withheld::Open);
+}

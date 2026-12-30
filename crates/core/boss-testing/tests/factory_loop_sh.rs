@@ -166,8 +166,14 @@ impl Fixture {
             .env("HOME", self.root.join("home"))
             .env("BOSS_DOOR_FRESHNESS", "off")
             .env("FACTORY_CLI", self.stubs.join("codex"))
+            .env(
+                "FACTORY_SEATS",
+                repo_root().join("crates/core/boss-testing/tests/fixtures/factory-seat-table.txt"),
+            )
             .env("FACTORY_SLEEP", self.stubs.join("fake-sleep"))
             .env("FACTORY_PROMPT_FILE", self.root.join("prompt.md"))
+            // No case asks a CLI for its usage unless it says so.
+            .env("FACTORY_USAGE", "/usr/bin/false")
             .env("FACTORY_LOG", self.loop_log())
             .env("FACTORY_MAX_TURNS", max_turns.to_string())
             .env("STUB_LOG", self.log_path())
@@ -237,6 +243,22 @@ impl Fixture {
             .filter(|n| n.get("factory_turn").is_some())
             .collect()
     }
+}
+
+/// The number a body's `priority` is stored as, through the two readings
+/// that decide it (backlog 9ca42fe5, design 67f17da0 D4): the wire's own
+/// `Deserialize`, and the registry's setting, which refuses a word of the
+/// old enum. Both must give one number.
+fn stored_priority(body: &serde_json::Value) -> u16 {
+    let wire: boss_core::job::Priority = serde_json::from_value(body["priority"].clone())
+        .unwrap_or_else(|e| panic!("the wire refuses this priority: {e}\n{body}"));
+    let named = body["priority"].as_str().expect("a priority by name");
+    let set = boss_core::priority::bands()
+        .expect("the tree's bands validate")
+        .setting(named)
+        .unwrap_or_else(|e| panic!("the door will refuse this priority: {e}\n{body}"));
+    assert_eq!(wire.number(), set, "one number, read either way");
+    set
 }
 
 // This fixture records the three doors and maintains the open packet
@@ -352,6 +374,9 @@ fn failed_turns_and_limits_file_once_per_cause_and_recover_on_a_clean_turn() {
     );
     let limit: serde_json::Value = serde_json::from_str(&alarms[1]["ALARM ".len()..]).unwrap();
     assert_eq!(limit["metadata"]["cause"], "model-limit");
+    for body in [&alarm, &limit] {
+        assert_eq!(stored_priority(body), 800, "the number urgent became");
+    }
     assert_eq!(f.lines("NOTICE ").len(), 2, "{out}\n{}", f.log());
     assert!(
         f.lines("NOTICE ")
@@ -1699,11 +1724,18 @@ fn a_seat_turn_never_waits_on_a_gate_and_rereads_its_order_before_any_wait() {
 ///   noconv — what Claude Code 2.1.326 prints for a resume id it has no
 ///            conversation for (measured 2026-11-17 against a scratch
 ///            config home), exit 1;
+///   broke  — the words of 2026-12-24 for a refused credit balance, exit 1;
 ///   term   — a clean turn during which the seat is stopped: SIGTERM to
 ///            the loop (the grandparent: the loop runs `timeout`, which
 ///            runs this), as a pod roll or a kill-session sends it.
 const CLAUDE_STUB: &str = r#"#!/usr/bin/env bash
 echo "cli $*" >> "$STUB_LOG"
+compgen -e | grep -E '^(ANTHROPIC_|CLAUDE_CODE_(OAUTH|USE)_)' | sed 's/^/cred-env /' >> "$STUB_LOG"
+if [ -n "${ANTHROPIC_CONFIG_DIR:-}" ]; then
+  (cd "$ANTHROPIC_CONFIG_DIR" && echo "cred-dir $ANTHROPIC_PROFILE $ANTHROPIC_CONFIG_DIR $(stat -c %a .) $(find . -type f | xargs)") >> "$STUB_LOG"
+  mkdir "$ANTHROPIC_CONFIG_DIR/credentials"
+  echo inert > "$ANTHROPIC_CONFIG_DIR/credentials/$ANTHROPIC_PROFILE.json"
+fi
 cat > /dev/null
 id='' source=startup
 while [ $# -gt 0 ]; do
@@ -1729,6 +1761,7 @@ code=0
 case ${turns[$((n - 1))]:-ok} in
   cap) echo 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'; code=1 ;;
   weekly) echo "You've hit your weekly limit · resets 6am (UTC)"; code=1 ;;
+  broke) echo 'API Error: Credit balance is too low · Add funds: https://example.invalid/billing'; code=1 ;;
   noconv) echo "No conversation found with session ID: $id"; code=1 ;;
   term) kill -TERM "$(cut -d' ' -f4 "/proc/$PPID/stat")"; echo "seat turn done"; ;;
   *) echo "seat turn done" ;;
@@ -1781,6 +1814,13 @@ path=${2%%\?*}
 id=${path#/api/jobs/}
 id=${id%%/*}
 case "$1 $path" in
+  'GET /api/agents')
+    echo '{"data":[{"id":"agent-claude-b","aliases":["claude-b@algedonic.dev"]},{"id":"agent-claude","aliases":["claude@algedonic.dev"]}]}'
+    ;;
+  'GET /api/pools')
+    [ -n "${STUB_POOLS:-}" ] || exit 9
+    cat "$STUB_POOLS"
+    ;;
   'GET /api/jobs')
     q=${2#*metadata=}
     for d in $(ls -r "$STUB_WORLD" 2>/dev/null); do
@@ -1788,8 +1828,10 @@ case "$1 $path" in
       m=$STUB_WORLD/$d/metadata.json
       a=$(jq -r '{actor} | tojson | @uri' "$m")
       as=$(jq -r '{actor, session_id} | tojson | @uri' "$m")
-      [ "$q" = "$a" ] || [ "$q" = "$as" ] && echo "$d"
-    done | jq -R . | jq -sc '{data: map({id: .}), total: length}'
+      if [ "$q" = "$a" ] || [ "$q" = "$as" ]; then
+        jq -c --arg id "$d" '{id:$id, kind:"work-session", status:"open", metadata:.}' "$m"
+      fi
+    done | jq -sc '{data: ., total: length}'
     ;;
   'GET /api/jobs/'*)
     [ -d "$STUB_WORLD/$id" ] || { echo "HTTP:404" >&2; exit 1; }
@@ -1829,21 +1871,31 @@ impl Fixture {
     /// hooks, the hooks keep their state under this fixture, and the
     /// hooks are the project's, read out of `.claude/settings.json`.
     fn run_claude_seat(&self, seat: &str, actor: &str, turns: &str, max: usize) -> (i32, String) {
+        self.run_claude_seat_with(seat, actor, turns, max, &[])
+    }
+
+    fn run_claude_seat_with(
+        &self,
+        seat: &str,
+        actor: &str,
+        turns: &str,
+        max: usize,
+        extra_env: &[(&str, &str)],
+    ) -> (i32, String) {
         let state = self.root.join("hook-state");
         let world = self.root.join("world");
         let cli = self.stubs.join("claude");
-        self.run_seat(
-            &[seat],
-            turns,
-            max,
-            &[
-                ("FACTORY_CLI", cli.to_str().unwrap()),
-                ("BOSS_ACTOR", actor),
-                ("BOSS_HOOK_STATE", state.to_str().unwrap()),
-                ("STUB_WORLD", world.to_str().unwrap()),
-                ("CLAUDE_PROJECT_DIR", repo_root().to_str().unwrap()),
-            ],
-        )
+        let root = repo_root();
+        let mut env = vec![
+            ("FACTORY_CLI", cli.to_str().unwrap()),
+            ("BOSS_ACTOR", actor),
+            ("FACTORY_SESSION_ACTOR", actor),
+            ("BOSS_HOOK_STATE", state.to_str().unwrap()),
+            ("STUB_WORLD", world.to_str().unwrap()),
+            ("CLAUDE_PROJECT_DIR", root.to_str().unwrap()),
+        ];
+        env.extend_from_slice(extra_env);
+        self.run_seat(&[seat], turns, max, &env)
     }
 
     /// The work-sessions filed, in filing order.
@@ -1970,7 +2022,7 @@ fn a_claude_seat_keeps_one_open_work_session_across_turns_that_fire_the_real_hoo
     assert_eq!(meta["session_id"], id, "{meta}");
 }
 
-/// The claude seats of infra/dev/seats.tsv (backlog b513514c): the loop
+/// The Claude seats (backlog b513514c): the loop
 /// takes a seat, reads its row, and drives Claude Code's non-interactive
 /// mode the way it drives codex — under a conversation id the loop
 /// chose, resumed every later turn, with the seat's pause and the
@@ -2005,6 +2057,1034 @@ fn a_claude_seat_resumes_its_own_conversation_and_beats_on_its_own_session() {
     let note = notes[0].as_object().unwrap().values().next().unwrap();
     assert_eq!(note["reason"], "model rate or capacity limit", "{note}");
     assert_eq!(note["seat"], "claude-b-factory", "{note}");
+}
+
+const OWN_SEAT: &str =
+    "claude-b-factory claude claude-b@algedonic.dev infra/dev/factory-drain.md 60 claude-b -";
+const OWN_ACCOUNT: &str = "account:anthropic:claude-b";
+/// The answer of the tree as it stands: the records allow credits and
+/// the account has its profile, but no token is mounted.
+const NOT_ACTIVATED: &str = "no credits launch is activated for this seat: \
+     no token file at /var/run/secrets/anthropic.com/token";
+
+/// The pool rows of an account whose every record allows credits at the
+/// instant LIMIT_DATE_STUB answers (2026-11-30T02:20Z): the seat's agent
+/// drawn by one account, 80% of its week used with 57% of it elapsed,
+/// and an unexpired grant with a balance. The other account is beside it
+/// with no credits row, as on 2026-12-26.
+fn pools_allowing_credits() -> serde_json::Value {
+    serde_json::json!([
+        {"name": "account:anthropic:claude-a", "status": "active", "draws": ["agent-claude"],
+         "subscription_weekly_usage": {"used_percent": 80.0,
+            "resets_at": "2026-12-03T02:00:00Z", "read_at": "2026-11-30T01:00:00.25Z"}},
+        {"name": OWN_ACCOUNT, "status": "active", "draws": ["agent-claude-b"],
+         "subscription_weekly_usage": {"used_percent": 80.0,
+            "resets_at": "2026-12-03T02:00:00Z", "read_at": "2026-11-30T01:00:00.25Z"}},
+        {"name": "credits:anthropic:claude-b", "status": "active", "unit": "USD",
+         "provider_grant": {"account": OWN_ACCOUNT,
+            "granted_at": "2026-11-18T00:00:00Z", "expires_at": "2026-12-18T00:00:00Z"},
+         "api_credit_balance": {"remaining": "199.98", "source": "provider-console",
+            "read_at": "2026-11-29T17:20:00Z", "expires_at": "2026-12-18T00:00:00Z"}},
+        {"name": "robots:opus", "status": "active"},
+    ])
+}
+
+/// One turn of `seat` under `declared` billing and these pool rows: the
+/// billing record its start and end beats both carry, and the output.
+fn billed_turn(
+    name: &str,
+    row: &str,
+    pools: &str,
+    env: &[(&str, &str)],
+) -> (Fixture, serde_json::Value, String) {
+    let f = Fixture::claude(name);
+    write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
+    let seats = f.root.join("seats.tsv");
+    std::fs::write(&seats, format!("{row}\n")).unwrap();
+    let rows = f.root.join("pools.json");
+    std::fs::write(&rows, pools).unwrap();
+    let mut all = vec![
+        ("FACTORY_SEATS", seats.to_str().unwrap()),
+        ("STUB_POOLS", rows.to_str().unwrap()),
+    ];
+    all.extend_from_slice(env);
+    let mut cells = row.split_whitespace();
+    let (seat, actor) = (cells.next().unwrap(), cells.nth(1).unwrap());
+    let (rc, out) = f.run_claude_seat_with(seat, actor, "ok", 1, &all);
+    assert_eq!(rc, 0, "{name}: {out}");
+    let turns = f.turns();
+    assert_eq!(turns.len(), 1, "{name}: the seat always works: {turns:?}");
+    let id = turns[0]
+        .strip_prefix("cli -p --permission-mode auto --session-id ")
+        .unwrap_or_else(|| panic!("{name}: the ordinary login argv: {}", turns[0]));
+    assert_eq!(id.len(), 36, "{name}: nothing follows the id: {id}");
+    assert!(f.notes().is_empty(), "{name}: {}", f.log());
+    let beats = f.heartbeats();
+    assert_eq!(beats.len(), 2, "{name}: {beats:?}");
+    let billing = beats[0]["factory_turn"]["billing"].clone();
+    assert_eq!(beats[1]["factory_turn"]["billing"], billing, "{name}");
+    (f, billing, out)
+}
+
+/// The choice is read before each turn, and no choice stops a seat: from
+/// 2026-12-17 a `credits` or unreadable declaration paused it before it
+/// took work, which is the lost seat of 2026-12-18 by another road.
+#[test]
+fn a_claude_seat_rereads_its_billing_request_and_always_runs_its_turn() {
+    let f = Fixture::claude("claude-billing");
+    write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
+    let seats = f.root.join("seats.tsv");
+    let other = "conductor claude claude@algedonic.dev infra/dev/drain.md 600 - - credits";
+    std::fs::write(&seats, format!("{other}\n{OWN_SEAT}\n")).unwrap();
+    for choice in ["credits", "invalid-choice", "login"] {
+        std::fs::write(
+            f.root.join(format!("{choice}.tsv")),
+            format!("{other}\n{OWN_SEAT} {choice}\n"),
+        )
+        .unwrap();
+    }
+    let pools = f.root.join("pools.json");
+    std::fs::write(&pools, pools_allowing_credits().to_string()).unwrap();
+    write_exec(
+        &f.stubs.join("fake-sleep"),
+        r#"#!/usr/bin/env bash
+set -eu
+echo "sleep $*" >> "$STUB_LOG"
+case $(grep -c '^sleep ' "$STUB_LOG") in
+  1) choice=credits ;;
+  2) choice=invalid-choice ;;
+  3) choice=login ;;
+esac
+cp "${STUB_LOG%/*}/$choice.tsv" "$FACTORY_SEATS"
+"#,
+    );
+    let (rc, out) = f.run_claude_seat_with(
+        "claude-b-factory",
+        "claude-b@algedonic.dev",
+        "ok ok ok ok",
+        4,
+        &[
+            ("FACTORY_SEATS", seats.to_str().unwrap()),
+            ("STUB_POOLS", pools.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(!out.contains("invalid-choice"), "{out}");
+    assert_eq!(f.sleeps(), ["sleep 60", "sleep 60", "sleep 60"]);
+    assert!(f.notes().is_empty(), "{}", f.log());
+    let turns = f.turns();
+    assert_eq!(turns.len(), 4, "{turns:?}");
+    let id = turns[0]
+        .strip_prefix("cli -p --permission-mode auto --session-id ")
+        .expect("first turn uses ordinary Claude argv");
+    for turn in &turns[1..] {
+        assert_eq!(
+            turn,
+            &format!("cli -p --permission-mode auto --resume {id}")
+        );
+    }
+    let login = serde_json::json!({"requested": "login", "payer": "subscription-login",
+        "basis": "launch", "account": OWN_ACCOUNT});
+    let mut credits = login.clone();
+    credits["requested"] = "credits".into();
+    credits["reason"] = NOT_ACTIVATED.into();
+    let mut invalid = login.clone();
+    invalid["requested"] = "invalid".into();
+    invalid["reason"] = "the billing declaration is invalid or unreadable".into();
+    let beats = f.heartbeats();
+    assert_eq!(beats.len(), 8, "{beats:?}");
+    for (turn, want) in [&login, &credits, &invalid, &login].into_iter().enumerate() {
+        for beat in &beats[2 * turn..2 * turn + 2] {
+            assert_eq!(&beat["factory_turn"]["billing"], want, "turn {}", turn + 1);
+        }
+    }
+}
+
+/// Credits asked for and not proven allowed is a login turn that says
+/// why, one record at a time. The last word is always that no credits
+/// launch is activated: no manifest in this tree mounts a token.
+#[test]
+fn a_credits_request_runs_on_the_login_and_records_the_first_reason() {
+    type Edit = fn(&mut serde_json::Value);
+    let cases: [(&str, Edit, &str); 19] = [
+        ("allowed", |_| (), NOT_ACTIVATED),
+        (
+            "retired-credits",
+            |p| p[2]["status"] = "retired".into(),
+            "no one active credits pool names account:anthropic:claude-b",
+        ),
+        (
+            "other-accounts-credits",
+            |p| p[2]["provider_grant"]["account"] = "account:anthropic:claude-a".into(),
+            "no one active credits pool names account:anthropic:claude-b",
+        ),
+        (
+            "two-credits",
+            |p| {
+                let twin = p[2].clone();
+                p.as_array_mut().unwrap().push(twin);
+            },
+            "no one active credits pool names account:anthropic:claude-b",
+        ),
+        (
+            "credits-in-another-unit",
+            |p| p[2]["unit"] = "slot".into(),
+            "credits:anthropic:claude-b cannot be read",
+        ),
+        (
+            "bad-expiry",
+            |p| p[2]["provider_grant"]["expires_at"] = "soon".into(),
+            "credits:anthropic:claude-b cannot be read",
+        ),
+        (
+            "expired",
+            |p| {
+                p[2]["provider_grant"]["expires_at"] = "2026-11-30T02:20:00Z".into();
+                p[2]["api_credit_balance"]["expires_at"] = "2026-11-30T02:20:00Z".into();
+            },
+            "the grant of credits:anthropic:claude-b is not in its period",
+        ),
+        (
+            "not-yet-granted",
+            |p| p[2]["provider_grant"]["granted_at"] = "2026-12-01T00:00:00Z".into(),
+            "the grant of credits:anthropic:claude-b is not in its period",
+        ),
+        (
+            "no-balance",
+            |p| p[2]["api_credit_balance"] = serde_json::Value::Null,
+            "credits:anthropic:claude-b cannot be read",
+        ),
+        (
+            "balance-of-the-last-period",
+            |p| p[2]["api_credit_balance"]["read_at"] = "2026-11-17T00:00:00Z".into(),
+            "the balance of credits:anthropic:claude-b was not read in this grant",
+        ),
+        (
+            "balance-from-the-future",
+            |p| p[2]["api_credit_balance"]["read_at"] = "2026-12-01T00:00:00Z".into(),
+            "the balance of credits:anthropic:claude-b was not read in this grant",
+        ),
+        (
+            "balance-of-another-grant",
+            |p| p[2]["api_credit_balance"]["expires_at"] = "2026-12-19T00:00:00Z".into(),
+            "the balance of credits:anthropic:claude-b was not read in this grant",
+        ),
+        (
+            "spent",
+            |p| p[2]["api_credit_balance"]["remaining"] = "0".into(),
+            "the balance of credits:anthropic:claude-b is spent",
+        ),
+        (
+            "no-weekly-reading",
+            |p| p[1]["subscription_weekly_usage"] = serde_json::Value::Null,
+            "the subscription pays first: account:anthropic:claude-b has no weekly reading from the last day",
+        ),
+        (
+            "old-weekly-reading",
+            |p| p[1]["subscription_weekly_usage"]["read_at"] = "2026-11-29T02:19:59Z".into(),
+            "the subscription pays first: account:anthropic:claude-b has no weekly reading from the last day",
+        ),
+        (
+            "week-over",
+            |p| p[1]["subscription_weekly_usage"]["resets_at"] = "2026-11-30T02:00:00Z".into(),
+            "the subscription pays first: account:anthropic:claude-b has no weekly reading from the last day",
+        ),
+        (
+            "on-pace",
+            |p| p[1]["subscription_weekly_usage"]["used_percent"] = 56.0.into(),
+            "the subscription pays first: account:anthropic:claude-b is within its weekly pace",
+        ),
+        (
+            "nobodys-account",
+            |p| p[1]["draws"] = serde_json::json!([]),
+            "no one active account pool draws agent-claude-b",
+        ),
+        (
+            "two-accounts",
+            |p| p[0]["draws"] = serde_json::json!(["agent-claude-b"]),
+            "no one active account pool draws agent-claude-b",
+        ),
+    ];
+    for (name, edit, reason) in cases {
+        let mut pools = pools_allowing_credits();
+        edit(&mut pools);
+        let (f, billing, out) = billed_turn(
+            &format!("claude-credits-{name}"),
+            &format!("{OWN_SEAT} credits"),
+            &pools.to_string(),
+            &[],
+        );
+        assert_eq!(billing["requested"], "credits", "{name}: {billing}");
+        assert_eq!(billing["payer"], "subscription-login", "{name}: {billing}");
+        assert_eq!(billing["reason"], reason, "{name}: {billing}");
+        let account = if reason.contains("account pool draws") {
+            serde_json::Value::Null
+        } else {
+            OWN_ACCOUNT.into()
+        };
+        assert_eq!(billing["account"], account, "{name}: {billing}");
+        assert!(out.contains(reason), "{name}: the loop log says it: {out}");
+        assert!(f.lines("cred-env ").is_empty(), "{name}: {}", f.log());
+    }
+}
+
+/// A read that did not answer is no fact: the login, the reason, and no
+/// account named. The other account's seat finds no credits of its own,
+/// whatever Claude B's row holds.
+#[test]
+fn an_unread_record_or_another_accounts_credits_is_a_login_turn() {
+    for (name, pools) in [
+        ("empty", ""),
+        ("prose", "not json"),
+        ("denied", r#"{"error":"denied"}"#),
+        ("bad-row", "[7]"),
+    ] {
+        let (_, billing, _) = billed_turn(
+            &format!("claude-credits-unread-{name}"),
+            &format!("{OWN_SEAT} credits"),
+            pools,
+            &[],
+        );
+        assert_eq!(
+            billing,
+            serde_json::json!({"requested": "credits", "payer": "subscription-login",
+                "basis": "launch", "account": null,
+                "reason": "the account records could not be read"}),
+            "{name}"
+        );
+    }
+    let (_, billing, _) = billed_turn(
+        "claude-credits-the-other-seat",
+        "conductor claude claude@algedonic.dev infra/dev/drain.md 600 - - credits",
+        &pools_allowing_credits().to_string(),
+        &[],
+    );
+    assert_eq!(billing["account"], "account:anthropic:claude-a");
+    assert_eq!(
+        billing["reason"],
+        "no one active credits pool names account:anthropic:claude-a"
+    );
+}
+
+/// Claude Code puts these files ahead of the login, and one of them
+/// (`apiKeyHelper` in the login home) paid for claude-b's turns from
+/// 2026-12-17. No turn is launched beside one (review 67dc5cf7 F1): the
+/// seat holds before it takes work, its beat names the source and never
+/// its value, and the first pass that finds the source gone begins the
+/// conversation the hold opened the packet for.
+#[test]
+fn a_file_ahead_of_the_login_holds_the_seat_until_it_is_gone() {
+    let clean = r#"{"model":"opus"}"#;
+    for (name, file, body, source) in [
+        ("plain", "settings.json", clean, None),
+        (
+            "helper",
+            "settings.json",
+            r#"{"apiKeyHelper":"print-marker-value"}"#,
+            Some("apiKeyHelper"),
+        ),
+        (
+            "env-block",
+            "settings.json",
+            r#"{"env":{"ANTHROPIC_API_KEY":"print-marker-value"}}"#,
+            Some("ANTHROPIC_API_KEY"),
+        ),
+        (
+            "broken",
+            "settings.json",
+            "print-marker-value",
+            Some("unreadable settings"),
+        ),
+        (
+            "profile",
+            "configs/default.json",
+            "print-marker-value",
+            Some("an active Anthropic profile"),
+        ),
+    ] {
+        let f = Fixture::claude(&format!("claude-ahead-{name}"));
+        write_exec(&f.stubs.join("date"), LIMIT_DATE_STUB);
+        let seats = f.root.join("seats.tsv");
+        std::fs::write(&seats, format!("{OWN_SEAT} credits\n")).unwrap();
+        let pools = f.root.join("pools.json");
+        std::fs::write(&pools, pools_allowing_credits().to_string()).unwrap();
+        let home = f.root.join("home");
+        std::fs::create_dir_all(home.join("configs")).unwrap();
+        std::fs::write(home.join(file), body).unwrap();
+        // The source goes away while the seat waits after its second pass.
+        write_exec(
+            &f.stubs.join("fake-sleep"),
+            r#"#!/usr/bin/env bash
+set -eu
+echo "sleep $*" >> "$STUB_LOG"
+if [ "$(grep -c '^sleep ' "$STUB_LOG")" = 2 ]; then
+  rm -f "$CLAUDE_CONFIG_DIR/settings.json" "$CLAUDE_CONFIG_DIR/configs/default.json"
+fi
+"#,
+        );
+        let (rc, out) = f.run_claude_seat_with(
+            "claude-b-factory",
+            "claude-b@algedonic.dev",
+            "ok ok ok ok",
+            4,
+            &[
+                ("FACTORY_SEATS", seats.to_str().unwrap()),
+                ("STUB_POOLS", pools.to_str().unwrap()),
+                ("CLAUDE_CONFIG_DIR", home.to_str().unwrap()),
+                ("ANTHROPIC_CONFIG_DIR", home.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(rc, 0, "{name}: {out}");
+        assert_eq!(f.sleeps(), ["sleep 60"; 3], "{name}");
+        assert!(!out.contains("print-marker-value"), "{name}: {out}");
+        assert!(!f.log().contains("print-marker-value"), "{name}");
+        assert_eq!(f.filed().len(), 1, "{name}: one packet: {}", f.log());
+        let turns = f.turns();
+        let beats: Vec<_> = f
+            .heartbeats()
+            .iter()
+            .map(|b| b["factory_turn"].clone())
+            .collect();
+        let held = if source.is_some() { 2 } else { 0 };
+        assert_eq!(turns.len(), 4 - held, "{name}: {turns:?}");
+        assert_eq!(beats.len(), held + 2 * turns.len(), "{name}: {beats:?}");
+        let id = turns[0]
+            .strip_prefix("cli -p --permission-mode auto --session-id ")
+            .unwrap_or_else(|| panic!("{name}: the first turn begins it: {turns:?}"));
+        for turn in &turns[1..] {
+            assert_eq!(
+                turn,
+                &format!("cli -p --permission-mode auto --resume {id}"),
+                "{name}"
+            );
+        }
+        for (n, beat) in beats.iter().enumerate() {
+            let billing = &beat["billing"];
+            assert_eq!(billing["requested"], "credits", "{name}: {beat}");
+            assert_eq!(billing["account"], OWN_ACCOUNT, "{name}: {beat}");
+            if n < held {
+                assert_eq!(beat["phase"], "billing", "{name}: {beat}");
+                assert_eq!(billing["payer"], serde_json::Value::Null, "{name}");
+                assert_eq!(
+                    billing["held"],
+                    format!("{} would be used ahead of the login", source.unwrap()),
+                    "{name}"
+                );
+            } else {
+                assert_ne!(beat["phase"], "billing", "{name}: {beat}");
+                assert_eq!(billing["payer"], "subscription-login", "{name}");
+                assert!(billing.get("held").is_none(), "{name}: {beat}");
+            }
+        }
+    }
+}
+
+/// A variable is this process's own, so the seat drops it and works: the
+/// CLI inherits none of them, whatever the row asks for (F1 again).
+#[test]
+fn no_turn_inherits_a_variable_that_outranks_the_login() {
+    let names = [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_PROFILE",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+    ];
+    let env = names.map(|n| (n, "print-marker-value"));
+    let pools = pools_allowing_credits().to_string();
+    for choice in ["login", "credits"] {
+        let (f, billing, out) = billed_turn(
+            &format!("claude-inherits-{choice}"),
+            &format!("{OWN_SEAT} {choice}"),
+            &pools,
+            &env,
+        );
+        assert_eq!(billing["payer"], "subscription-login", "{billing}");
+        let inherited = f.lines("cred-env ");
+        assert!(inherited.is_empty(), "{choice}: {inherited:?}");
+        for name in names {
+            assert!(out.contains(&format!("{name} is dropped")), "{name}: {out}");
+        }
+        assert!(!out.contains("print-marker-value"), "{out}");
+        assert!(!f.log().contains("print-marker-value"), "{choice}");
+    }
+}
+
+/// A seat with everything a credits turn needs, all of it inert: records
+/// that allow credits, a profile for its account and a token file. The
+/// clock moves an hour at each sleep, so a record can be read again after
+/// a turn, and `boss` answers as the live reader does, from its own
+/// compiled words. `after_sleep` is what the world does while the seat
+/// waits.
+struct Armed {
+    f: Fixture,
+    seat: String,
+    seats: PathBuf,
+    pools: PathBuf,
+    profiles: PathBuf,
+}
+
+impl Armed {
+    /// The seat is the test's own, so that a test can tell its directories in
+    /// /dev/shm from those of the others running now.
+    fn new(name: &str, after_sleep: &str) -> Self {
+        use boss_jobs::operating_rules::{
+            compiled_seat_limit_wordings, resolve_seat_limit_wordings,
+        };
+        use boss_jobs::rule_lineage::RuntimeRuleReadError;
+        let f = Fixture::claude(&format!("claude-armed-{name}"));
+        let compiled = compiled_seat_limit_wordings();
+        let rule =
+            resolve_seat_limit_wordings(Err(RuntimeRuleReadError::Unavailable), None, &compiled)
+                .expect("the compiled default resolves");
+        let mut arms = String::new();
+        for (word, said) in [
+            (
+                "Credit balance",
+                "API Error: Credit balance is too low · Add funds: https://example.invalid/billing",
+            ),
+            ("overloaded_error", "API Error: 529 overloaded_error"),
+        ] {
+            let e = rule
+                .value
+                .claude
+                .evidence_with_credit_balance(said.as_bytes(), true)
+                .unwrap();
+            let decision = serde_json::json!({"rule": "seat-limit-wordings", "limit": e.limit,
+                "reset_hints": e.reset_hints, "credit_balance_exhausted": e.credit_balance_exhausted,
+                "cache": null});
+            arms += &format!(
+                "  if [ \"$4\" != 0 ] && grep -qF '{word}' \"$5\"; then echo '{decision}'; exit 0; fi\n"
+            );
+        }
+        let clean = serde_json::json!({"rule": "seat-limit-wordings", "limit": false,
+            "reset_hints": [], "credit_balance_exhausted": false, "cache": null});
+        let reader = WORLD_BOSS_STUB.replace(
+            "  echo \"error: unrecognized subcommand 'classify-seat-limit'\" >&2\n  exit 2",
+            &format!("  cat >/dev/null\n{arms}  echo '{clean}'\n  exit 0"),
+        );
+        assert_ne!(
+            reader, WORLD_BOSS_STUB,
+            "the stub's reader arm was replaced"
+        );
+        write_exec(&f.stubs.join("boss"), &reader);
+        write_exec(
+            &f.stubs.join("date"),
+            r#"#!/usr/bin/env bash
+if [ "$*" = '-u +%s' ]; then
+  start=$(/usr/bin/date -u -d '2026-11-30T02:20:00Z' +%s)
+  echo $((start + 3600 * $(grep -c '^sleep ' "$STUB_LOG")))
+  exit 0
+fi
+exec /usr/bin/date "$@"
+"#,
+        );
+        write_exec(
+            &f.stubs.join("fake-sleep"),
+            &format!(
+                "#!/usr/bin/env bash\nset -eu\necho \"sleep $*\" >> \"$STUB_LOG\"\n\
+                 n=$(grep -c '^sleep ' \"$STUB_LOG\")\n{after_sleep}\n"
+            ),
+        );
+        let (seats, pools) = (f.root.join("seats.tsv"), f.root.join("pools.json"));
+        let seat = format!("claude-b-{name}");
+        let row = OWN_SEAT.replacen("claude-b-factory", &seat, 1);
+        std::fs::write(&seats, format!("{row} credits\n")).unwrap();
+        std::fs::write(&pools, pools_allowing_credits().to_string()).unwrap();
+        let profiles = f.root.join("profiles");
+        create_dir(&profiles);
+        let armed = Self {
+            f,
+            seat,
+            seats,
+            pools,
+            profiles,
+        };
+        std::fs::write(armed.token(), "inert").unwrap();
+        for account in ["claude-a", "claude-b", "default"] {
+            armed.write_profile(account, &armed.profile());
+        }
+        armed
+    }
+
+    fn token(&self) -> PathBuf {
+        self.f.root.join("token")
+    }
+
+    /// The shipped profile's shape, with ids that name nobody.
+    fn profile(&self) -> serde_json::Value {
+        serde_json::json!({"version": "1.0",
+            "authentication": {"type": "oidc_federation", "federation_rule_id": "fdrl_0inert",
+                "service_account_id": "svac_0inert",
+                "identity_token": {"source": "file", "path": self.token()}},
+            "organization_id": "00000000-0000-0000-0000-000000000000",
+            "workspace_id": "wrkspc_0inert", "base_url": "https://api.anthropic.com"})
+    }
+
+    fn write_profile(&self, account: &str, body: &serde_json::Value) {
+        std::fs::write(
+            self.profiles.join(format!("{account}.json")),
+            body.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn launch(&self, turns: &str, max: usize) -> (i32, String) {
+        self.f.run_claude_seat_with(
+            &self.seat,
+            "claude-b@algedonic.dev",
+            turns,
+            max,
+            &[
+                ("FACTORY_SEATS", self.seats.to_str().unwrap()),
+                ("STUB_POOLS", self.pools.to_str().unwrap()),
+                ("FACTORY_PROFILES", self.profiles.to_str().unwrap()),
+            ],
+        )
+    }
+
+    fn run(&self, turns: &str, max: usize) -> String {
+        let (rc, out) = self.launch(turns, max);
+        assert_eq!(rc, 0, "{out}");
+        out
+    }
+
+    /// Per CLI turn, whether it was launched on a profile. Every one that
+    /// was named its own account's, held nothing else, was private and in
+    /// memory, and left nothing behind.
+    fn on_credits(&self) -> Vec<bool> {
+        let mut turns = Vec::new();
+        for line in self.f.log().lines() {
+            if let Some(argv) = line.strip_prefix("cli ") {
+                assert!(argv.starts_with("-p --permission-mode auto --"), "{argv}");
+                turns.push(false);
+            } else if let Some(name) = line.strip_prefix("cred-env ") {
+                assert!(
+                    ["ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR"].contains(&name),
+                    "{name} reaches a turn"
+                );
+                *turns.last_mut().unwrap() = true;
+            } else if let Some(seen) = line.strip_prefix("cred-dir ") {
+                let (name, rest) = seen.split_once(' ').unwrap();
+                let (dir, held) = rest.split_once(' ').unwrap();
+                assert_eq!(name, "claude-b");
+                assert!(
+                    dir.starts_with(&format!("/dev/shm/boss-credits.{}.", self.seat)),
+                    "{dir}"
+                );
+                assert!(
+                    dir.split('.')
+                        .nth(2)
+                        .is_some_and(|p| p.parse::<u32>().is_ok()),
+                    "{dir} does not say whose loop made it"
+                );
+                assert!(!std::path::Path::new(dir).exists(), "{dir} is left behind");
+                assert_eq!(held, "700 ./configs/claude-b.json");
+            }
+        }
+        turns
+    }
+
+    /// The billing record and outcome of each turn's end beat, its start
+    /// beat held to the same billing.
+    fn ends(&self) -> Vec<(serde_json::Value, String)> {
+        let beats = self.f.heartbeats();
+        beats
+            .chunks(2)
+            .map(|b| {
+                let (start, end) = (&b[0]["factory_turn"], &b[1]["factory_turn"]);
+                assert_eq!(
+                    (&start["phase"], &end["phase"]),
+                    (&"start".into(), &"end".into())
+                );
+                assert_eq!(start["billing"], end["billing"]);
+                let outcome = end["outcome"].as_str().unwrap().to_string();
+                (end["billing"].clone(), outcome)
+            })
+            .collect()
+    }
+}
+
+/// The launch itself, which no seat reaches today: with every record, the
+/// profile and a token in place, ONE command is given the account's own
+/// profile. The turn after a changed declaration is the login's again,
+/// under the same conversation, and nothing of the profile is left.
+#[test]
+fn a_credits_turn_names_its_own_profile_for_that_command_alone() {
+    let a = Armed::new("launch", r#"sed -i 's/credits$/login/' "$FACTORY_SEATS""#);
+    let out = a.run("ok ok", 2);
+    assert_eq!(a.on_credits(), [true, false], "{}", a.f.log());
+    let ends = a.ends();
+    assert_eq!(
+        ends[0],
+        (
+            serde_json::json!({"requested": "credits", "payer": "api-credits",
+                "basis": "launch", "account": OWN_ACCOUNT}),
+            "clean".to_string()
+        ),
+        "{out}"
+    );
+    assert_eq!(ends[1].0["payer"], "subscription-login");
+    assert!(!a.f.root.join("home/.config/anthropic").exists());
+}
+
+/// A seat stopped during a credits turn leaves no directory either.
+#[test]
+fn a_seat_stopped_during_a_credits_turn_leaves_no_profile_behind() {
+    let a = Armed::new("stopped", "");
+    let (rc, out) = a.launch("term", 1);
+    assert_eq!(rc, 143, "{out}");
+    assert_eq!(a.on_credits(), [true]);
+}
+
+/// kill -9 runs no trap. The next loop to start removes what a dead one
+/// left, before its first turn, under whatever name its seat had, and
+/// nothing else: not the directory of a loop still running, not a name that
+/// says no loop, and not a link. Other tests' loops clear /dev/shm too, so
+/// which loop removed them is not asked.
+#[test]
+fn a_killed_loops_profile_is_removed_when_any_seat_starts() {
+    use std::process::{Command, Stdio};
+    let dead = {
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        gone.id()
+    };
+    // Named as the loop is, and alive until its input closes.
+    let mut living = Command::new("bash")
+        .args(["-c", "read -r _; :", "factory-loop.sh"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let gone = [
+        format!("/dev/shm/boss-credits.claude-b-leftover.{dead}.left{dead}"),
+        format!("/dev/shm/boss-credits.conductor.{dead}.left{dead}"),
+    ];
+    let kept = [
+        format!(
+            "/dev/shm/boss-credits.claude-b-leftover.{}.left{dead}",
+            living.id()
+        ),
+        format!("/dev/shm/boss-credits.claude-b-leftover.x{dead}"),
+    ];
+    for dir in kept.iter().chain(&gone) {
+        // Whole before it has its name: another loop may remove it at once.
+        let made = dir.replacen("boss-credits", "boss-made", 1);
+        create_dir(std::path::Path::new(&made));
+        std::fs::write(format!("{made}/credentials"), "inert").unwrap();
+        std::fs::rename(&made, dir).unwrap();
+    }
+    let link = format!("/dev/shm/boss-credits.claude-b-leftover.{dead}.link{dead}");
+    std::os::unix::fs::symlink(&kept[0], &link).unwrap();
+
+    let a = Armed::new("leftover", "");
+    let out = a.run("ok", 1);
+
+    let left = |dir: &str| std::path::Path::new(dir).join("credentials").exists();
+    let gone_left: Vec<bool> = gone.iter().map(|d| left(d)).collect();
+    let link_left = left(&link);
+    let kept_left: Vec<bool> = kept.iter().map(|d| left(d)).collect();
+    std::fs::remove_file(&link).ok();
+    for dir in kept.iter().chain(&gone) {
+        std::fs::remove_dir_all(dir).ok();
+    }
+    drop(living.stdin.take());
+    living.wait().unwrap();
+
+    assert_eq!(gone_left, [false, false], "{gone:?}: {out}");
+    assert_eq!(kept_left, [true, true], "{kept:?}: {out}");
+    assert!(link_left, "a link is not a loop's directory: {out}");
+    // A loop that is gone is no error to report.
+    assert!(!out.contains("/cmdline"), "{out}");
+    assert_eq!(a.on_credits(), [true]);
+}
+
+/// Each thing the launch cannot be sure of is a turn on the login that
+/// names it, with nothing about a profile in the turn's environment.
+#[test]
+fn every_doubt_about_the_credits_launch_is_a_login_turn() {
+    type Edit = fn(&Armed);
+    fn with(a: &Armed, at: &str, value: &str) {
+        let mut p = a.profile();
+        *p.pointer_mut(at).unwrap() = value.into();
+        a.write_profile("claude-b", &p);
+    }
+    const PARTIAL: &str =
+        "the profile of account:anthropic:claude-b is not a whole federation profile";
+    let cases: [(&str, Edit, &str); 14] = [
+        (
+            "no-profile",
+            |a| std::fs::remove_file(a.profiles.join("claude-b.json")).unwrap(),
+            "account:anthropic:claude-b has no profile",
+        ),
+        (
+            "unreadable-profile",
+            |a| std::fs::write(a.profiles.join("claude-b.json"), "not json").unwrap(),
+            PARTIAL,
+        ),
+        (
+            "empty-profile",
+            |a| std::fs::write(a.profiles.join("claude-b.json"), "").unwrap(),
+            PARTIAL,
+        ),
+        (
+            "no-workspace",
+            |a| {
+                let mut p = a.profile();
+                p.as_object_mut().unwrap().remove("workspace_id");
+                a.write_profile("claude-b", &p);
+            },
+            PARTIAL,
+        ),
+        (
+            "stored-login",
+            |a| with(a, "/authentication/type", "user_oauth"),
+            PARTIAL,
+        ),
+        (
+            "other-host",
+            |a| with(a, "/base_url", "https://example.invalid"),
+            PARTIAL,
+        ),
+        (
+            "bad-organization",
+            |a| with(a, "/organization_id", ""),
+            PARTIAL,
+        ),
+        (
+            "bad-rule",
+            |a| with(a, "/authentication/federation_rule_id", ""),
+            PARTIAL,
+        ),
+        (
+            "bad-account",
+            |a| with(a, "/authentication/service_account_id", ""),
+            PARTIAL,
+        ),
+        (
+            "relative-token",
+            |a| with(a, "/authentication/identity_token/path", "token"),
+            PARTIAL,
+        ),
+        (
+            "no-token",
+            |a| std::fs::remove_file(a.token()).unwrap(),
+            "no token file at ",
+        ),
+        (
+            "empty-token",
+            |a| std::fs::write(a.token(), "").unwrap(),
+            "no token file at ",
+        ),
+        (
+            "not-in-memory",
+            |a| {
+                write_exec(
+                    &a.f.stubs.join("stat"),
+                    "#!/usr/bin/env bash\n[ \"$1\" != -f ] || { echo ext2/ext3; exit 0; }\nexec /usr/bin/stat \"$@\"\n",
+                );
+            },
+            "no directory in memory can be made for the turn",
+        ),
+        (
+            "the-default-profile",
+            |a| {
+                let rows = std::fs::read_to_string(&a.pools).unwrap();
+                std::fs::write(
+                    &a.pools,
+                    rows.replace(OWN_ACCOUNT, "account:anthropic:default"),
+                )
+                .unwrap();
+            },
+            "account:anthropic:default has no profile",
+        ),
+    ];
+    for (name, edit, why) in cases {
+        let a = Armed::new(name, "");
+        edit(&a);
+        a.run("ok", 1);
+        assert_eq!(a.on_credits(), [false], "{name}: {}", a.f.log());
+        let billing = &a.ends()[0].0;
+        assert_eq!(billing["payer"], "subscription-login", "{name}: {billing}");
+        let reason = billing["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.starts_with(&format!(
+                "no credits launch is activated for this seat: {why}"
+            )),
+            "{name}: {billing}"
+        );
+        assert!(a.f.notes().is_empty(), "{name}");
+    }
+}
+
+/// A turn whose payer the record does not show is not launched on
+/// credits: the start beat is refused, so the login takes the turn.
+#[test]
+fn a_credits_turn_whose_start_beat_is_refused_is_a_login_turn() {
+    let a = Armed::new("unrecorded", "");
+    let refusing = WORLD_API_STUB.replace(
+        "  'PATCH /api/jobs/'*'/metadata')\n",
+        "  'PATCH /api/jobs/'*'/metadata')\n    grep -q '\"phase\": \"start\"' \"$3\" && exit 1\n",
+    );
+    assert_ne!(refusing, WORLD_API_STUB);
+    write_exec(&a.f.stubs.join("boss-api"), &refusing);
+    a.run("ok", 1);
+    assert_eq!(a.on_credits(), [false], "{}", a.f.log());
+    let beats = a.f.heartbeats();
+    assert_eq!(beats.len(), 1, "{beats:?}");
+    let billing = &beats[0]["factory_turn"]["billing"];
+    assert_eq!(billing["payer"], "subscription-login", "{billing}");
+    assert_eq!(
+        billing["reason"], "the start beat that names the payer was not written",
+        "{billing}"
+    );
+}
+
+/// A source ahead of the login is ahead of a profile too, so an armed
+/// seat still holds, and makes no profile while it does.
+#[test]
+fn an_armed_seat_beside_another_sign_in_launches_nothing() {
+    let a = Armed::new("ahead", "");
+    let home = a.f.root.join("home/.claude");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), r#"{"apiKeyHelper":"x"}"#).unwrap();
+    a.run("ok", 1);
+    assert!(a.f.turns().is_empty(), "{:?}", a.f.turns());
+    let billing = a.f.heartbeats()[0]["factory_turn"]["billing"].clone();
+    assert_eq!(billing["payer"], serde_json::Value::Null, "{billing}");
+    assert!(
+        !billing["reason"].as_str().unwrap().contains(": "),
+        "the launch is not tried at all: {billing}"
+    );
+}
+
+/// The seat lost on 2026-12-18 and again on 2026-12-24: a refused credit
+/// balance sends the next turn to the login after the ordinary pause,
+/// with no note, no alarm and no rung, and the record says so on every
+/// turn until the balance has been read again.
+#[test]
+fn a_low_credit_balance_returns_the_seat_to_its_login_and_is_no_failed_turn() {
+    let a = Armed::new(
+        "broke",
+        r#"if [ "$n" = 2 ]; then
+  sed -i 's/2026-11-29T17:20:00Z/2026-11-30T03:00:00Z/' "$STUB_POOLS"
+fi"#,
+    );
+    let out = a.run("broke cap ok", 3);
+    // The cap that follows is the FIRST failure of the ladder.
+    assert_eq!(a.f.sleeps(), ["sleep 60", "sleep 120"], "{out}");
+    assert_eq!(a.on_credits(), [true, false, true], "{}", a.f.log());
+    let ends = a.ends();
+    assert_eq!(ends[0].0["payer"], "api-credits");
+    assert_eq!(ends[0].1, "credits-exhausted");
+    assert_eq!(ends[1].0["payer"], "subscription-login");
+    assert_eq!(
+        ends[1].0["reason"],
+        "a credits turn ended (credit balance too low) and the balance of \
+         credits:anthropic:claude-b has not been read since"
+    );
+    assert_eq!(ends[2].0["payer"], "api-credits");
+    let end = &a.f.heartbeats()[1];
+    assert_eq!(end["factory_turn"]["reason"], "credit balance too low");
+    assert!(end.get("last_active_at").is_none(), "{end}");
+    let notes = a.f.notes();
+    assert_eq!(notes.len(), 1, "only the cap is noted: {notes:?}");
+    let alarms = a.f.lines("boss-api GET /api/workflows/factory-seat-alarm");
+    assert_eq!(alarms.len(), 1, "only the cap is judged: {}", a.f.log());
+}
+
+/// Any other failure of a credits turn is a failed turn as before, and
+/// the next one is still the login's.
+#[test]
+fn any_failed_credits_turn_is_followed_by_one_on_the_login() {
+    let a = Armed::new("failed", "");
+    let out = a.run("cap ok ok", 3);
+    assert_eq!(a.f.sleeps(), ["sleep 120", "sleep 60"], "{out}");
+    assert_eq!(a.on_credits(), [true, false, false], "{}", a.f.log());
+    let ends = a.ends();
+    assert_eq!(ends[0].1, "failed");
+    for (billing, outcome) in &ends[1..] {
+        assert_eq!(outcome, "clean");
+        assert_eq!(
+            billing["reason"],
+            "a credits turn ended (model rate or capacity limit) and the balance of \
+             credits:anthropic:claude-b has not been read since"
+        );
+    }
+    assert_eq!(a.f.notes().len(), 1);
+}
+
+/// The same words from a turn on the login came from a sign-in this loop
+/// did not see. That is trouble, and it takes the ladder.
+#[test]
+fn a_low_credit_balance_on_a_login_turn_is_still_a_failed_turn() {
+    let a = Armed::new("broke-login", "");
+    let on_login = std::fs::read_to_string(&a.seats)
+        .unwrap()
+        .replace(" credits\n", " login\n");
+    std::fs::write(&a.seats, on_login).unwrap();
+    a.run("broke ok", 2);
+    assert_eq!(a.f.sleeps(), ["sleep 120"]);
+    assert_eq!(a.on_credits(), [false, false]);
+    assert_eq!(a.ends()[0].1, "failed");
+    assert_eq!(a.f.notes().len(), 1);
+}
+
+/// NOT REACHABLE TODAY, by two locks that each hold alone. (1) Published
+/// rows omit billing and the loop defaults to `login`. (2) No manifest gives a pod a token for the provider,
+/// at the shipped profile's path or anywhere, so a seat that asks for
+/// credits is still the login's (NOT_ACTIVATED, above). The car that
+/// activates credits changes this test, and that is its review.
+#[test]
+fn a_published_seat_defaults_to_login() {
+    let fixture = include_str!("fixtures/factory-seat-table.txt");
+    let published = fixture.replace(" - login\n", " -\n");
+    let rows: Vec<&str> = published
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.split_whitespace().nth(1) == Some("claude"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in rows {
+        assert_eq!(row.split_whitespace().nth(7), None, "{row}");
+    }
+    let mut a = Armed::new("default-login-seat", "");
+    a.seat = "claude-b-factory".into();
+    std::fs::write(&a.seats, published).unwrap();
+    a.run("ok", 1);
+    assert_eq!(a.on_credits(), [false], "{}", a.f.log());
+
+    let dir = repo_root().join("infra/dev/anthropic-profiles");
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    // agent-claude's credits stay paused until they are read after
+    // 2027-01-18, so its account has no profile to launch with.
+    assert_eq!(names, ["claude-b.json"]);
+    let profile: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(&names[0])).unwrap()).unwrap();
+    let path = profile["authentication"]["identity_token"]["path"].as_str();
+    assert_eq!(path, Some("/var/run/secrets/anthropic.com/token"));
+    let manifests = repo_root().join("infra/cluster/manifests");
+    let mut read = 0;
+    for entry in std::fs::read_dir(manifests).unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_none_or(|e| e != "yaml") {
+            continue;
+        }
+        read += 1;
+        let text = std::fs::read_to_string(&file).unwrap();
+        for grant in [
+            "secrets/anthropic.com",
+            "audience: https://api.anthropic.com",
+        ] {
+            assert!(!text.contains(grant), "{} holds {grant}", file.display());
+        }
+    }
+    assert!(read > 10, "the manifests were read: {read}");
 }
 
 #[test]
@@ -2339,6 +3419,71 @@ fn an_unknown_seat_is_refused() {
     let (rc, out) = f.run_seat(&["nobody"], "ok", 1, &[]);
     assert_eq!(rc, 64, "{out}");
     assert!(out.contains("no seat 'nobody'"), "{out}");
+    assert!(f.turns().is_empty(), "{}", f.log());
+}
+
+#[test]
+fn an_unbound_pod_template_refuses_before_reading_the_publication() {
+    let f = Fixture::new("unbound-published-template");
+    write_exec(
+        &f.stubs.join("boss"),
+        r#"#!/usr/bin/env bash
+echo "unexpected seat read" >> "$STUB_LOG"
+echo 'no-seat-chosen codex sample-agent infra/dev/factory-drain.md 60 - -'
+"#,
+    );
+    let (rc, out) = f.run_seat(&["no-seat-chosen"], "ok", 1, &[("FACTORY_SEATS", "")]);
+    assert_eq!(rc, 64, "{out}");
+    assert!(
+        out.contains("no seat was bound to the pod template"),
+        "{out}"
+    );
+    assert!(!f.log().contains("unexpected seat read"), "{}", f.log());
+    assert!(f.turns().is_empty(), "{}", f.log());
+}
+
+#[test]
+fn the_loop_waits_for_the_published_rev_and_checks_its_launch_revision() {
+    let f = Fixture::new("published-revision");
+    write_exec(
+        &f.stubs.join("boss"),
+        r#"#!/usr/bin/env bash
+if [ "$*" != "factory seats" ]; then exit 1; fi
+echo "read factory seats" >> "$STUB_LOG"
+if [ ! -e "$STUB_LOG.unread" ]; then
+  echo unread > "$STUB_LOG.unread"
+  echo 'sample codex other-agent infra/dev/factory-drain.md 60 - -'
+  exit 1
+fi
+echo '# Factory seat revision 2'
+echo 'sample codex sample-agent infra/dev/factory-drain.md 60 - -'
+"#,
+    );
+    let (rc, out) = f.run(
+        "ok",
+        1,
+        &[
+            ("FACTORY_SEATS", ""),
+            ("BOSS_ACTOR", "sample-agent"),
+            ("BOSS_FACTORY_LAUNCH", "sample|# Factory seat revision 1"),
+        ],
+    );
+    assert_eq!(rc, 64, "{out}");
+    assert!(out.contains("factory seats: read failed"), "{out}");
+    assert!(out.contains("changed after the launch check"), "{out}");
+    assert_eq!(f.lines("read factory seats").len(), 2);
+    assert!(f.turns().is_empty(), "{}", f.log());
+    let log = std::fs::read_to_string(f.loop_log()).unwrap_or_default();
+    assert!(log.contains("changed after the launch check"), "{log}");
+
+    let (rc, out) = f.run(
+        "ok",
+        1,
+        &[("FACTORY_SEATS", ""), ("BOSS_ACTOR", "other-agent")],
+    );
+    assert_eq!(rc, 64, "{out}");
+    let log = std::fs::read_to_string(f.loop_log()).unwrap_or_default();
+    assert!(log.contains("differs from the launching session"), "{log}");
     assert!(f.turns().is_empty(), "{}", f.log());
 }
 
@@ -3482,15 +4627,15 @@ fn a_pull_the_loop_does_not_define_is_refused() {
     assert!(f.pulls().is_empty() && f.turns().is_empty(), "{}", f.log());
 }
 
-/// Every seat declares its pull, and none pulls yet: turning one on
+/// The manual-mode fixture declares its pull for each seat. Turning one on
 /// changes who claims work unattended (trust boundary, mutating-verb),
 /// so it is a reviewed car that edits the row AND this test. The message
 /// names what that car accepts with it (review 2d18db68, backlog
 /// a569e6b2): N1 and N6 below, and N12, the visibility assumption the
 /// loop's header states.
 #[test]
-fn every_seat_declares_its_pull_and_none_pulls_until_a_reviewed_car_turns_it_on() {
-    let seats = std::fs::read_to_string(repo_root().join("infra/dev/seats.tsv")).expect("seats");
+fn the_manual_seat_fixture_declares_its_pull() {
+    let seats = include_str!("fixtures/factory-seat-table.txt");
     let rows: Vec<Vec<&str>> = seats
         .lines()
         .map(str::trim)
@@ -3499,11 +4644,19 @@ fn every_seat_declares_its_pull_and_none_pulls_until_a_reviewed_car_turns_it_on(
         .collect();
     assert!(!rows.is_empty());
     for r in rows {
+        let claude = r[1] == "claude";
         assert_eq!(
             r.len(),
-            7,
-            "a seat row has seven columns, the last its pull: {r:?}"
+            if claude { 8 } else { 7 },
+            "each seat has seven columns and Claude seats declare billing in the eighth: {r:?}"
         );
+        if claude {
+            assert_eq!(
+                r[7], "login",
+                "{} ships with the existing login request",
+                r[0]
+            );
+        }
         assert_eq!(
             r[6], "-",
             "seat {} pulls before its activation was reviewed; the car that turns it on accepts, \
@@ -3514,4 +4667,113 @@ fn every_seat_declares_its_pull_and_none_pulls_until_a_reviewed_car_turns_it_on(
             r[0]
         );
     }
+}
+
+/// The account's week rides both beats of a turn, read once before it
+/// (backlog fb2592ae): by the claude CLI's own report, and for codex from
+/// the conversation it is about to resume, which a first turn has not got.
+#[test]
+fn a_turns_beats_say_how_much_of_the_accounts_week_is_used() {
+    let f = Fixture::new("weekly-usage");
+    let reader = f.stubs.join("weekly-usage");
+    write_exec(
+        &reader,
+        "#!/usr/bin/env bash\necho \"usage $*\" >> \"$STUB_LOG\"\n\
+         echo '{\"used_percent\":7,\"resets_at\":\"2027-01-04T00:06:01Z\",\"read_at\":\"2026-12-28T16:00:39Z\",\"source\":\"stub\"}'\n",
+    );
+    let (rc, out) = f.run("ok ok", 2, &[("FACTORY_USAGE", reader.to_str().unwrap())]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(f.lines("usage "), vec![format!("usage codex {SESSION_ID}")]);
+    let week: Vec<_> = f
+        .heartbeats()
+        .iter()
+        .map(|b| b["factory_turn"]["weekly_usage"]["used_percent"].as_f64())
+        .collect();
+    assert_eq!(
+        week,
+        [None, None, Some(7.0), Some(7.0)],
+        "start and end of two turns"
+    );
+}
+
+/// A reader whose copy is behind origin/main warns on stderr and still
+/// answers (backlog 0b36dd65). The warning reaches the log, not the reading.
+#[test]
+fn a_readers_warning_costs_no_reading() {
+    let f = Fixture::new("weekly-usage-warns");
+    let reader = f.stubs.join("weekly-usage");
+    write_exec(
+        &reader,
+        "#!/usr/bin/env bash\necho 'weekly-usage: WARNING - two commits behind' >&2\n\
+         echo '{\"used_percent\":7,\"resets_at\":\"2027-01-04T00:06:01Z\",\"read_at\":\"2026-12-28T16:00:39Z\",\"source\":\"stub\"}'\n",
+    );
+    let (rc, out) = f.run("ok ok", 2, &[("FACTORY_USAGE", reader.to_str().unwrap())]);
+    assert_eq!(rc, 0, "{out}");
+    let beats = f.heartbeats();
+    let last = &beats.last().unwrap()["factory_turn"];
+    assert_eq!(last["weekly_usage"]["used_percent"], 7, "{last}");
+    assert!(out.contains("WARNING - two commits behind"), "{out}");
+    assert!(!out.contains("weekly usage NOT read"), "{out}");
+}
+
+/// A reader that fails, or prints anything but one object, costs the turn
+/// nothing and is no reading: the beat leaves the key out, the log says why.
+#[test]
+fn an_unread_week_never_stops_a_turn_and_is_never_a_number() {
+    for (name, body) in [
+        (
+            "refuses",
+            "echo 'weekly-usage: the CLI gave no usage report' >&2; exit 1",
+        ),
+        ("prose", "echo 'seven percent'"),
+        ("a-number", "echo 7"),
+    ] {
+        let f = Fixture::new(&format!("weekly-usage-{name}"));
+        let reader = f.stubs.join("weekly-usage");
+        write_exec(&reader, &format!("#!/usr/bin/env bash\n{body}\n"));
+        let (rc, out) = f.run("ok ok", 2, &[("FACTORY_USAGE", reader.to_str().unwrap())]);
+        assert_eq!(rc, 0, "{name}: {out}");
+        assert_eq!(f.turns().len(), 2, "{name}");
+        assert!(out.contains("weekly usage NOT read"), "{name}: {out}");
+        if name == "refuses" {
+            assert!(out.contains("the CLI gave no usage report"), "{out}");
+        }
+        for beat in f.heartbeats() {
+            assert!(
+                beat["factory_turn"].get("weekly_usage").is_none(),
+                "{name}: {beat}"
+            );
+        }
+    }
+}
+
+/// A pull seat that then has nothing to do still beats, and a beat replaces
+/// the record of the turn whole: the last reading stays on it, with the time
+/// it was read. The reader ends the run the seat holds, so pass 3 is idle.
+#[test]
+fn an_idle_pass_keeps_the_last_reading_of_the_week() {
+    let f = Fixture::puller("weekly-usage-idle", "next");
+    let reader = f.stubs.join("weekly-usage");
+    write_exec(
+        &reader,
+        "#!/usr/bin/env bash\n: >\"$STUB_RUNS\"\n\
+         echo '{\"used_percent\":7,\"resets_at\":\"2027-01-04T00:06:01Z\",\"read_at\":\"2026-12-28T16:00:39Z\",\"source\":\"stub\"}'\n",
+    );
+    let (rc, out) = f.pull(
+        "brief empty",
+        3,
+        &[("FACTORY_USAGE", reader.to_str().unwrap())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    let beats = f.heartbeats();
+    let last = &beats.last().unwrap()["factory_turn"];
+    assert_eq!(
+        (f.turns().len(), &last["phase"]),
+        (2, &"pull".into()),
+        "{out}"
+    );
+    assert_eq!(
+        last["weekly_usage"]["read_at"], "2026-12-28T16:00:39Z",
+        "{last}"
+    );
 }

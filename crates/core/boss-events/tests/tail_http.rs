@@ -17,10 +17,14 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use boss_core::audit::AuditWriter;
 use boss_core::event::Event;
+use boss_events::tail_http::{KindWindow, audit_stats, recent_by_kind};
 use boss_events::{PgAuditWriter, audit_tail_router};
 use boss_testing::TestDb;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use futures::StreamExt;
+use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -140,6 +144,119 @@ async fn stats_report_the_logs_size_and_growth() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// Every window ends at the log's newest row and takes in its own first
+/// instant; the twelve busiest kinds are the busiest of the thirty days,
+/// in order; and an empty log answers zeros (backlog aad6c5db).
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_count_each_window_from_the_logs_newest_row() {
+    let db = TestDb::new().await;
+    let empty = audit_stats(&db.pool).await.unwrap();
+    assert_eq!((empty.total_rows, empty.newest_at), (0, None));
+    assert_eq!((empty.rows_last_24h, empty.rows_last_7d), (0, 0));
+    assert!(empty.per_day.is_empty() && empty.top_kinds.is_empty());
+
+    let newest = Utc.with_ymd_and_hms(2026, 3, 31, 12, 0, 0).unwrap();
+    let writer = PgAuditWriter::new(db.pool.clone());
+    let write = async |kind: String, at: DateTime<Utc>| {
+        let event = Event {
+            id: Uuid::new_v4(),
+            timestamp: at,
+            source: "jobs".into(),
+            kind,
+            payload: serde_json::json!({}),
+        };
+        writer.write(&event).await.unwrap();
+    };
+    let second = Duration::seconds(1);
+    for window in [1, 7, 30] {
+        let edge = newest - Duration::days(window);
+        write("edge".into(), edge).await;
+        write("edge".into(), edge - second).await;
+    }
+    // Thirteen kinds at the newest instant: `k00` once, `k12` 13 times.
+    for n in 0..13 {
+        for _ in 0..=n {
+            write(format!("k{n:02}"), newest).await;
+        }
+    }
+    let at_newest = 91;
+    let read = audit_stats(&db.pool).await.unwrap();
+    assert_eq!(read.total_rows, at_newest + 6);
+    assert_eq!(read.oldest_at, Some(newest - Duration::days(30) - second));
+    assert_eq!(read.newest_at, Some(newest));
+    assert_eq!(read.rows_last_24h, at_newest + 1);
+    assert_eq!(read.rows_last_7d, at_newest + 3);
+    let days: Vec<_> = read.per_day.iter().map(|d| (&*d.day, d.rows)).collect();
+    let wanted = [
+        ("2026-03-01", 1),
+        ("2026-03-24", 2),
+        ("2026-03-30", 2),
+        ("2026-03-31", at_newest),
+    ];
+    assert_eq!(days, wanted);
+    let kinds: Vec<_> = read.top_kinds.iter().map(|k| (&*k.kind, k.rows)).collect();
+    let mut wanted: Vec<_> = (0..13).map(|n| (format!("k{n:02}"), n + 1)).collect();
+    wanted.push(("edge".into(), 5));
+    wanted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    wanted.truncate(12);
+    let wanted: Vec<_> = wanted.iter().map(|(kind, rows)| (&**kind, *rows)).collect();
+    assert_eq!(kinds, wanted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_do_not_mix_the_first_insert_with_an_empty_log() {
+    let db = TestDb::new().await;
+    let timestamp = Utc.with_ymd_and_hms(2026, 3, 31, 12, 0, 0).unwrap();
+    let first_event = Event {
+        id: Uuid::new_v4(),
+        timestamp,
+        source: "jobs".into(),
+        kind: "growth.first".into(),
+        payload: serde_json::json!({}),
+    };
+
+    // Commit the first event before another read can acquire the reader's
+    // connection. The old MAX read gives it back before COUNT can run.
+    let insert_pending = Arc::new(AtomicBool::new(true));
+    let writer_pool = db.pool.clone();
+    let reader = PgPoolOptions::new()
+        .max_connections(1)
+        .after_release(move |_, _| {
+            let insert_pending = Arc::clone(&insert_pending);
+            let writer = PgAuditWriter::new(writer_pool.clone());
+            let first_event = first_event.clone();
+            Box::pin(async move {
+                if insert_pending.swap(false, Ordering::SeqCst) {
+                    writer
+                        .write(&first_event)
+                        .await
+                        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+                }
+                Ok(true)
+            })
+        })
+        .connect_lazy_with((*db.pool.connect_options()).clone());
+
+    let empty = audit_stats(&reader).await.unwrap();
+    assert_eq!(
+        (empty.total_rows, empty.oldest_at, empty.newest_at),
+        (0, None, None)
+    );
+    assert_eq!((empty.rows_last_24h, empty.rows_last_7d), (0, 0));
+    assert!(empty.per_day.is_empty() && empty.top_kinds.is_empty());
+
+    let populated = audit_stats(&reader).await.unwrap();
+    assert_eq!(populated.total_rows, 1);
+    assert_eq!(
+        (populated.oldest_at, populated.newest_at),
+        (Some(timestamp), Some(timestamp))
+    );
+    assert_eq!((populated.rows_last_24h, populated.rows_last_7d), (1, 1));
+    assert_eq!(populated.per_day[0].rows, 1);
+    assert_eq!(populated.top_kinds[0].kind, "growth.first");
+    assert_eq!(populated.top_kinds[0].rows, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -955,4 +1072,230 @@ async fn a_failed_anchor_is_a_named_frame_not_a_replay_from_row_zero() {
         None,
         "a stream with no anchor ends"
     );
+}
+
+const ESTATE: &str = "jobs.estate.observed";
+
+/// A log of `others` rows with one estate observation after every ninth,
+/// a second apart, oldest first. The observations take turns between a
+/// scope two hosts share, with one of forge's rows in ten boss-gcp's, a
+/// scope with no host at all, and `rare`, which ten of the first twenty
+/// carry and no later one. The insert skips the chain's triggers: their
+/// work is not under test and a log this long is slow through them.
+async fn seed_estate(pool: &sqlx::PgPool, others: i64) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql("ALTER TABLE audit_log DISABLE TRIGGER USER")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log \
+             (id, event_id, timestamp, source, kind, payload, created_at, prev_hash, row_hash) \
+         SELECT n, gen_random_uuid(), at, 'jobs', \
+                CASE WHEN n % 10 = 0 THEN $2 ELSE 'jobs.step.updated' END, \
+                CASE WHEN n % 10 > 0 THEN '{\"scope\": \"rare\"}'::jsonb \
+                     WHEN n <= 200 AND n % 20 = 0 THEN '{\"scope\": \"rare\"}' \
+                     WHEN n % 30 = 0 THEN jsonb_build_object('scope', 'cluster', 'n', n) \
+                     WHEN n % 100 = 0 THEN \
+                         jsonb_build_object('scope', 'host', 'nodes', '[{\"id\": \"boss-gcp\"}]'::jsonb) \
+                     ELSE jsonb_build_object('scope', 'host', 'host', 'forge') END, \
+                at, ''::bytea, ''::bytea \
+         FROM (SELECT n, timestamptz '2026-12-01 00:00Z' + n * interval '1 second' AS at \
+               FROM generate_series(1, $1) AS n) AS rows",
+    )
+    .bind(others)
+    .bind(ESTATE)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::raw_sql("ALTER TABLE audit_log ENABLE TRIGGER USER")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::raw_sql("ANALYZE audit_log")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// THE ESTATE ALARM'S SLOW READ (backlog aad6c5db): 39 of the 50 rows it
+/// asked for took a median 4.7 s, live, 2026-12-28. The page was read down
+/// the log by time until it was full, and a series younger or rarer than
+/// the page never fills it, so all 9.8 million rows were opened. Whatever
+/// the page asks, only the kind's own rows are read: no entry of the
+/// index on time is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_shorter_than_its_page_never_walks_the_log() {
+    let db = TestDb::new().await;
+    seed_estate(&db.pool, 40_000).await;
+    // One connection: a backend reports what it read of an index only
+    // when it is told to flush.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let walked = async || -> i64 {
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query_scalar(
+            "SELECT idx_tup_read FROM pg_stat_user_indexes \
+             WHERE indexrelname = 'audit_log_timestamp'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let window = |scope| KindWindow {
+        scope: Some(scope),
+        ..KindWindow::default()
+    };
+    // Past the fifth run a prepared statement may keep one plan made
+    // without its values, which is the plan production reuses.
+    for run in 0..8 {
+        let before = walked().await;
+        for (scope, limit, rows, total) in [("nonesuch", 1, 0, 0), ("rare", 10, 10, 10)] {
+            let page = recent_by_kind(&pool, ESTATE, &window(scope), limit)
+                .await
+                .unwrap();
+            assert_eq!((page.rows.len(), page.total), (rows, total), "{scope}");
+        }
+        let after = walked().await;
+        assert_eq!(after - before, 0, "run {run} walked the log by time");
+    }
+}
+
+/// Every window answers what the two statements before backlog aad6c5db
+/// answered: the same rows in the same order, and the same total.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kinds_window_answers_what_it_always_did() {
+    let db = TestDb::new().await;
+    seed_estate(&db.pool, 2_000).await;
+    let at = |s: i64| Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap() + Duration::seconds(s);
+    const HOST: &str = "COALESCE(payload->>'host', payload->'nodes'->0->>'id')";
+    let filter = format!(
+        "WHERE kind = $1 AND ($2::text IS NULL OR payload->>'scope' = $2) \
+         AND ($3::timestamptz IS NULL OR timestamp >= $3) \
+         AND ($4::timestamptz IS NULL OR timestamp < $4) \
+         AND ($5::text IS NULL OR {HOST} = $5)"
+    );
+    let mut asked = 0;
+    for scope in [
+        None,
+        Some("host"),
+        Some("cluster"),
+        Some("rare"),
+        Some("no"),
+    ] {
+        for host in [None, Some("forge"), Some("boss-gcp"), Some("no")] {
+            for (since, until) in [
+                (None, None),
+                (Some(at(200)), None),
+                (None, Some(at(1_000))),
+                (Some(at(100)), Some(at(1_000))),
+            ] {
+                for latest_per in [None, Some("host"), Some("scope"), Some("no")] {
+                    // The rows whole, and what a total counts.
+                    let (rows, counted) = match latest_per {
+                        None => ("*".to_string(), "1".to_string()),
+                        Some(key) => {
+                            let group = match key {
+                                "host" => HOST.to_string(),
+                                key => format!("payload->>'{key}'"),
+                            };
+                            (
+                                format!("DISTINCT ON ({group}) *"),
+                                format!("DISTINCT {group}"),
+                            )
+                        }
+                    };
+                    let order = rows
+                        .strip_prefix("DISTINCT ON (")
+                        .and_then(|rest| rest.strip_suffix(") *"))
+                        .map(|group| format!("ORDER BY {group}, timestamp DESC, event_id DESC"))
+                        .unwrap_or_default();
+                    // A page of none still carries the window's total.
+                    for limit in [0, 1, 3, 50, 500] {
+                        let window = KindWindow {
+                            scope,
+                            host,
+                            since,
+                            until,
+                            latest_per,
+                        };
+                        let before: Vec<Uuid> = sqlx::query_scalar(&format!(
+                            "SELECT event_id FROM (SELECT {rows} FROM audit_log {filter} {order}) \
+                             AS own ORDER BY timestamp DESC LIMIT $6"
+                        ))
+                        .bind(ESTATE)
+                        .bind(scope)
+                        .bind(since)
+                        .bind(until)
+                        .bind(host)
+                        .bind(limit)
+                        .fetch_all(&db.pool)
+                        .await
+                        .unwrap();
+                        let total: i64 = sqlx::query_scalar(&format!(
+                            "SELECT COUNT(*) FROM (SELECT {counted} FROM audit_log {filter}) AS own"
+                        ))
+                        .bind(ESTATE)
+                        .bind(scope)
+                        .bind(since)
+                        .bind(until)
+                        .bind(host)
+                        .fetch_one(&db.pool)
+                        .await
+                        .unwrap();
+                        let page = recent_by_kind(&db.pool, ESTATE, &window, limit)
+                            .await
+                            .unwrap();
+                        let ids: Vec<Uuid> = page.rows.iter().map(|row| row.event_id).collect();
+                        assert_eq!((ids, page.total), (before, total), "{window:?} {limit}");
+                        assert!(page.rows.iter().all(|row| row.kind == ESTATE));
+                        asked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(asked, 5 * 4 * 4 * 4 * 5);
+}
+
+/// Rows of one instant are ordered by event id, so a page that cuts
+/// through them, and the newest row of a group, are the same on every read.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_of_one_instant_are_ordered_by_event_id() {
+    let db = TestDb::new().await;
+    let writer = PgAuditWriter::new(db.pool.clone());
+    let timestamp = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    // Written neither rising nor falling.
+    for n in [2, 5, 1, 4, 3] {
+        writer
+            .write(&Event {
+                id: Uuid::from_u128(n),
+                timestamp,
+                source: "jobs".into(),
+                kind: ESTATE.into(),
+                payload: serde_json::json!({"scope": "host", "host": "forge"}),
+            })
+            .await
+            .unwrap();
+    }
+    for (latest_per, limit, ids, total) in
+        [(None, 3, vec![5, 4, 3], 5), (Some("host"), 3, vec![5], 1)]
+    {
+        let window = KindWindow {
+            latest_per,
+            ..KindWindow::default()
+        };
+        let page = recent_by_kind(&db.pool, ESTATE, &window, limit)
+            .await
+            .unwrap();
+        let read: Vec<u128> = page.rows.iter().map(|row| row.event_id.as_u128()).collect();
+        assert_eq!((read, page.total), (ids, total), "{latest_per:?}");
+    }
 }

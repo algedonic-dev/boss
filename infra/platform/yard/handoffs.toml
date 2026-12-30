@@ -55,6 +55,18 @@ from = "gate-run@record-verdict"
 to = "ship-a-change@review"
 why = "A green gate files the car it vouches for: the gate-run leaves its bay and the car stands on the loading dock (handlers/jobs_auto_park.rs)."
 
+# THE SAME HAND-OFF, SEEN WHILE THE HANDLER IS STILL WRITING (backlog
+# bcb56bcd). The handler files the car with `scope` ready and then
+# completes scope, build and gate one write at a time, so a reading taken
+# between those writes sees the car stand in marshalling, handed off from
+# the gate-run. Measured 2026-12-26 to 12-28: 3 cars, 5 to 8 seconds each
+# (9bd83a61, c5173906, c5bc5eda).
+[[hand_off]]
+by = "rule:auto-park-on-gate-green"
+from = "gate-run@record-verdict"
+to = "ship-a-change@scope"
+why = "A green gate files the car it vouches for, and the car stands in marshalling for the seconds the handler takes to complete its scope, build and gate steps (handlers/jobs_auto_park.rs, finish_steps)."
+
 [[hand_off]]
 by = "cadence:train-board-on-dock-depth"
 from = "ship-a-change@review"

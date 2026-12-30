@@ -582,7 +582,7 @@
   }
 </script>
 
-<div class="theme-exec yard-root">
+<div class="yard-root">
   {#if yardReading.error}
     <div class="yard-empty load-failed" data-yard-read="failed" role="status">
       Yard refresh failed — {yardReading.error}.
@@ -1615,7 +1615,6 @@
 {/if}
 
 <style>
-  .yard-root { padding: 0 32px 32px; }
   .yard-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 
   /* The alerts strip: each alert a button to its subject. */

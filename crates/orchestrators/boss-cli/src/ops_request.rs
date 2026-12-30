@@ -46,6 +46,16 @@ pub(crate) fn shipped_allowlist() -> Result<Value> {
     boss_jobs::ops_verbs::shipped_allowlist().map_err(anyhow::Error::msg)
 }
 
+pub(crate) async fn check_authored(verbs_dir: std::path::PathBuf) -> Result<()> {
+    let count = tokio::task::spawn_blocking(move || {
+        boss_jobs::ops_verbs::check_authored_allowlist(&verbs_dir)
+    })
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    println!("Checked {count} authored ops verb(s)");
+    Ok(())
+}
+
 /// The allowlist's rules applied to a call, as `ops-runner.sh` applies
 /// them ([`boss_jobs::ops_verbs::validate`]), refused in this verb's
 /// voice. The rule says what is wrong with the args; how to type them
@@ -66,7 +76,7 @@ pub(crate) fn validate(
             r.reason_with("a hash given here"),
             params.iter().map(|n| format!(" <{n}>")).collect::<String>()
         ),
-        Refusal::Rule(why) => anyhow!("boss ops: {why}"),
+        _ => anyhow!("boss ops: {r}"),
     })
 }
 

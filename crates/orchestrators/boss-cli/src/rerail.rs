@@ -1011,6 +1011,52 @@ impl boss_jobs::car_refresh::Reads for DoorReads<'_> {
     }
 }
 
+/// EVERY GATE-RUN OF ONE BRANCH, asked for by branch and read to the
+/// list's `total` (backlog 70c640ba). `finish` read the newest 100 runs
+/// of all branches until 2026-12-17, so a green with 100 newer gates
+/// ahead of it was never stamped and stood as stranded for good: after
+/// the repoint the car has left that branch, and no later `--finish`
+/// stamps it.
+///
+/// Whole or an error, never a short list read as all: `list_history`
+/// refuses a missing or moving total, a cut page and a repeated row, and
+/// a row of another branch says the server did not filter. It bounds each
+/// page and not the history, which only grows.
+///
+/// `full` rows are what a receipt is chosen from: a gate-run packet is
+/// reused by a later launch, so the newest verdict may stand on any row.
+/// Otherwise a row is kept as the id and branch a stamp needs.
+async fn gate_runs_of(door: &dyn Door, branch: &str, full: bool) -> Result<Vec<Value>> {
+    let doc = json!({ "branch": branch }).to_string();
+    let filter = percent_encoding::utf8_percent_encode(&doc, crate::job::QUERY_VALUE).to_string();
+    let fetch = |offset| {
+        let path = format!(
+            "/api/jobs?kind=gate-run&full={full}&limit={}&offset={offset}&metadata={filter}",
+            crate::train::HISTORY_PAGE
+        );
+        async move { door.send(reqwest::Method::GET, &path, None).await }
+    };
+    let runs = crate::train::list_history(fetch, |run| {
+        if full {
+            return run;
+        }
+        json!({ "id": run["id"], "metadata": { "branch": run["metadata"]["branch"] } })
+    })
+    .await
+    .with_context(|| format!("boss rerail: reading every gate-run of {branch}"))?;
+    if let Some(other) = runs
+        .iter()
+        .find(|run| run.pointer("/metadata/branch").and_then(Value::as_str) != Some(branch))
+    {
+        bail!(
+            "boss rerail: asked for the gate-runs of {branch}, the jobs list answered {} of \
+             another branch: it did not filter, so its list proves nothing",
+            field(other, "id")
+        );
+    }
+    Ok(runs)
+}
+
 /// The finishing half, standalone: the new branch exists and has a
 /// GREEN gate; transcribe its receipt and repoint the car. Split out
 /// so a conflict-interrupted rerail (human resolves, pushes, gates)
@@ -1033,14 +1079,15 @@ async fn finish(
         .ok_or_else(|| anyhow!("car has no id"))?;
     let id = &car_id[..8.min(car_id.len())];
     let head = tree.head(new_branch)?;
-    let gate_runs = crate::train::rows(
-        door.send(
-            reqwest::Method::GET,
-            "/api/jobs?kind=gate-run&limit=100&full=true",
-            None,
-        )
-        .await?,
-    )?;
+    // The branch the car moves to must show a green below, so a read that
+    // was denied (an empty list) stops here rather than reading the branch
+    // it leaves as one that was never gated.
+    let gate_runs = gate_runs_of(door, new_branch, true).await?;
+    let left = if old_branch == new_branch {
+        Vec::new()
+    } else {
+        gate_runs_of(door, old_branch, false).await?
+    };
     // Machine-copied, newest-verdict-at-the-head (81e5fee6) — every property
     // the by-hand transcription kept getting wrong, in one call.
     let (receipt, gate_run) = park::selected_receipt(&gate_runs, new_branch, &head)?;
@@ -1194,7 +1241,9 @@ async fn finish(
         .then(|| boss_jobs::car_fold::unproven_carriage_at(car, Some(&head)))
         .flatten();
     let repoint = (format!("/api/jobs/{car_id}/metadata"), regate.patch);
-    let stamps = rerail_stamps(&gate_runs, old_branch, new_branch);
+    let stamps = [&gate_runs, &left]
+        .map(|runs| rerail_stamps(runs, old_branch, new_branch))
+        .concat();
     // The re-gate a red train owed the car, paid by this green or not
     // (backlog 316f50d4): decided on the car as read here, and sent after
     // the repoint as its own write, which lands only while the car still
@@ -1803,6 +1852,10 @@ pub async fn run(
         // Never a trial arm: an arm gates the trial's frozen head.
         None,
         None,
+        // Never a measurement: this gate is the car's own.
+        None,
+        // Not asked for: this verb launches as `boss gate` always has.
+        false,
     )
     .await?;
 
@@ -2085,8 +2138,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// The jobs list over `runs`, newest first, as the server answers it:
+    /// the `metadata=` containment, `offset` and `limit` applied (a limit
+    /// never past 1000), and `total` the count before the page was cut.
+    fn gate_run_list(runs: &[Value], path: &str) -> Value {
+        let url = reqwest::Url::parse(&format!("http://jobs{path}")).expect("a list path");
+        let asked = |key: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        let number = |key: &str, unsaid: usize| {
+            asked(key).map_or(unsaid, |v| v.parse().expect("a whole number"))
+        };
+        let within: Option<Value> =
+            asked("metadata").map(|doc| serde_json::from_str(&doc).expect("a JSON document"));
+        let matching: Vec<&Value> = runs
+            .iter()
+            .filter(|run| {
+                within
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_none_or(|doc| doc.iter().all(|(k, v)| run["metadata"].get(k) == Some(v)))
+            })
+            .collect();
+        let page: Vec<&Value> = matching
+            .iter()
+            .skip(number("offset", 0))
+            .take(number("limit", 50).min(1000))
+            .copied()
+            .collect();
+        json!({ "data": page, "total": matching.len() })
+    }
+
     /// The jobs API as `finish` meets it, from fixtures: it answers the
-    /// two reads `finish` makes (the car re-read, the gate-run list) and
+    /// reads `finish` makes (the car re-read, the gate-run list, a run) and
     /// RECORDS every call, whatever its method. A write is answered and
     /// recorded, never applied — the record of what was sent is the
     /// evidence, so nothing here can make a write look like a read.
@@ -2134,9 +2220,13 @@ pub(crate) mod tests {
             if path == format!("/api/jobs/{car_id}") {
                 Ok(Some(self.car.clone()))
             } else if path.starts_with("/api/jobs?kind=gate-run") {
-                Ok(Some(
-                    json!({ "data": self.gate_runs, "total": self.gate_runs.len() }),
-                ))
+                Ok(Some(gate_run_list(&self.gate_runs, path)))
+            } else if let Some(run) = self
+                .gate_runs
+                .iter()
+                .find(|r| path.strip_prefix("/api/jobs/") == r["id"].as_str())
+            {
+                Ok(Some(run.clone()))
             } else {
                 bail!("the fixture has no answer for GET {path}")
             }
@@ -2847,12 +2937,22 @@ pub(crate) mod tests {
                 Vec::<String>::new(),
                 "a dry {old} -> {new} finish wrote"
             );
+            // The new branch's gate-runs, then the old one's when the car
+            // leaves it, each asked for by branch.
+            let mut reads = vec![format!("/api/jobs/{car}")];
+            let mut branches = vec![new, old];
+            branches.dedup();
+            reads.extend(branches.iter().map(|b| {
+                format!(
+                    "/api/jobs?kind=gate-run&full={}&limit=16&offset=0\
+                     &metadata=%7B%22branch%22%3A%22{}%22%7D",
+                    *b == new,
+                    b.replace('/', "%2F")
+                )
+            }));
             assert_eq!(
-                dry.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>(),
-                [
-                    format!("/api/jobs/{car}").as_str(),
-                    "/api/jobs?kind=gate-run&limit=100&full=true"
-                ],
+                dry.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+                reads,
                 "a dry finish still reads what it would write from"
             );
         }
@@ -2862,8 +2962,8 @@ pub(crate) mod tests {
             [
                 format!("PATCH /api/jobs/{car}/steps/step-review/metadata"),
                 format!("PATCH /api/jobs/{car}/metadata"),
-                "PATCH /api/jobs/g-old/metadata".to_string(),
                 "PATCH /api/jobs/g-new/metadata".to_string(),
+                "PATCH /api/jobs/g-old/metadata".to_string(),
             ]
         );
         assert_eq!(
@@ -2874,6 +2974,213 @@ pub(crate) mod tests {
             ],
             "a refresh in place holds and repoints, and stamps nothing"
         );
+    }
+
+    /// A car leaving `fix/x` for `fix/x-rerail`, over `runs`.
+    fn leaving(runs: Vec<Value>) -> (Recording, Fixed) {
+        let door = Recording::new(
+            json!({
+                "id": "bb81467a-b213-4b23-92d6-4b90da170826",
+                "kind": "ship-a-change", "status": "open",
+                "metadata": {"branch": "fix/x", "proof_probe": "echo ok", "proof_expect": "ok"},
+                "steps": [{ "id": "step-review", "spec_slug": "review",
+                            "title": "Open for review", "status": "ready", "metadata": {} }],
+            }),
+            runs,
+        );
+        let tree = Fixed {
+            head: RERAILED.to_string(),
+            judged: crate::mutating_verb::Judgement::Clear,
+        };
+        (door, tree)
+    }
+
+    const RERAILED: &str = "845c5896f5b4aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn green_run(id: String, branch: &str) -> Value {
+        let receipt = json!({ "head": RERAILED, "mode": "auto" }).to_string();
+        json!({ "id": id, "metadata": { "branch": branch },
+                "steps": [{ "metadata": { "verdict": "green", "receipt": receipt } }] })
+    }
+
+    /// EVERY GREEN OF THE BRANCH IT LEFT IS STAMPED, HOWEVER MANY GATES
+    /// RAN SINCE (backlog 70c640ba). `--finish` read the newest 100
+    /// gate-runs of every branch, so f9f71a00, 269th on the list when its
+    /// car was re-railed (2026-12-14), got no stamp and read as a stranded
+    /// green for good. Here 150 gates of other branches stand ahead of the
+    /// old branch's 130, which are themselves more than one page.
+    #[tokio::test]
+    async fn a_finish_stamps_every_gate_run_of_the_branch_it_left_past_row_100() {
+        let mut runs = vec![green_run("new-0".into(), "fix/x-rerail")];
+        runs.extend((0..150).map(|i| green_run(format!("other-{i}"), "feat/other")));
+        runs.extend((0..130).map(|i| green_run(format!("old-{i}"), "fix/x")));
+        let (door, tree) = leaving(runs);
+        finish(
+            &door,
+            &tree,
+            &door.car.clone(),
+            "fix/x",
+            "fix/x-rerail",
+            false,
+        )
+        .await
+        .expect("the finish lands");
+        let bodies = door.bodies.into_inner().unwrap();
+        let stamped = |key: &str, to: &str| -> Vec<String> {
+            bodies
+                .iter()
+                .filter(|(_, b)| b == &json!({ key: to }))
+                .map(|(p, _)| p.clone())
+                .collect()
+        };
+        let path = |id: String| format!("/api/jobs/{id}/metadata");
+        assert_eq!(
+            stamped("rerailed_to", "fix/x-rerail"),
+            (0..130)
+                .map(|i| path(format!("old-{i}")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(stamped("rerailed_from", "fix/x"), [path("new-0".into())]);
+        assert!(
+            !bodies.iter().any(|(p, _)| p.contains("other-")),
+            "another branch's gate-run is not this rerail's to stamp"
+        );
+    }
+
+    /// A LONG HISTORY IS READ, NOT REFUSED (review ed721157 F1). 153 runs
+    /// of the live gate 9d1b8b07's 109,881 bytes pass the 16 MiB a census
+    /// may hold in all. The history only grows, so a bound on the whole of
+    /// it would refuse every later `--finish` too: on the branch a car
+    /// stays on, whose newest gate is green, and on the one it leaves.
+    #[tokio::test]
+    async fn a_finish_reads_a_branch_history_no_single_census_could_hold() {
+        let long = |branch: &str| -> Vec<Value> {
+            (0..153)
+                .map(|i| {
+                    let mut run = green_run(format!("long-{i}"), branch);
+                    run["metadata"]["evidence"] = json!("x".repeat(109_881));
+                    run
+                })
+                .collect()
+        };
+        let mut left = vec![green_run("new-0".into(), "fix/x-rerail")];
+        left.extend(long("fix/x"));
+        let mut refused = Vec::new();
+        for (runs, to, stamps) in [(long("fix/x"), "fix/x", 0), (left, "fix/x-rerail", 154)] {
+            let (door, tree) = leaving(runs);
+            let car = door.car.clone();
+            if let Err(why) = finish(&door, &tree, &car, "fix/x", to, false).await {
+                refused.push(format!("to {to}: {why:#}"));
+                continue;
+            }
+            let bodies = door.bodies.into_inner().unwrap();
+            let stamped = bodies
+                .iter()
+                .filter(|(_, b)| b.get("rerailed_to").or(b.get("rerailed_from")).is_some())
+                .count();
+            assert_eq!(stamped, stamps, "to {to}");
+        }
+        assert_eq!(refused, Vec::<String>::new());
+    }
+
+    /// A [`Recording`] whose gate-run lists of the branch left are bent by
+    /// `bend`; the list of the branch it moves to is answered whole.
+    struct Bent {
+        inner: Recording,
+        bend: fn(&[Value], Value) -> Value,
+    }
+
+    #[async_trait::async_trait]
+    impl Door for Bent {
+        async fn send(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> Result<Option<Value>> {
+            let answer = self.inner.send(method, path, body).await?;
+            if path.starts_with("/api/jobs?kind=gate-run") && !path.contains("rerail") {
+                return Ok(answer.map(|a| (self.bend)(&self.inner.gate_runs, a)));
+            }
+            Ok(answer)
+        }
+
+        async fn send_expecting(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            body: Option<Value>,
+            _expect: &serde_json::Map<String, Value>,
+        ) -> Result<Option<Value>> {
+            self.send(method, path, body).await
+        }
+    }
+
+    /// A LIST THAT IS NOT THE WHOLE OF THE BRANCH STOPS THE FINISH BEFORE
+    /// ITS FIRST WRITE, and the refusal names the branch (backlog
+    /// 70c640ba). Read as all, it would leave a green unstamped in
+    /// silence, and no later `--finish` would stamp it: the car has left
+    /// the branch by then.
+    #[tokio::test]
+    async fn a_finish_refuses_a_gate_run_list_it_cannot_read_as_the_whole_branch() {
+        type Bend = fn(&[Value], Value) -> Value;
+        let cases: [(&str, Bend, &str); 5] = [
+            (
+                "one page past the bytes a page may hold",
+                |_, mut a| {
+                    a["data"][0]["metadata"]["evidence"] =
+                        json!("x".repeat(crate::train::MAX_INVENTORY_BYTES));
+                    a
+                },
+                "byte bound",
+            ),
+            (
+                "the server ignored the branch filter",
+                |all, _| json!({ "data": all, "total": all.len() }),
+                "did not filter",
+            ),
+            (
+                "a page came back short of its total",
+                |_, mut a| {
+                    a["data"].as_array_mut().unwrap().pop();
+                    a
+                },
+                "truncated",
+            ),
+            (
+                "no total to compare the rows with",
+                |_, a| json!({ "data": a["data"] }),
+                "total",
+            ),
+            (
+                "a run listed twice in place of another",
+                |_, mut a| {
+                    a["data"][1] = a["data"][0].clone();
+                    a
+                },
+                "repeated",
+            ),
+        ];
+        for (case, bend, says) in cases {
+            let (inner, tree) = leaving(vec![
+                green_run("new-0".into(), "fix/x-rerail"),
+                green_run("other-0".into(), "feat/other"),
+                green_run("old-0".into(), "fix/x"),
+                green_run("old-1".into(), "fix/x"),
+            ]);
+            let door = Bent { inner, bend };
+            let car = door.inner.car.clone();
+            let refused = finish(&door, &tree, &car, "fix/x", "fix/x-rerail", false).await;
+            let said = format!("{:#}", refused.expect_err(case));
+            assert!(
+                said.contains("fix/x") && said.contains(says),
+                "{case}: {said}"
+            );
+            assert!(
+                door.inner.bodies.into_inner().unwrap().is_empty(),
+                "{case}: nothing is written"
+            );
+        }
     }
 
     /// `--finish` PAYS THE RE-GATE A RED TRAIN OWED (backlog 316f50d4).
@@ -3198,9 +3505,7 @@ pub(crate) mod tests {
                         .call(reqwest::Method::PATCH, step_path, Some(write.clone()))
                         .await?;
                 }
-                return Ok(Some(
-                    json!({ "data": self.gate_runs, "total": self.gate_runs.len() }),
-                ));
+                return Ok(Some(gate_run_list(&self.gate_runs, path)));
             }
             self.wire.call(method, path, body).await
         }

@@ -3,6 +3,8 @@
 //! Two groups of endpoints:
 //!   - hot path: POST /check
 //!   - admin: list/upsert/deactivate rules + user-overrides
+//!   - POST /changes: the one write a signed `change-a-privilege` packet
+//!     allows, judged on what its signer holds (`crate::signed_change`)
 //!
 //! `check-batch` and `my-scope` were deleted with no caller left in the
 //! tree (backlog 5a914364 S2).
@@ -28,7 +30,8 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 
 use boss_policy_client::engine::PolicyEngine;
-use boss_policy_client::port::{PolicyError, PolicyRepository};
+use boss_policy_client::port::{JudgedWrite, PolicyError, PolicyRepository, RestsOn, Written};
+use boss_policy_client::privilege_change::{After, Before, Change, Op, WRITER};
 use boss_policy_client::types::{
     Action, PolicyRule, Resource, Scope, User, UserOverride, refuse_ambiguous_role, rule_id,
 };
@@ -40,6 +43,7 @@ use crate::coverage::CoverageSources;
 use crate::guard::{self, Dark, PolicyWrite, Refusal, Standing};
 use crate::refusals::{Announcer, Attempt};
 use crate::service_read;
+use crate::signed_change::{self, Ticket};
 use boss_policy_client::coverage;
 
 pub struct PolicyApiState<R: PolicyRepository> {
@@ -80,6 +84,7 @@ pub fn router<R: PolicyRepository + 'static>(state: PolicyApiState<R>) -> Router
             "/api/policy/user-overrides/{user_id}",
             get(list_user_overrides::<R>).delete(deactivate_user_override::<R>),
         )
+        .route("/api/policy/changes", post(apply_change::<R>))
         .with_state(shared)
 }
 
@@ -552,7 +557,7 @@ async fn post_rule<R: PolicyRepository + 'static>(
     Json(body): Json<UpsertRuleBody>,
 ) -> Response {
     let attempt = Attempt::on_rule("POST /api/policy/rules", &user, &body.rule.id);
-    let answered = write_rule(&state, &user, body.rule).await;
+    let answered = write_rule(&state, &user, body.rule, None).await;
     loud(refusals, attempt, answered).await
 }
 
@@ -576,7 +581,7 @@ async fn put_rule<R: PolicyRepository + 'static>(
             .into_response();
     }
     let attempt = Attempt::on_rule("PUT /api/policy/rules/{id}", &user, &id);
-    let answered = write_rule(&state, &user, body.rule).await;
+    let answered = write_rule(&state, &user, body.rule, None).await;
     loud(refusals, attempt, answered).await
 }
 
@@ -606,6 +611,7 @@ async fn write_rule<R: PolicyRepository + 'static>(
     state: &PolicyApiState<R>,
     user: &User,
     rule: PolicyRule,
+    packet: Option<&ForPacket<'_>>,
 ) -> Response {
     // The engine finds a rule ONLY by `role:resource:action`, and the
     // adapter's conflict key is the id, so an id the body chooses is a
@@ -665,6 +671,7 @@ async fn write_rule<R: PolicyRepository + 'static>(
     };
     let taken = OnceLock::new();
     let judge = |existing: Option<&PolicyRule>| {
+        still_rule(packet, existing)?;
         authority::judge_rule(&held, existing, &rule)?;
         standing.as_ref().map_or(Ok(()), |s| {
             guarded(
@@ -676,7 +683,7 @@ async fn write_rule<R: PolicyRepository + 'static>(
             )
         })
     };
-    let written = state.repo.upsert_rule_judged(&rule, &user.id, &judge).await;
+    let written = write(state, &user.id, packet, JudgedWrite::Rule(&rule, &judge)).await;
     answer(
         written,
         &taken,
@@ -691,16 +698,17 @@ async fn deactivate_rule<R: PolicyRepository + 'static>(
     Path(id): Path<String>,
 ) -> Response {
     let attempt = Attempt::on_rule("DELETE /api/policy/rules/{id}", &user, &id);
-    let answered = retire_rule(Arc::clone(&state), user, id).await;
+    let answered = retire_rule(&state, user, id, None).await;
     loud(refusals, attempt, answered).await
 }
 
 async fn retire_rule<R: PolicyRepository + 'static>(
-    state: Arc<PolicyApiState<R>>,
+    state: &PolicyApiState<R>,
     user: User,
     id: String,
+    packet: Option<&ForPacket<'_>>,
 ) -> Response {
-    if let Err(refused) = authorize(&state, &user, controls::DELETE_POLICY_RULE).await {
+    if let Err(refused) = authorize(state, &user, controls::DELETE_POLICY_RULE).await {
         return refused;
     }
     // A retirement leaves the row under this id inactive, whatever else
@@ -725,12 +733,13 @@ async fn retire_rule<R: PolicyRepository + 'static>(
     // The retirement is a judged write now (car 3 of design 1c4e42e1):
     // retiring the one grant a control rests on is the lockout the
     // triage of backlog 47aed706 found no judge looking at.
-    let standing = match read_standing(&state).await {
+    let standing = match read_standing(state).await {
         Ok(s) => s,
         Err(refused) => return refused,
     };
     let taken = OnceLock::new();
     let judge = |existing: Option<&PolicyRule>| {
+        still_rule(packet, existing)?;
         let Some(row) = existing else {
             return Ok(());
         };
@@ -746,10 +755,8 @@ async fn retire_rule<R: PolicyRepository + 'static>(
             }),
         )
     };
-    let written = state
-        .repo
-        .deactivate_rule_judged(&id, &user.id, &judge)
-        .await;
+    let retired = JudgedWrite::RetireRule(&id, &judge);
+    let written = write(state, &user.id, packet, retired).await;
     answer(written, &taken, StatusCode::NO_CONTENT.into_response())
 }
 
@@ -855,16 +862,17 @@ async fn upsert_user_override<R: PolicyRepository + 'static>(
         body.ov.resource.as_str()
     );
     let attempt = Attempt::on_override("POST /api/policy/user-overrides", &user, &about);
-    let answered = write_override(Arc::clone(&state), user, body).await;
+    let answered = write_override(&state, user, body.ov, None).await;
     loud(refusals, attempt, answered).await
 }
 
 async fn write_override<R: PolicyRepository + 'static>(
-    state: Arc<PolicyApiState<R>>,
+    state: &PolicyApiState<R>,
     user: User,
-    body: UpsertOverrideBody,
+    ov: UserOverride,
+    packet: Option<&ForPacket<'_>>,
 ) -> Response {
-    let held = match holdings(&state, &user, body.ov.action, &body.ov.resource).await {
+    let held = match holdings(state, &user, ov.action, &ov.resource).await {
         Ok(held) => held,
         Err(refused) => return refused,
     };
@@ -875,7 +883,7 @@ async fn write_override<R: PolicyRepository + 'static>(
     // `read workflow` made every guarded write unjudgeable, its own
     // repair included (review 782257de, B1) — is refused, whatever its
     // scope: that identity's reads come from its role, never an override.
-    if guard::is_the_guards_reader(&body.ov) {
+    if guard::is_the_guards_reader(&ov) {
         return (
             StatusCode::CONFLICT,
             format!(
@@ -883,7 +891,7 @@ async fn write_override<R: PolicyRepository + 'static>(
                  coverage read read the roster, the passkeys and the workflows as, and an \
                  override there can blind the guard to every policy write (design 1c4e42e1); \
                  its reads come from its role",
-                body.ov.user_id
+                ov.user_id
             ),
         )
             .into_response();
@@ -893,7 +901,7 @@ async fn write_override<R: PolicyRepository + 'static>(
     // `enforce` refuses that service's checks and every door it serves
     // answers 503 for everyone. The lockout guard below does not see it —
     // no real person loses a control — so the door refuses it here.
-    if guard::narrows_a_services_policy_read(&body.ov) {
+    if guard::narrows_a_services_policy_read(&ov) {
         return (
             StatusCode::CONFLICT,
             format!(
@@ -902,36 +910,36 @@ async fn write_override<R: PolicyRepository + 'static>(
                  the policy check mode `enforce` refuses them all and every door of the service \
                  answers 503 for everyone (review 4bbb0f93, F1; design b08725c2 row D). Its \
                  reads come from its role; to stop a service, stop the service",
-                body.ov.user_id
+                ov.user_id
             ),
         )
             .into_response();
     }
-    let standing = match read_standing(&state).await {
+    let standing = match read_standing(state).await {
         Ok(s) => s,
         Err(refused) => return refused,
     };
-    let now = boss_policy_client::engine::expiry_now();
     let taken = OnceLock::new();
     let judge = |existing: Option<&UserOverride>| {
-        authority::judge_override(&held, existing, Some(&body.ov), now)?;
+        let now = boss_policy_client::engine::expiry_now();
+        still_override(packet, existing, now)?;
+        still_lasts(packet, &ov, now)?;
+        authority::judge_override(&held, existing, Some(&ov), now)?;
         guarded(
             &taken,
             standing.judge_write(PolicyWrite::Override {
                 existing,
-                written: Some(&body.ov),
+                written: Some(&ov),
                 now,
             }),
         )
     };
-    let written = state
-        .repo
-        .upsert_user_override_judged(&body.ov, &user.id, &judge)
-        .await;
+    let asked = JudgedWrite::Override(&ov, &judge);
+    let written = write(state, &user.id, packet, asked).await;
     answer(
         written,
         &taken,
-        (StatusCode::CREATED, Json(body.ov.clone())).into_response(),
+        (StatusCode::CREATED, Json(ov.clone())).into_response(),
     )
 }
 
@@ -942,14 +950,15 @@ async fn deactivate_user_override<R: PolicyRepository + 'static>(
     Path(id): Path<String>,
 ) -> Response {
     let attempt = Attempt::on_override("DELETE /api/policy/user-overrides/{id}", &user, &id);
-    let answered = retire_override(Arc::clone(&state), user, id).await;
+    let answered = retire_override(&state, user, id, None).await;
     loud(refusals, attempt, answered).await
 }
 
 async fn retire_override<R: PolicyRepository + 'static>(
-    state: Arc<PolicyApiState<R>>,
+    state: &PolicyApiState<R>,
     user: User,
     id: String,
+    packet: Option<&ForPacket<'_>>,
 ) -> Response {
     if let Err(refused) = authority::refuse_anonymous_caller(&user.id, &user.role) {
         return forbidden(refused);
@@ -963,7 +972,7 @@ async fn retire_override<R: PolicyRepository + 'static>(
         Ok(None) => return err_response(PolicyError::NotFound(id)),
         Err(e) => return err_response(e),
     };
-    let held = match holdings(&state, &user, about.action, &about.resource).await {
+    let held = match holdings(state, &user, about.action, &about.resource).await {
         Ok(held) => held,
         Err(refused) => return refused,
     };
@@ -977,14 +986,15 @@ async fn retire_override<R: PolicyRepository + 'static>(
     let standing = if about.scope == Scope::None {
         None
     } else {
-        match guard_standing(&state, &held).await {
+        match guard_standing(state, &held).await {
             Ok(s) => Some(s),
             Err(refused) => return refused,
         }
     };
-    let now = boss_policy_client::engine::expiry_now();
     let taken = OnceLock::new();
     let judge = |existing: Option<&UserOverride>| {
+        let now = boss_policy_client::engine::expiry_now();
+        still_override(packet, existing, now)?;
         authority::judge_override(&held, existing, None, now)?;
         if guard::retires_a_deny(existing, None) {
             return Ok(());
@@ -1002,11 +1012,351 @@ async fn retire_override<R: PolicyRepository + 'static>(
         };
         guarded(&taken, verdict)
     };
-    let written = state
-        .repo
-        .deactivate_user_override_judged(&id, &user.id, &judge)
-        .await;
+    let retired = JudgedWrite::RetireOverride(&id, &judge);
+    let written = write(state, &user.id, packet, retired).await;
     answer(written, &taken, StatusCode::NO_CONTENT.into_response())
+}
+
+// ----- the write a signed packet allows (design 71f1113a, 844aa03d) ----------
+
+/// The packet a write is made for, and what the write found.
+struct ForPacket<'a> {
+    packet: &'a str,
+    signed: &'a Before,
+    /// The other rows the signed words rest on.
+    rests_on: Vec<RestsOn>,
+    /// Set when the live row was not the one that was signed, or the
+    /// signed override has ended.
+    stopped: OnceLock<String>,
+    written: OnceLock<Written>,
+}
+
+impl ForPacket<'_> {
+    fn moved(&self, live: &str) -> String {
+        self.stopped(format!(
+            "the row packet {} was signed over has changed: it is now {live}; nothing was \
+             written, and a change to the row as it stands needs a packet of its own",
+            self.packet
+        ))
+    }
+
+    /// Why the change can no longer be made: the door's 409.
+    fn stopped(&self, why: String) -> String {
+        let _ = self.stopped.set(why.clone());
+        why
+    }
+}
+
+/// An approval, or the wait for the row, can outlast the grant it allows.
+/// Asked like [`still_override`] by the write's own judge, at the instant
+/// that judge read once it held the row: a write can queue behind another
+/// after any earlier look (review f66108f8, F2).
+fn still_lasts(
+    packet: Option<&ForPacket<'_>>,
+    ov: &UserOverride,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    match packet {
+        Some(p) if !ov.is_active_at(now) => Err(p.stopped(format!(
+            "the override for {} would have ended before it was written, so nothing was \
+             written; it needs a packet of its own",
+            ov.user_id
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn row<T: serde::Serialize>(row: Option<&T>) -> String {
+    row.map_or_else(
+        || "no row".to_string(),
+        |r| serde_json::json!(r).to_string(),
+    )
+}
+
+/// The signer read one row; the write is made over that row or not at
+/// all. Asked by the write's own judge, so the row is locked.
+fn still_rule(packet: Option<&ForPacket<'_>>, live: Option<&PolicyRule>) -> Result<(), String> {
+    match packet {
+        Some(p) if !matches!(p.signed, Before::Rule { rule, .. } if rule.as_ref() == live) => {
+            Err(p.moved(&row(live)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`still_rule`] for an override. The signer was shown a live one or
+/// none, so an expired row counts as none.
+fn still_override(
+    packet: Option<&ForPacket<'_>>,
+    live: Option<&UserOverride>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let live = live.filter(|o| o.is_active_at(now));
+    match packet {
+        Some(p) if !matches!(p.signed, Before::Override { row, .. } if row.as_ref() == live) => {
+            Err(p.moved(&row(live)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The one place a judged write reaches the store, for a packet or not.
+async fn write<R: PolicyRepository + 'static>(
+    state: &PolicyApiState<R>,
+    by: &str,
+    packet: Option<&ForPacket<'_>>,
+    write: JudgedWrite<'_>,
+) -> Result<(), PolicyError> {
+    if let Some(p) = packet {
+        let written = state
+            .repo
+            .write_for_packet(p.packet, by, &p.rests_on, write)
+            .await?;
+        let _ = p.written.set(written);
+        return Ok(());
+    }
+    match write {
+        JudgedWrite::Rule(rule, judge) => state.repo.upsert_rule_judged(rule, by, judge).await,
+        JudgedWrite::RetireRule(id, judge) => {
+            state.repo.deactivate_rule_judged(id, by, judge).await
+        }
+        JudgedWrite::Override(ov, judge) => {
+            state.repo.upsert_user_override_judged(ov, by, judge).await
+        }
+        JudgedWrite::RetireOverride(id, judge) => {
+            state
+                .repo
+                .deactivate_user_override_judged(id, by, judge)
+                .await
+        }
+    }
+}
+
+/// `POST /api/policy/changes`: make the one change a signed packet
+/// allows. Answers 200 with the audit row the write left, now or the
+/// first time; any other answer wrote nothing.
+async fn apply_change<R: PolicyRepository + 'static>(
+    State(state): State<Arc<PolicyApiState<R>>>,
+    refusals: Option<Extension<Arc<Announcer>>>,
+    CurrentUser(user): CurrentUser,
+    Json(ticket): Json<Ticket>,
+) -> Response {
+    if user.id != WRITER {
+        return forbidden(format!(
+            "only {WRITER} asks for a signed change to be written; the change is allowed by its \
+             packet, and this caller is {}",
+            user.id
+        ));
+    }
+    let attempt = Attempt::on_packet(
+        "POST /api/policy/changes",
+        &user,
+        &ticket.packet_id.to_string(),
+    );
+    let answered = match signed(&state, &ticket).await {
+        Ok(written) => Json(written).into_response(),
+        Err(refused) => refused,
+    };
+    loud(refusals, attempt, answered).await
+}
+
+async fn signed<R: PolicyRepository + 'static>(
+    state: &PolicyApiState<R>,
+    ticket: &Ticket,
+) -> Result<Written, Response> {
+    let packet = ticket.packet_id.to_string();
+    // First, so a write whose answer was lost is answered whatever has
+    // happened to the packet, the signer or the row since.
+    if let Some(done) = state
+        .repo
+        .written_for_packet(&packet)
+        .await
+        .map_err(err_response)?
+    {
+        return Ok(done);
+    }
+    let dark = |why: String| (StatusCode::SERVICE_UNAVAILABLE, why).into_response();
+    let job = state
+        .sources
+        .packet(ticket.packet_id)
+        .await
+        .map_err(|e| {
+            dark(format!(
+                "the packet cannot be read, so nothing was written: {e}"
+            ))
+        })?
+        .ok_or_else(|| {
+            (StatusCode::CONFLICT, format!("there is no packet {packet}")).into_response()
+        })?;
+    let change = signed_change::approved(&job, ticket).map_err(IntoResponse::into_response)?;
+    let signer = signer(state, &ticket.approver).await?;
+    let made = ForPacket {
+        packet: &packet,
+        signed: &change.before,
+        rests_on: rests_on(state, &change).await?,
+        stopped: OnceLock::new(),
+        written: OnceLock::new(),
+    };
+    let answered = match (change.op, &change.after, &change.before) {
+        (Op::RuleRetire, After::Rule { rule }, _) => {
+            retire_rule(state, signer, rule.id.clone(), Some(&made)).await
+        }
+        (_, After::Rule { rule }, _) => write_rule(state, &signer, rule.clone(), Some(&made)).await,
+        (_, After::Override { row: Some(ov) }, _) => {
+            write_override(state, signer, ov.clone(), Some(&made)).await
+        }
+        (_, After::Override { row: None }, Before::Override { row: Some(ov), .. }) => {
+            retire_override(state, signer, ov.id.clone(), Some(&made)).await
+        }
+        _ => {
+            return Err((
+                StatusCode::CONFLICT,
+                "the packet names no row to change".to_string(),
+            )
+                .into_response());
+        }
+    };
+    if let Some(written) = made.written.into_inner() {
+        return Ok(written);
+    }
+    // Two asks for one packet can pass the first read together. The one
+    // that lost was refused over the row the other wrote, and that is not
+    // a refusal of the change.
+    if let Some(done) = state
+        .repo
+        .written_for_packet(&packet)
+        .await
+        .map_err(err_response)?
+    {
+        return Ok(done);
+    }
+    Err(match made.stopped.into_inner() {
+        Some(why) => (StatusCode::CONFLICT, why).into_response(),
+        None => answered,
+    })
+}
+
+/// The person who signed, as the roster has them now. Whoever left, or
+/// was never on it, allows nothing.
+async fn signer<R: PolicyRepository + 'static>(
+    state: &PolicyApiState<R>,
+    id: &str,
+) -> Result<User, Response> {
+    let roster = state.sources.roster().await.map_err(|e| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the roster cannot be read, so nothing was written: {e}"),
+        )
+            .into_response()
+    })?;
+    roster
+        .into_iter()
+        .find(|p| p.id == id && p.active)
+        .and_then(|p| p.role)
+        .map(|role| User {
+            id: id.to_string(),
+            role,
+            access_tier: boss_policy_client::types::AccessTier::User,
+            territory_account_ids: vec![],
+            direct_report_ids: vec![],
+            department: None,
+        })
+        .ok_or_else(|| {
+            forbidden(format!(
+                "{id} signed this change and is not an active employee with a role, so it \
+                 allows nothing"
+            ))
+        })
+}
+
+/// The signed words also rest on facts the write does not touch. The rows
+/// of this store, what the role answers without the person's override and
+/// what stands on `job`, are named here and read by the store inside the
+/// write's transaction ([`RestsOn`]). Which role the person has is in
+/// another store, so no transaction here can hold it: it is read now, and
+/// a change of role that commits between this and the write is not seen.
+async fn rests_on<R: PolicyRepository + 'static>(
+    state: &PolicyApiState<R>,
+    change: &Change,
+) -> Result<Vec<RestsOn>, Response> {
+    let (resource, action, role, person, beside, every_kind) = match (&change.before, &change.after)
+    {
+        (Before::Rule { every_kind, .. }, After::Rule { rule }) => (
+            &rule.resource,
+            rule.action,
+            Some(rule.role.as_str()),
+            None,
+            None,
+            every_kind,
+        ),
+        (
+            Before::Override {
+                row,
+                role,
+                role_rule,
+                every_kind,
+            },
+            After::Override { row: after },
+        ) => {
+            let Some(about) = row.as_ref().or(after.as_ref()) else {
+                return Ok(vec![]);
+            };
+            let has = state.sources.role_of(&about.user_id).await.map_err(|e| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!(
+                        "the role of {} cannot be read, so nothing was written: {e}",
+                        about.user_id
+                    ),
+                )
+                    .into_response()
+            })?;
+            if &has != role {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "the role of {} has changed since this change was signed, so its words \
+                         no longer say what is allowed; nothing was written, and it needs a \
+                         packet of its own",
+                        about.user_id
+                    ),
+                )
+                    .into_response());
+            }
+            (
+                &about.resource,
+                about.action,
+                role.as_deref(),
+                Some(about.user_id.as_str()),
+                Some(role_rule),
+                every_kind,
+            )
+        }
+        _ => return Ok(vec![]),
+    };
+    let job = Resource::job();
+    let rules = [
+        beside.map(|signed| (resource, signed)),
+        every_kind.as_ref().map(|e| (&job, &e.role_rule)),
+    ];
+    let mut facts: Vec<RestsOn> = rules
+        .into_iter()
+        .flatten()
+        .filter_map(|(on, signed)| {
+            Some(RestsOn::Rule {
+                id: rule_id(role?, on, action),
+                row: signed.clone(),
+            })
+        })
+        .collect();
+    if let (Some(person), Some(e)) = (person, every_kind) {
+        facts.push(RestsOn::EveryKind {
+            user_id: person.to_string(),
+            action,
+            row: e.row.clone(),
+        });
+    }
+    Ok(facts)
 }
 
 #[cfg(test)]
@@ -1037,6 +1387,13 @@ mod tests {
     struct Recording {
         inner: InMemoryPolicy,
         writes: Mutex<Vec<(String, String)>>,
+        /// Set to make the next ask for a packet the one that lost a race:
+        /// it reads no write by the packet, and then meets the row the
+        /// winner left.
+        lost_race: Mutex<bool>,
+        /// How long the next write for a packet waits before it is made, as
+        /// one that queues behind another writer does.
+        queued: Mutex<std::time::Duration>,
     }
 
     impl Recording {
@@ -1112,6 +1469,32 @@ mod tests {
             self.note("override.deactivate", by);
             Ok(())
         }
+        async fn write_for_packet(
+            &self,
+            packet: &str,
+            by: &str,
+            rests_on: &[RestsOn],
+            write: JudgedWrite<'_>,
+        ) -> Result<Written, PolicyError> {
+            let queued = std::mem::take(&mut *self.queued.lock().expect("poisoned lock"));
+            tokio::time::sleep(queued).await;
+            let lost = std::mem::take(&mut *self.lost_race.lock().expect("poisoned lock"));
+            if let (true, JudgedWrite::Rule(rule, judge)) = (lost, &write) {
+                self.inner.upsert_rule_judged(rule, by, *judge).await?;
+            }
+            let written = self
+                .inner
+                .write_for_packet(packet, by, rests_on, write)
+                .await?;
+            self.note("packet", by);
+            Ok(written)
+        }
+        async fn written_for_packet(&self, packet: &str) -> Result<Option<Written>, PolicyError> {
+            if *self.lost_race.lock().expect("poisoned lock") {
+                return Ok(None);
+            }
+            self.inner.written_for_packet(packet).await
+        }
         async fn bootstrap_reconcile(
             &self,
             defaults: &[PolicyRule],
@@ -1145,6 +1528,8 @@ mod tests {
         Arc::new(Recording {
             inner,
             writes: Mutex::default(),
+            lost_race: Mutex::default(),
+            queued: Mutex::default(),
         })
     }
 
@@ -2915,6 +3300,7 @@ mod tests {
             roster: Err("down".into()),
             keys: Err("down".into()),
             workflows: Err("down".into()),
+            ..Fixed::all_dark()
         };
         let uri = format!("/api/policy/rules/{}", shipped.id);
         let body = serde_json::json!({"rule": shipped});
@@ -3887,6 +4273,8 @@ mod tests {
                 default_rules().into_iter().filter(|r| r.id != SERVICE_READ),
             ),
             writes: Mutex::default(),
+            lost_race: Mutex::default(),
+            queued: Mutex::default(),
         });
         let (status, text) = ask_via(
             guarded_app_in(&without, &mode),
@@ -4406,6 +4794,454 @@ mod tests {
             .await;
             assert_eq!(status, expected, "{what}: {text}");
             assert_eq!(kept.events().len(), 0, "{what}: {:?}", kept.events());
+        }
+    }
+
+    // ----- the write a signed packet allows (design 71f1113a, 844aa03d) ------
+
+    use crate::signed_change::fixtures as signed;
+
+    /// The door, with `job` as what the jobs API answers and `emp-founder`
+    /// a platform-admin on the roster.
+    fn change_app(repo: &Arc<Recording>, job: &serde_json::Value) -> Router {
+        let mut sources = crate::guard::fixtures::Fixed::founder_only();
+        sources.packet = Some(job.clone());
+        guarded_app(repo, sources)
+    }
+
+    async fn ask_change(app: Router, caller: &str, ticket: &serde_json::Value) -> (u16, String) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/policy/changes")
+            .header("x-boss-user", caller)
+            .header("content-type", "application/json")
+            .body(Body::from(ticket.to_string()))
+            .expect("request");
+        let resp = app.oneshot(req).await.expect("infallible");
+        let status = resp.status().as_u16();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn the_rule() -> String {
+        user(WRITER, "platform-admin")
+    }
+
+    /// The change is written as the SIGNER, once. A second ask is answered
+    /// with the same audit row, even after another write moved the rule
+    /// back to what the packet was signed over.
+    #[tokio::test]
+    async fn a_signed_change_is_written_once_as_its_signer() {
+        let repo = repo(vec![]).await;
+        let job = signed::packet(&signed::create(signed::rule()));
+        let ticket = signed::ticket(&job);
+        let (status, first) = ask_change(change_app(&repo, &job), &the_rule(), &ticket).await;
+        assert_eq!(status, 200, "{first}");
+        let said: serde_json::Value = serde_json::from_str(&first).expect("json");
+        assert_eq!(said["changed_by"], signed::SIGNER);
+        assert_eq!(said["before"], serde_json::Value::Null);
+        assert_eq!(said["after"], serde_json::json!(signed::rule()));
+        assert_eq!(
+            repo.rule_for(&signed::rule().id).await.expect("read"),
+            Some(signed::rule())
+        );
+
+        repo.inner
+            .deactivate_rule(&signed::rule().id, "emp-other")
+            .await
+            .expect("retired since");
+        let (status, again) = ask_change(change_app(&repo, &job), &the_rule(), &ticket).await;
+        assert_eq!((status, again), (200, first));
+        let live = repo.rule_for(&signed::rule().id).await.expect("read");
+        assert!(
+            !live.expect("the row").active,
+            "a spent packet writes nothing"
+        );
+    }
+
+    /// The rule that asks holds platform-admin in its header, and lends
+    /// none of it: a signer whose role may not write policy is refused.
+    #[tokio::test]
+    async fn the_write_is_judged_on_what_the_signer_holds() {
+        let repo = repo(vec![]).await;
+        let job = signed::packet(&signed::create(signed::rule()));
+        let ticket = signed::ticket(&job);
+        for (role, active) in [("month-closer", true), ("platform-admin", false)] {
+            let mut sources = crate::guard::fixtures::Fixed::founder_only();
+            sources.packet = Some(job.clone());
+            for p in sources.roster.as_mut().expect("roster") {
+                p.role = Some(role.into());
+                p.active = active;
+            }
+            let (status, why) = ask_change(guarded_app(&repo, sources), &the_rule(), &ticket).await;
+            assert_eq!(status, 403, "{role}, active {active}: {why}");
+        }
+        assert_eq!(repo.rule_for(&signed::rule().id).await.expect("read"), None);
+    }
+
+    /// Nobody else may ask, whatever they hold.
+    #[tokio::test]
+    async fn only_the_apply_rule_asks_for_a_signed_change() {
+        let repo = repo(vec![]).await;
+        let job = signed::packet(&signed::create(signed::rule()));
+        for caller in [
+            user("emp-founder", "platform-admin"),
+            user("automation:dispatcher", "platform-admin"),
+        ] {
+            let (status, why) =
+                ask_change(change_app(&repo, &job), &caller, &signed::ticket(&job)).await;
+            assert_eq!(status, 403, "{why}");
+        }
+        assert_eq!(repo.rule_for(&signed::rule().id).await.expect("read"), None);
+    }
+
+    /// The row the signer read is the row the write is made over.
+    #[tokio::test]
+    async fn a_row_that_moved_since_the_signature_is_not_written() {
+        let mut now = signed::rule();
+        now.scope = Scope::Team;
+        let repo = repo(vec![now.clone()]).await;
+        let job = signed::packet(&signed::create(signed::rule()));
+        let (status, why) =
+            ask_change(change_app(&repo, &job), &the_rule(), &signed::ticket(&job)).await;
+        assert_eq!(status, 409, "{why}");
+        assert!(why.contains("has changed"), "{why}");
+        assert_eq!(repo.rule_for(&now.id).await.expect("read"), Some(now));
+    }
+
+    /// The guards every other write meets are met here too: a signed
+    /// packet cannot retire the rule every service's check is answered on.
+    #[tokio::test]
+    async fn a_signed_packet_does_not_pass_the_guards() {
+        let repo = repo(vec![]).await;
+        let held = service_read::rule();
+        let change = Change {
+            op: Op::RuleRetire,
+            reason: "tidying".into(),
+            before: Before::Rule {
+                rule: Some(held.clone()),
+                role_holders: vec![],
+                role_holder_count: 0,
+                every_kind: None,
+            },
+            after: After::Rule {
+                rule: PolicyRule {
+                    active: false,
+                    ..held.clone()
+                },
+            },
+        };
+        let job = signed::packet(&change);
+        let (status, why) =
+            ask_change(change_app(&repo, &job), &the_rule(), &signed::ticket(&job)).await;
+        assert_eq!(status, 409, "{why}");
+        assert_eq!(repo.rule_for(&held.id).await.expect("read"), Some(held));
+    }
+
+    /// An override is created and deleted through its own packets, and a
+    /// role rule that moved since stops one: its words would be wrong.
+    #[tokio::test]
+    async fn an_override_is_written_while_its_words_still_hold() {
+        let repo = repo(vec![]).await;
+        let ov = UserOverride {
+            id: "ov-signed".into(),
+            user_id: "emp-closer".into(),
+            resource: Resource::ledger(),
+            action: Action::Read,
+            scope: Scope::All,
+            reason: "covering the close".into(),
+            expires_at: None,
+        };
+        let make = |role_rule: Option<PolicyRule>| Change {
+            op: Op::OverrideCreate,
+            reason: ov.reason.clone(),
+            before: Before::Override {
+                row: None,
+                role: Some("month-closer".into()),
+                role_rule,
+                every_kind: None,
+            },
+            after: After::Override {
+                row: Some(ov.clone()),
+            },
+        };
+        let mut narrow = signed::rule();
+        narrow.scope = Scope::Team;
+        let stale = signed::packet(&make(Some(narrow)));
+        let (status, why) = ask_change(
+            change_app(&repo, &stale),
+            &the_rule(),
+            &signed::ticket(&stale),
+        )
+        .await;
+        assert_eq!(status, 409, "{why}");
+        assert_eq!(repo.user_override(&ov.id).await.expect("read"), None);
+
+        let job = signed::packet(&make(None));
+        let (status, why) =
+            ask_change(change_app(&repo, &job), &the_rule(), &signed::ticket(&job)).await;
+        assert_eq!(status, 200, "{why}");
+        assert_eq!(repo.user_override(&ov.id).await.expect("read"), Some(ov));
+    }
+
+    /// A grant on one kind of job is signed with the grant on EVERY kind in
+    /// view, which answers first. One that moved since stops the write, for
+    /// a role and for a person.
+    #[tokio::test]
+    async fn a_change_to_one_kind_waits_for_what_every_kind_still_says() {
+        use boss_policy_client::privilege_change::EveryKind;
+        let one = Resource::job_of_kind("ship-a-change");
+        let wide = PolicyRule::new("month-closer", Resource::job(), Action::Create, Scope::All);
+        let rule = PolicyRule::new("month-closer", one.clone(), Action::Create, Scope::All);
+        let saw = |role_rule: Option<PolicyRule>, row: Option<UserOverride>| {
+            Some(EveryKind { row, role_rule })
+        };
+        let for_role = |seen: Option<PolicyRule>| {
+            let mut change = signed::create(rule.clone());
+            if let Before::Rule { every_kind, .. } = &mut change.before {
+                *every_kind = saw(seen, None);
+            }
+            signed::packet(&change)
+        };
+        let own = |id: &str, resource: Resource| UserOverride {
+            id: id.into(),
+            user_id: "emp-closer".into(),
+            resource,
+            action: Action::Create,
+            scope: Scope::All,
+            reason: "covering a leave".into(),
+            expires_at: None,
+        };
+        let for_person = |seen: Option<UserOverride>| {
+            signed::packet(&Change {
+                op: Op::OverrideCreate,
+                reason: "covering a leave".into(),
+                before: Before::Override {
+                    row: None,
+                    role: Some("month-closer".into()),
+                    role_rule: None,
+                    every_kind: saw(None, seen),
+                },
+                after: After::Override {
+                    row: Some(own("ov-one-kind", one.clone())),
+                },
+            })
+        };
+
+        // The role gained every kind after the signature.
+        let live = repo(vec![wide.clone()]).await;
+        for job in [for_role(None), for_person(None)] {
+            let (status, why) =
+                ask_change(change_app(&live, &job), &the_rule(), &signed::ticket(&job)).await;
+            assert_eq!(status, 409, "{why}");
+            assert!(why.contains(&wide.id), "{why}");
+        }
+        assert_eq!(live.rule_for(&rule.id).await.expect("read"), None);
+
+        // The person did.
+        let live = repo(vec![]).await;
+        live.upsert_user_override(&own("ov-every-kind", Resource::job()), "test")
+            .await
+            .expect("an override");
+        let job = for_person(None);
+        let (status, why) =
+            ask_change(change_app(&live, &job), &the_rule(), &signed::ticket(&job)).await;
+        assert_eq!(status, 409, "{why}");
+        assert!(why.contains("emp-closer holds on every kind"), "{why}");
+        assert_eq!(live.user_override("ov-one-kind").await.expect("read"), None);
+
+        // Neither moved: both are written.
+        let live = repo(vec![]).await;
+        for job in [for_role(None), for_person(None)] {
+            let (status, why) =
+                ask_change(change_app(&live, &job), &the_rule(), &signed::ticket(&job)).await;
+            assert_eq!(status, 200, "{why}");
+        }
+    }
+
+    /// The words of a person's change name the role that answers without
+    /// the override. A role that changed since, for an employee, an agent
+    /// or an automation, stops the write; one that cannot be read stops it
+    /// too, and says so rather than calling it changed.
+    #[tokio::test]
+    async fn an_override_waits_for_the_role_its_words_name() {
+        let ov = UserOverride {
+            id: "ov-signed".into(),
+            user_id: "emp-closer".into(),
+            resource: Resource::ledger(),
+            action: Action::Read,
+            scope: Scope::All,
+            reason: "covering the close".into(),
+            expires_at: None,
+        };
+        let job = signed::packet(&Change {
+            op: Op::OverrideCreate,
+            reason: ov.reason.clone(),
+            before: Before::Override {
+                row: None,
+                role: Some("month-closer".into()),
+                role_rule: None,
+                every_kind: None,
+            },
+            after: After::Override {
+                row: Some(ov.clone()),
+            },
+        });
+        for (role, status) in [
+            (Ok(Some("guest".to_string())), 409),
+            (Ok(None), 409),
+            (Err("GET /api/agents answered 502".to_string()), 503),
+            (Ok(Some("month-closer".to_string())), 200),
+        ] {
+            let repo = repo(vec![]).await;
+            let mut sources = crate::guard::fixtures::Fixed::founder_only();
+            sources.packet = Some(job.clone());
+            sources.role = role.clone();
+            let app = guarded_app(&repo, sources);
+            let (code, why) = ask_change(app, &the_rule(), &signed::ticket(&job)).await;
+            assert_eq!(code, status, "{role:?}: {why}");
+            let wrote = repo.user_override(&ov.id).await.expect("read").is_some();
+            assert_eq!(wrote, status == 200, "{role:?}");
+        }
+    }
+
+    /// The door judges the packet the jobs API holds, not the ticket: each
+    /// of these is asked with a ticket that matches what was read, and
+    /// writes nothing.
+    #[tokio::test]
+    async fn a_packet_that_allows_nothing_writes_nothing() {
+        type Edit = fn(&mut serde_json::Value);
+        let cases: [(&str, u16, Edit); 5] = [
+            ("another kind", 409, |j| j["kind"] = "ops-request".into()),
+            ("rejected", 409, |j| {
+                j["steps"][0]["metadata"]["decision"] = "rejected".into();
+                signed::stamp(j, signed::SIGNER, "platform-admin", "presence");
+            }),
+            ("a session's sign-off", 403, |j| {
+                signed::stamp(j, signed::SIGNER, "platform-admin", "session")
+            }),
+            ("signed by its filer", 403, |j| {
+                j["metadata"]["opened_by"] = signed::SIGNER.into()
+            }),
+            ("a word changed after the signature", 403, |j| {
+                j["steps"][0]["metadata"]["headline"] = "Nobody gains anything".into()
+            }),
+        ];
+        let repo = repo(vec![]).await;
+        for (name, status, edit) in cases {
+            let mut job = signed::packet(&signed::create(signed::rule()));
+            edit(&mut job);
+            let (code, why) =
+                ask_change(change_app(&repo, &job), &the_rule(), &signed::ticket(&job)).await;
+            assert_eq!(code, status, "{name}: {why}");
+        }
+        let mut sources = crate::guard::fixtures::Fixed::founder_only();
+        let ticket = signed::ticket(&signed::packet(&signed::create(signed::rule())));
+        sources.packet = None;
+        let (code, why) = ask_change(guarded_app(&repo, sources), &the_rule(), &ticket).await;
+        assert_eq!(code, 409, "{why}");
+        assert_eq!(repo.writes(), vec![]);
+        assert_eq!(repo.rule_for(&signed::rule().id).await.expect("read"), None);
+    }
+
+    /// Two asks can both find nothing written. The loser is refused over
+    /// the row the winner wrote, and is answered with the winner's audit
+    /// row, because its own packet is what moved the row.
+    #[tokio::test]
+    async fn the_loser_of_two_racing_asks_is_answered_with_what_was_written() {
+        let repo = repo(vec![]).await;
+        let job = signed::packet(&signed::create(signed::rule()));
+        let ticket = signed::ticket(&job);
+        let (_, first) = ask_change(change_app(&repo, &job), &the_rule(), &ticket).await;
+        *repo.lost_race.lock().expect("poisoned lock") = true;
+        let (status, second) = ask_change(change_app(&repo, &job), &the_rule(), &ticket).await;
+        assert_eq!((status, second), (200, first));
+        assert_eq!(
+            repo.writes(),
+            vec![("packet".into(), signed::SIGNER.into())]
+        );
+    }
+
+    /// An approval may wait longer than the grant it allows was to last.
+    #[tokio::test]
+    async fn an_override_that_has_already_ended_is_not_written() {
+        let repo = repo(vec![]).await;
+        let ov = UserOverride {
+            id: "ov-signed".into(),
+            user_id: "emp-closer".into(),
+            resource: Resource::ledger(),
+            action: Action::Read,
+            scope: Scope::All,
+            reason: "covering the close".into(),
+            expires_at: Some("2026-01-01T00:00:00Z".parse().expect("an instant")),
+        };
+        let job = signed::packet(&Change {
+            op: Op::OverrideCreate,
+            reason: ov.reason.clone(),
+            before: Before::Override {
+                row: None,
+                role: Some("month-closer".into()),
+                role_rule: None,
+                every_kind: None,
+            },
+            after: After::Override { row: Some(ov) },
+        });
+        let (status, why) =
+            ask_change(change_app(&repo, &job), &the_rule(), &signed::ticket(&job)).await;
+        assert_eq!(status, 409, "{why}");
+        assert!(why.contains("would have ended"), "{why}");
+        assert_eq!(repo.writes(), vec![]);
+    }
+
+    /// Review f66108f8, F2: a write can queue behind another, and the
+    /// override it was signed for can end while it waits. It is judged once
+    /// it is its turn, so nothing is written and the packet is not spent;
+    /// the same packet asked with nobody in the way is written.
+    #[tokio::test]
+    async fn an_override_that_ends_while_its_write_is_queued_is_not_written() {
+        for queued in [true, false] {
+            let repo = repo(vec![]).await;
+            let lasts = std::time::Duration::from_secs(if queued { 2 } else { 600 });
+            let ov = UserOverride {
+                id: "ov-signed".into(),
+                user_id: "emp-closer".into(),
+                resource: Resource::ledger(),
+                action: Action::Read,
+                scope: Scope::All,
+                reason: "covering the close".into(),
+                expires_at: Some(chrono::Utc::now() + lasts),
+            };
+            let job = signed::packet(&Change {
+                op: Op::OverrideCreate,
+                reason: ov.reason.clone(),
+                before: Before::Override {
+                    row: None,
+                    role: Some("month-closer".into()),
+                    role_rule: None,
+                    every_kind: None,
+                },
+                after: After::Override {
+                    row: Some(ov.clone()),
+                },
+            });
+            if queued {
+                *repo.queued.lock().expect("poisoned lock") = lasts;
+            }
+            let (status, why) =
+                ask_change(change_app(&repo, &job), &the_rule(), &signed::ticket(&job)).await;
+            let packet = job["id"].as_str().expect("the packet's id");
+            let spent = repo.written_for_packet(packet).await.expect("read");
+            let row = repo.user_override(&ov.id).await.expect("read");
+            if queued {
+                assert_eq!(status, 409, "{why}");
+                assert!(why.contains("would have ended"), "{why}");
+                assert_eq!((row, spent.is_some()), (None, false));
+            } else {
+                assert_eq!(status, 200, "{why}");
+                assert_eq!((row, spent.is_some()), (Some(ov), true));
+            }
         }
     }
 }

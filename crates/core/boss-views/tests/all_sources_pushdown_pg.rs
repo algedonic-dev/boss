@@ -380,4 +380,15 @@ async fn events_push_down_behind_the_bound_ceiling() {
     .await;
     assert_eq!(both.matched, 1);
     assert_eq!(both.pushed_down, 2);
+    // The payload is the log's own: the projection keeps no copy.
+    assert_eq!(
+        both.rows[0]["payload"],
+        serde_json::json!({ "sku": "FP-1" })
+    );
+    let copies: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM event_facts WHERE payload IS NOT NULL")
+            .fetch_one(&db.pool)
+            .await
+            .expect("the projection reads");
+    assert_eq!(copies, 0);
 }

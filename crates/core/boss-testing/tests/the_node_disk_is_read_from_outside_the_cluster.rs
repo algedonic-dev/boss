@@ -355,10 +355,12 @@ fn the_forge_runs_it_after_its_own_host_reading_and_best_effort() {
             "ExecStart=-/var/lib/boss/tree/current/infra/estate/observe-nodefs.sh",
             // The instance volumes (backlog 21ee3b4e), best-effort too.
             "ExecStart=-/var/lib/boss/tree/current/infra/estate/observe-volumes.sh",
+            // The nodes' memory errors (backlog a954fcb4), best-effort too.
+            "ExecStart=-/var/lib/boss/tree/current/infra/estate/observe-memory.sh",
         ],
         "the forge's own reading first (the boarding check reads it), then the cluster's \
-         nodefs and the instance volumes, best-effort, so a cluster read never fails the \
-         host observation"
+         nodefs, the instance volumes and the nodes' memory errors, best-effort, so a \
+         cluster read never fails the host observation"
     );
     // A oneshot's start timeout is infinity by default: a stalled API
     // server or docker daemon would leave the unit activating forever,

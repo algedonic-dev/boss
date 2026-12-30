@@ -258,3 +258,30 @@ async fn original_context_survives_storage_grouping_and_replay_without_blessing_
     assert!(store.record(&[misbound]).await.is_err());
     assert_eq!(store.latest_seq().await.unwrap(), 3);
 }
+
+/// Only an OPEN car with its proof RECORDED is between the two writes,
+/// and the reading itself says so.
+#[test]
+fn the_reading_names_the_cars_whose_closing_is_half_written() {
+    use crate::moves::Where;
+    use boss_core::job::{JobStatus, Priority, Step, StepStatus, Subject};
+    let place = |status: JobStatus, proven: StepStatus| {
+        let new = |kind: &str| {
+            let on = time().date_naive();
+            let subject = Subject::new("custom", "s");
+            Job::new(kind, subject, "a car", "agent-test", Priority::Standard, on)
+        };
+        let mut car = new("ship-a-change");
+        car.status = status;
+        let mut step = Step::new(car.id, "task", "Proven in production", 0);
+        step.spec_slug = Some("proven".into());
+        step.status = proven;
+        let id = car.id.to_string();
+        snapshot(new("agent-run"), vec![], car, vec![step], &[]).place(&id)
+    };
+    let (open, closed) = (JobStatus::Open, JobStatus::Closed);
+    assert_eq!(place(open, StepStatus::Ready), Where::At("shed"));
+    assert_eq!(place(open, StepStatus::Completed), Where::Unknown);
+    assert_eq!(place(closed, StepStatus::Completed), Where::Off);
+    assert_eq!(place(open, StepStatus::Pending), Where::Off);
+}

@@ -28,6 +28,9 @@
 //! tree-wide pin — it scans every crate's Rust sources, which no
 //! changed-file map attributes to boss-testing, so a scoped gate must
 //! run it for a car that adds a released port in any crate.
+//!
+//! pre-flight pin — red in 1 of the 595 builder pre-flights read on
+//! 2026-12-29, so `infra/gate.sh --lint` runs it too (backlog 46e496d6).
 
 use boss_testing::repo_root;
 use std::fs;

@@ -157,6 +157,8 @@ pub struct Snapshot {
     /// carrier places its cargo even when an unrelated region is unread.
     pub aboard: BTreeMap<String, String>,
     pub dispatch: BTreeMap<String, DispatchContext>,
+    /// Cars read between two writes of one closing ([`settling`]).
+    pub settling: BTreeSet<String>,
     /// Regions whose reading failed. While any is unread, a packet that
     /// is in no read region might be in one of these — so it is
     /// [`Where::Unknown`], never "off the map".
@@ -170,7 +172,8 @@ pub enum Where {
     /// On no region of its own: all packet regions answered, or the
     /// partition placed it aboard an independently observed carrier.
     Off,
-    /// On no read region while a packet region or its carrier is unread.
+    /// On no read region while a packet region or its carrier is unread,
+    /// or while its own closing is half written ([`settling`]).
     Unknown,
 }
 
@@ -181,6 +184,26 @@ impl Where {
             _ => None,
         }
     }
+}
+
+/// THE CARS WHOSE CLOSING IS HALF WRITTEN: open, with their proof
+/// recorded. The proof and the close are two writes some tenths of a
+/// second apart. A reading between them finds the car in no region while
+/// its arrived train still names it, so the mover drew it riding that
+/// train from the shed to arrivals, a route no packet takes: three times
+/// in the week to 2026-12-28 (backlog c7b94734). Such a car keeps the
+/// place it had, and the next reading judges its exit, terminal and all.
+fn settling(cars: &[(Job, Vec<boss_core::job::Step>)]) -> BTreeSet<String> {
+    use boss_core::job::{JobStatus, StepStatus};
+    cars.iter()
+        .filter(|(j, steps)| {
+            j.status == JobStatus::Open
+                && steps.iter().any(|s| {
+                    s.spec_slug.as_deref() == Some("proven") && s.status == StepStatus::Completed
+                })
+        })
+        .map(|(j, _)| j.id.to_string())
+        .collect()
 }
 
 impl Snapshot {
@@ -248,6 +271,7 @@ impl Snapshot {
             facts,
             aboard,
             dispatch,
+            settling: settling(inputs.cars),
             unread,
         }
     }
@@ -255,6 +279,7 @@ impl Snapshot {
     pub fn place(&self, packet: &str) -> Where {
         match self.places.get(packet) {
             Some(r) => Where::At(r),
+            None if self.settling.contains(packet) => Where::Unknown,
             None if self.aboard.contains_key(packet) => {
                 // The partition's exact carrier must itself be observed;
                 // an unread carrier never turns cargo into a guessed exit.

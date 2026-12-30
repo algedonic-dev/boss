@@ -318,6 +318,18 @@ fn a_job_log_names_its_failed_tests_the_receipt_and_the_tail_around_the_first_fa
         text.contains("receipt: failed checks: test"),
         "the receipt's failed checks:\n{text}"
     );
+    assert_eq!(
+        said_by(
+            &text,
+            "train::forge::tests::a_job_log_is_read_by_its_job_id"
+        ),
+        vec![
+            "thread 'train::forge::tests::a_job_log_is_read_by_its_job_id' panicked at \
+             crates/orchestrators/boss-cli/src/train/forge.rs:512:9:",
+            "assertion `left == right` failed",
+        ],
+        "the second failure's own words, which the tail does not reach:\n{text}"
+    );
     let tail = tail_of(&text);
     assert!(
         tail.iter()
@@ -375,6 +387,186 @@ fn a_job_log_names_its_failed_tests_the_receipt_and_the_tail_around_the_first_fa
         vec![format!("Authorization: Bearer {CHECKS_TOKEN}")]
     );
     run.the_token_is_nowhere(&text);
+}
+
+/// The words under `failed test: <name>`: the `    > ` lines that follow it.
+fn said_by(text: &str, test: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|l| !l.starts_with(&format!("  failed test: {test}")))
+        .skip(1)
+        .take_while(|l| l.starts_with("    > "))
+        .map(|l| l["    > ".len()..].to_string())
+        .collect()
+}
+
+/// A job log of one binary, `tests/pool.rs`, stamped as GitHub stamps it.
+fn stamped(lines: &[String]) -> String {
+    let mut log = String::from("\u{feff}");
+    for l in lines {
+        log.push_str(&format!("2026-12-28T00:00:00.0000000Z {l}\n"));
+    }
+    log
+}
+
+/// EVERY FAILED TEST COMES WITH ITS OWN WORDS (backlog 317074a4). cargo
+/// prints them after the whole binary has run, far past the first
+/// `... FAILED` line, so the tail alone named five tests of mirror PR 273
+/// and quoted sixty passing ones. Each is kept from its panic on; what a
+/// test printed before it is stated as left out; a header a test prints
+/// itself does not end its words; cargo's closing list is not among them.
+#[test]
+fn each_failed_test_is_followed_by_what_it_said() {
+    let run = Run::new("said");
+    run.live_token();
+    let mut lines: Vec<String> = vec![
+        "     Running tests/pool.rs (target/debug/deps/pool-0f3c2a9b1d4e5f60)".into(),
+        "test a::first ... FAILED".into(),
+        "test a::second ... FAILED".into(),
+        "test a::third ... FAILED".into(),
+        "test a::fourth - should panic ... FAILED".into(),
+    ];
+    lines.extend((0..200).map(|i| format!("test b::passes_{i} ... ok")));
+    for l in [
+        "",
+        "failures:",
+        "",
+        "---- a::first stdout ----",
+        "setting up",
+        "thread 'a::first' panicked at crates/x/tests/pool.rs:12:5:",
+        "the lock was \u{1b}[31mheld\u{1b}[0m",
+        "---- not::a_failed_test stdout ----",
+        "failures:",
+        "by pid 7",
+        "",
+        "---- a::second stdout ----",
+        "Error: no such door",
+        "",
+        "---- a::fourth stdout ----",
+        "note: test did not panic as expected",
+        "",
+        "",
+        "failures:",
+        "    a::first",
+        "    a::second",
+        "    a::third",
+        "    a::fourth",
+        "",
+        "test result: FAILED. 200 passed; 4 failed; 0 ignored; 0 measured",
+        "",
+        "error: test failed, to rerun pass `-p x --test pool` (exit 101)",
+    ] {
+        lines.push(l.into());
+    }
+    let file = run.root.join("said.log");
+    write_file(&file, &stamped(&lines));
+    run.route(&logs_url(JOB), &file);
+    run.route(
+        &format!("/actions/jobs/{JOB}"),
+        &run.job_record(JOB, GATE, "failure"),
+    );
+
+    let (code, text) = run.go(&["job", JOB]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        said_by(&text, "a::first"),
+        vec![
+            "thread 'a::first' panicked at crates/x/tests/pool.rs:12:5:",
+            "the lock was held",
+            "---- not::a_failed_test stdout ----",
+            "failures:",
+            "by pid 7",
+            "… (the log holds more of what it said)",
+        ],
+        "{text}"
+    );
+    assert_eq!(
+        said_by(&text, "a::second"),
+        vec!["Error: no such door"],
+        "a test that failed without a panic keeps its last lines:\n{text}"
+    );
+    assert!(
+        text.contains("  failed test: a::third") && said_by(&text, "a::third").is_empty(),
+        "a test the log quotes nothing for is still named:\n{text}"
+    );
+    // Listed as `a::fourth - should panic`, and headed without it.
+    assert_eq!(
+        said_by(&text, "a::fourth"),
+        vec!["note: test did not panic as expected"],
+        "{text}"
+    );
+    run.the_token_is_nowhere(&text);
+}
+
+/// THE WORDS ARE BOUNDED, a test and a log: 3 KiB each, 24 KiB in all,
+/// and what is left out is said.
+#[test]
+fn what_failed_tests_said_is_held_to_its_bounds() {
+    let run = Run::new("said-cap");
+    run.live_token();
+    let wide = "é".repeat(4000);
+    let mut lines: Vec<String> =
+        vec!["     Running tests/pool.rs (target/debug/deps/pool-0f3c2a9b1d4e5f60)".into()];
+    lines.extend((0..12).map(|i| format!("test wide::t{i} ... FAILED")));
+    for i in 0..12 {
+        lines.push(format!("---- wide::t{i} stdout ----"));
+        lines.push(format!("thread 'wide::t{i}' panicked at x.rs:1:1:"));
+        lines.push(wide.clone());
+    }
+    lines.push("test result: FAILED. 0 passed; 12 failed".into());
+    let file = run.root.join("said-cap.log");
+    write_file(&file, &stamped(&lines));
+    run.route(&logs_url(JOB), &file);
+    run.route(
+        &format!("/actions/jobs/{JOB}"),
+        &run.job_record(JOB, GATE, "failure"),
+    );
+
+    let (code, text) = run.go(&["job", JOB]);
+    assert_eq!(code, 0, "{text}");
+    let cut = "… (the log holds more of what it said)";
+    let first = said_by(&text, "wide::t0 ");
+    assert_eq!(first[0], "thread 'wide::t0' panicked at x.rs:1:1:");
+    assert_eq!(first.last().map(String::as_str), Some(cut), "{first:?}");
+    let mut whole = 0;
+    for i in 0..12 {
+        let said = said_by(&text, &format!("wide::t{i} "));
+        let bytes: usize = said.iter().filter(|l| *l != cut).map(|l| l.len() + 1).sum();
+        assert!(bytes <= 3073, "t{i} said {bytes} bytes");
+        whole += bytes;
+    }
+    assert!(whole > 20_000 && whole <= 24_576 + 12, "in all {whole}");
+    assert!(
+        text.contains("  failed test: wide::t11 ")
+            && text.contains("    its words: not kept: the words of the tests above it fill"),
+        "the last ones are named and said to be left out:\n{text}"
+    );
+}
+
+/// ONE LONG LINE DOES NOT COST THE READING (review ce9c6895 A2): it is cut
+/// before jq takes its colours off, which on 200 KB took 31 seconds. The
+/// tests' names stand in the same answer and would be lost with it.
+#[test]
+fn a_long_line_is_cut_before_it_is_cleaned() {
+    let run = Run::new("said-long");
+    let file = run.root.join("log");
+    let line = "\u{1b}[31mx\u{1b}[0m".repeat(20_000);
+    let log = format!(
+        "test a::b ... FAILED\n---- a::b stdout ----\n\
+         thread 'a::b' panicked at x.rs:1:1:\n{line}\ntest result: FAILED. 0 passed\n"
+    );
+    write_file(&file, &log);
+    let lib = repo_root().join("infra/forge/lib/github-job-log.sh");
+    let read = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(". \"$0\" && failed_tests_said_tsv \"$1\"")
+        .args([&lib, &file])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&read.stdout);
+    let rows: Vec<Vec<&str>> = said.lines().map(|row| row.split('\t').collect()).collect();
+    assert_eq!(rows.len(), 2, "{read:?}");
+    assert_eq!(rows[1][3].len(), 3072);
+    assert!(rows.iter().all(|row| row[2] == "1"), "said to be cut");
 }
 
 /// THE TAIL IS BOUNDED IN BYTES, and keeps the failure. Sixty-one lines

@@ -42,8 +42,8 @@ use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope
 use boss_testing::RecordingEventBus;
 use http_body_util::BodyExt;
 use ops_request_rows::{
-    APPROVE_RUNNER_KEYS, NOTHING_TO_DO_RUNNER_KEYS, REVIEW_RUNNER_KEYS, RUNNER, WRITTEN_BY,
-    declared_row, without_the_runner_half,
+    APPROVE_RUNNER_KEYS, NOTHING_TO_DO_RUNNER_KEYS, REVIEW_RUNNER_KEYS, RUNNER, SETTLE_RUNNER_KEYS,
+    WRITTEN_BY, declared_row, without_the_runner_half,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -183,9 +183,16 @@ fn the_runner_half_is_every_key_the_runner_renders_and_the_execution() {
                 .iter()
                 .map(|k| format!("execute.{k}={RUNNER}")),
         )
+        .chain(
+            SETTLE_RUNNER_KEYS
+                .iter()
+                .map(|k| format!("settle.{k}={RUNNER}")),
+        )
         .chain([
             "approve.decision=signer".into(),
             "approve.comment=signer".into(),
+            "settle.decision=signer".into(),
+            "settle.comment=signer".into(),
         ])
         .chain([format!("execute executor={RUNNER}")])
         .collect();
@@ -225,7 +232,9 @@ fn the_road_back_is_the_signer_half_alone() {
         declared,
         vec![
             "approve.decision=signer".to_string(),
-            "approve.comment=signer".to_string()
+            "approve.comment=signer".to_string(),
+            "settle.decision=signer".to_string(),
+            "settle.comment=signer".to_string()
         ]
     );
     assert!(back.steps.iter().all(|s| s.executor.is_none()));
@@ -1552,4 +1561,119 @@ async fn the_terminal_a_request_closes_on_is_how_its_verb_ended() {
     assert_eq!(outcome_of("not-yet"), "answered");
     assert_eq!(outcome_of("failed"), "failed");
     assert_eq!(outcome_of("indeterminate"), "indeterminate");
+}
+
+/// A CLAIMED REQUEST WHOSE ANSWER IS LOST IS A PERSON'S TO SETTLE (backlog
+/// 2956a189). Unmarked, the question is asked of nobody. The runner's mark
+/// readies it; no caller without a passkey completes it, the runner's own
+/// credential included; and an answer that still arrives closes the request
+/// on what the answer says, not on the question.
+#[tokio::test]
+async fn a_lost_answer_is_settled_by_a_person_and_by_nobody_else() {
+    let row = declared_row();
+    let settle = step(&row, "settle");
+    assert_eq!(settle.metadata_defaults["human_only"], json!(true));
+    assert_eq!(
+        settle.sign_offs_required,
+        vec!["platform-admin".to_string()]
+    );
+    let (app, _) = fixture(row);
+    let job = file(
+        &app,
+        json!({"host": "forge", "verb": "unit-status", "args": ["boss-ops-runner.service"]}),
+    )
+    .await;
+    let filed = step_of(&app, &job, "filed").await;
+    let (status, body) = send(
+        &app,
+        "PUT",
+        &step_put(&job, &filed),
+        "emp-david",
+        None,
+        Some(json!({"status": "completed"})),
+    )
+    .await;
+    assert!(status.is_success(), "filed completes: {status} {body}");
+    let settle = step_of(&app, &job, "settle").await;
+    assert_eq!(settle["status"], "pending");
+
+    // What the passkey signs is the runner's to write, before its mark.
+    let asked = json!({"verb": "unit-status", "host": "forge",
+        "args": ["boss-ops-runner.service"], "claimed_by": "automation:ops-runner:forge:1"});
+    for (credential, expected) in [
+        (None, StatusCode::CONFLICT),
+        (Some(FORGE), StatusCode::NO_CONTENT),
+    ] {
+        let (status, body) = send(
+            &app,
+            "PATCH",
+            &merge_door(&job, &settle),
+            "automation:ops-runner",
+            credential,
+            Some(asked.clone()),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &format!("/api/jobs/{job}/metadata"),
+        "automation:ops-runner",
+        Some(FORGE),
+        Some(json!({"execute_outcome_unknown": {"state": "claimed, outcome unknown"}})),
+    )
+    .await;
+    assert!(status.is_success(), "the runner's mark: {status} {body}");
+    let asked = step_of(&app, &job, "settle").await;
+    assert_eq!(asked["status"], "ready", "{asked}");
+    assert_eq!(
+        step_of(&app, &job, "indeterminate").await["status"],
+        "pending",
+        "a mark alone closes nothing"
+    );
+
+    for (who, credential) in [("emp-david", None), ("automation:ops-runner", Some(FORGE))] {
+        let (status, body) = send(
+            &app,
+            "PUT",
+            &step_put(&job, &asked),
+            who,
+            credential,
+            Some(json!({"status": "completed"})),
+        )
+        .await;
+        assert!(
+            status.is_client_error(),
+            "{who} settled it without a passkey: {status} {body}"
+        );
+    }
+
+    let execute = step_of(&app, &job, "execute").await;
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &merge_door(&job, &execute),
+        "automation:ops-runner",
+        Some(FORGE),
+        Some(json!({"disposition": "answered", "exit_code": "0", "output": "ran\n"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = send(
+        &app,
+        "PUT",
+        &step_put(&job, &execute),
+        "automation:ops-runner",
+        Some(FORGE),
+        Some(json!({"status": "completed"})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(step_of(&app, &job, "answered").await["status"], "ready");
+    assert_eq!(
+        step_of(&app, &job, "indeterminate").await["status"],
+        "pending"
+    );
 }

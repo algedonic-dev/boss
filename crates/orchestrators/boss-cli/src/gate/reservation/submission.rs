@@ -7,7 +7,48 @@ use std::collections::BTreeMap;
 pub(super) const KEY: &str = model::SUBMISSION;
 use model::Submission;
 
-fn source_keys() -> Vec<String> {
+/// What only a submission carries: its packet keeps no second copy.
+pub(super) const FACTS: [&str; 4] = [
+    "gate_queue_policy",
+    "gate_queue_selection",
+    "force_regate_reason",
+    crate::gate::workflow_scope::OBSERVATION_KEY,
+];
+
+/// PURE: `metadata` as `patch` leaves it, a null deleting its key.
+pub(super) fn overlaid(metadata: &Value, patch: &serde_json::Map<String, Value>) -> Result<Value> {
+    let mut fields = metadata
+        .as_object()
+        .cloned()
+        .context("submission metadata is not an object")?;
+    for (key, value) in patch {
+        if value.is_null() {
+            fields.remove(key);
+        } else {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(Value::Object(fields))
+}
+
+/// PURE: each key as `metadata` holds it now, for a conditional command.
+pub(super) fn expectations(
+    metadata: &Value,
+    keys: impl IntoIterator<Item = String>,
+) -> BTreeMap<String, Expected> {
+    keys.into_iter()
+        .map(|key| {
+            let held = metadata.get(&key);
+            let expected = Expected {
+                present: held.is_some(),
+                value: held.cloned().unwrap_or(Value::Null),
+            };
+            (key, expected)
+        })
+        .collect()
+}
+
+pub(super) fn source_keys() -> Vec<String> {
     [
         "branch",
         "sha",
@@ -18,6 +59,9 @@ fn source_keys() -> Vec<String> {
         "worktree",
         "train",
         "train_gate",
+        asked::KEY,
+        boss_jobs::gate_move::KEY,
+        boss_jobs::lost_gate::RELAUNCH_OF,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -119,10 +163,27 @@ pub(super) async fn submit_on(
         bail!("prior native intent/attempt/settlement prevents a new durable submission");
     }
     let actor = canonical_actor(http, &intent.packet).await?;
-    let mut patch = overrides
-        .as_object()
-        .context("submission source patch is not an object")?
-        .clone();
+    let asked = if md.get(asked::KEY).is_some_and(|value| !value.is_null())
+        && md.get(boss_jobs::gate_move::KEY).is_none_or(Value::is_null)
+    {
+        if actor != identity::CONDUCTOR {
+            bail!("only the conductor can submit an operator gate request");
+        }
+        let request = asked::proven_on(http, &intent.packet, md).await?;
+        if intent.head != request.head || intent.mode != execution_mode(&request.mode)?.0 {
+            bail!("the submission names another head or mode than its operator request");
+        }
+        Some(request)
+    } else {
+        None
+    };
+    let mut patch = match &asked {
+        Some(request) => request.facts.clone(),
+        None => overrides
+            .as_object()
+            .context("submission source patch is not an object")?
+            .clone(),
+    };
     let policy = match patch.get("gate_queue_policy") {
         Some(policy) => policy.clone(),
         None => staging::policy_on(http).await?,
@@ -137,53 +198,41 @@ pub(super) async fn submit_on(
         bail!("original gate queue policy identity is invalid");
     }
     boss_jobs::delivery::check_policy(&policy_row).map_err(anyhow::Error::msg)?;
+    if asked.is_some() {
+        crate::gate::resident_policy(policy.clone())?;
+    }
     patch.insert("gate_queue_policy".into(), policy);
     patch
         .entry("gate_queue_selection")
         .or_insert_with(|| json!("explicit-submit"));
-    let mut current = md.clone();
-    let fields = current
-        .as_object_mut()
-        .context("submission metadata is not an object")?;
-    for (key, value) in &patch {
-        if value.is_null() {
-            fields.remove(key);
-        } else {
-            fields.insert(key.clone(), value.clone());
-        }
+    // The marker asked for the head's fence when the packet was filed, and
+    // says that its submission is still owed. This write is that
+    // submission, so the marker goes with it and is no part of the source:
+    // left there, no ordinary request could move (backlog f73cd43d).
+    if md.get(boss_jobs::gate_admission::FILING_PENDING).is_some() {
+        patch.insert(
+            boss_jobs::gate_admission::FILING_PENDING.into(),
+            Value::Null,
+        );
     }
+    let current = overlaid(md, &patch)?;
     let command = Uuid::new_v4();
-    let mut expected = BTreeMap::new();
-    for key in source_keys() {
-        expected.insert(
-            key.clone(),
-            Expected {
-                present: md.get(&key).is_some(),
-                value: md.get(&key).cloned().unwrap_or(Value::Null),
-            },
-        );
-    }
-    for key in patch.keys() {
-        expected.entry(key.clone()).or_insert_with(|| Expected {
-            present: md.get(key).is_some(),
-            value: md.get(key).cloned().unwrap_or(Value::Null),
-        });
-    }
-    for key in [
-        KEY,
-        model::KEY,
-        model::INTENT,
-        attempt::KEY,
-        "gate_orphan_claim",
-    ] {
-        expected.insert(
-            key.into(),
-            Expected {
-                present: md.get(key).is_some(),
-                value: md.get(key).cloned().unwrap_or(Value::Null),
-            },
-        );
-    }
+    let expected = expectations(
+        md,
+        source_keys()
+            .into_iter()
+            .chain(patch.keys().cloned())
+            .chain(
+                [
+                    KEY,
+                    model::KEY,
+                    model::INTENT,
+                    attempt::KEY,
+                    "gate_orphan_claim",
+                ]
+                .map(str::to_owned),
+            ),
+    );
     let mut source = current
         .as_object()
         .cloned()
@@ -209,28 +258,37 @@ pub(super) async fn submit_on(
     let mut source_reads = Vec::new();
     let qualified: Result<Option<Value>> = async {
         let claimed = Value::Object(source.clone());
+        if let Some(request) = &asked {
+            return source_claim::asked_claim(
+                http,
+                &claimed,
+                &intent.packet,
+                &request.requested_by,
+                &mut source_reads,
+            )
+            .await;
+        }
+        // A moved request makes no claim of its own: it carries its
+        // original's, or is refused (backlog 7fe00359). With no run named
+        // there is no claim to carry, and the send still judges the move.
+        if source.contains_key(boss_jobs::gate_move::KEY)
+            && (source.get("agent_run").is_some_and(|run| !run.is_null())
+                || source.get(asked::KEY).is_some_and(|ask| !ask.is_null()))
+        {
+            let next = Submission {
+                contract_version: 1,
+                command,
+                submitted_by: actor.clone(),
+                supervisor: identity::CONDUCTOR.into(),
+                intent: intent.clone(),
+                source: source.clone(),
+            };
+            return source_claim::carried(http, &next, &mut source_reads).await;
+        }
         if source_claim::machine_relaunch(&claimed, &actor) {
             return Ok(None);
         }
-        let original = source_claim::read_claim(http, &claimed, &mut source_reads).await?;
-        if let Some(claim) = &original
-            && !source_claim::same_actor(
-                http,
-                &actor,
-                claim["holder"]
-                    .as_str()
-                    .context("original source holder is unreadable")?,
-                &mut source_reads,
-            )
-            .await?
-        {
-            bail!("requesting actor cannot borrow another worker's source run");
-        }
-        if let Some(claim) = &original {
-            source_claim::bind_request(http, claim, &intent.packet, &actor, &mut source_reads)
-                .await?;
-        }
-        Ok(original)
+        source_claim::own_claim(http, &claimed, &intent.packet, &actor, &mut source_reads).await
     }
     .await;
     let original_claim = match qualified {
@@ -266,12 +324,7 @@ pub(super) async fn submit_on(
         source,
     };
     // These facts have no legacy consumer. Keep one authoritative copy.
-    for key in [
-        "gate_queue_policy",
-        "gate_queue_selection",
-        "force_regate_reason",
-        crate::gate::workflow_scope::OBSERVATION_KEY,
-    ] {
+    for key in FACTS {
         patch.remove(key);
     }
     patch.insert(KEY.into(), serde_json::to_value(&submission)?);

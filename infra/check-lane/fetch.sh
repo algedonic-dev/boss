@@ -27,10 +27,24 @@
 # (check.rs) runs this file against a forge that asks for one and reads
 # every file it leaves.
 #
+# NOTHING GIT PRINTS LEAVES THIS SCRIPT (review 860c4f48 F1): git is given
+# the credential, so its words may hold it. They used to go out masked, but
+# the mask was a second read of a file that rotates, and a value that had
+# changed or could not be read let them through. So git's output is kept in
+# a variable and never printed. A refusal says what was asked for, git's
+# exit, and a reason in this file's own words (why). The two shas handed
+# over are git's, and only in a sha's shape (sha_of).
+# nothing_git_prints_leaves_the_fetch_stage (check.rs) holds it.
+#
 # A REFUSAL EXITS 0 and is handed over, because the receipt is the check
 # container's to print and the cluster starts that container only after a
 # clean exit here. Exit 78 is a volume nothing could be written to.
 set -uo pipefail
+# No trace either: the shell's or git's would write down what they handle.
+set +x
+unset "${!GIT_TRACE@}" GIT_CURL_VERBOSE
+# `why` reads git's English.
+export LC_ALL=C
 
 started=$(date +%s)
 WORK=${CHECK_WORK:-/check-target}
@@ -53,7 +67,58 @@ refuse() { # <reason>
     exit 0
 }
 
+# The known reason git's output shows, in fixed words: every line here is
+# printed as it stands, and none carries a piece of what was read.
+why() { # <git's output>
+    case "$1" in
+        *"couldn't find remote ref"*) echo "the forge has no such ref" ;;
+        # git 2.51 changed the words (the second shape); GitHub's runners
+        # carry it, the lane's image an older one (backlog 317074a4).
+        *"cannot lock ref"*"exists; cannot create"* | \
+        *"fetching ref "*" failed: refname conflict"*) echo "two ref names collide" ;;
+        *"Authentication failed"* | *"could not read Username"* | \
+        *"could not read Password"* | *"returned error: 40"[13]*) echo "the credential was refused" ;;
+        *"does not appear to be a git repository"* | *"repository '"*"' not found"*) echo "no such repository" ;;
+        *"timed out"*) echo "it timed out" ;;
+        *"Could not resolve host"* | *"Failed to connect"* | *"Couldn't connect"*) echo "the forge was not reached" ;;
+        *"No space left on device"*) echo "the volume is full" ;;
+        *) echo "unclassified" ;;
+    esac
+}
+
+# Run git in the checkout, or refuse with what it was for.
+run_git() { # <the refusal> <git argument>...
+    local refusal=$1 said rc
+    shift
+    said=$("${GIT[@]}" -C "$SRC" "$@" 2>&1)
+    rc=$?
+    [ "$rc" -eq 0 ] || refuse "$refusal: git exited $rc: $(why "$said")"
+}
+
+# The sha git answers with, into `sha`, or refuse. Anything else it says is
+# dropped, whatever its exit.
+sha_of() { # <the refusal> <git argument>...
+    local refusal=$1 rc
+    shift
+    sha=$("${GIT[@]}" -C "$SRC" "$@" 2>/dev/null)
+    rc=$?
+    [ "$rc" -eq 0 ] && [[ $sha =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
+        || refuse "$refusal: git exited $rc"
+}
+
 [ -n "${CHECK_BRANCH:-}" ] || refuse "CHECK_BRANCH is not set"
+
+# WHAT EACH CHECK NEEDS OF THE HISTORY (item 7bfa8db1, run 31908d27). The
+# tests read the one tree checked out, so old file contents are left at the
+# forge. A pre-flight's lints read history: a-deleted-manifest-leaves-no-
+# object.sh reads each manifest the tree ever deleted, and one git cannot
+# show it, it takes for a file that declared nothing, and passes. The check
+# container has no credential to ask for one later, so all of it comes now.
+case "${CHECK_KIND:-}" in
+    tests) FILTER=(--filter=blob:none) ;;
+    pre-flight) FILTER=() ;;
+    *) refuse "CHECK_KIND '${CHECK_KIND:-}' is no check this lane knows" ;;
+esac
 
 # The forge the gate clones from, read where the gate reads it: the
 # `forge-repository` key of the converged gate-runner-script ConfigMap,
@@ -73,21 +138,27 @@ if [ -r "$TOKEN" ]; then
     GIT+=(-c "credential.$host.helper=!f() { echo username=x-access-token; echo \"password=\$(cat '$TOKEN')\"; }; f")
 fi
 
-# Main and the branch, blobless: the merge-base needs main's history, and
-# the checkout fetches only the blobs of the one tree it builds.
+# Main and the branch: the merge-base needs main's history. For the tests
+# the checkout then fetches only the blobs of the one tree it builds.
+# `--refmap=` WRITES THE TWO REFS NAMED AND NO OTHER. Without it git also
+# writes the branch's usual tracking ref, and builders push `check/<run>`:
+# origin/check cannot be a ref and hold origin/check/<run> as well, so the
+# first real checks were all refused here (backlog 87986fe5).
 stage=fetch
 rm -rf "$SRC" && mkdir -p "$SRC" || refuse "could not make $SRC"
-"${GIT[@]}" -C "$SRC" init -q && "${GIT[@]}" -C "$SRC" remote add origin "$FORGE_URL" \
-    || refuse "could not initialise $SRC"
-"${GIT[@]}" -C "$SRC" fetch -q --filter=blob:none origin \
+run_git "could not initialise $SRC" init -q
+run_git "could not initialise $SRC" remote add origin "$FORGE_URL"
+run_git "could not fetch refs/heads/main and refs/heads/$CHECK_BRANCH from the forge" \
+    fetch -q --refmap= ${FILTER[@]+"${FILTER[@]}"} origin \
     "+refs/heads/main:refs/remotes/origin/main" \
-    "+refs/heads/$CHECK_BRANCH:refs/remotes/origin/check" \
-    || refuse "could not fetch main and refs/heads/$CHECK_BRANCH from the forge"
-head=$("${GIT[@]}" -C "$SRC" rev-parse --verify 'refs/remotes/origin/check^{commit}') \
-    || refuse "fetched refs/heads/$CHECK_BRANCH but it is not a commit"
-base=$("${GIT[@]}" -C "$SRC" merge-base refs/remotes/origin/main "$head") \
-    || refuse "$CHECK_BRANCH@$head shares no history with main"
-"${GIT[@]}" -C "$SRC" -c advice.detachedHead=false checkout -q "$head" \
-    || refuse "could not check out $head"
+    "+refs/heads/$CHECK_BRANCH:refs/remotes/origin/check"
+sha_of "fetched refs/heads/$CHECK_BRANCH but it is not a commit" \
+    rev-parse --verify 'refs/remotes/origin/check^{commit}'
+head=$sha
+sha_of "$CHECK_BRANCH@$head shares no history with main" \
+    merge-base refs/remotes/origin/main "$head"
+base=$sha
+# For the tests this asks the forge again, for the tree's own files.
+run_git "could not check out $head" -c advice.detachedHead=false checkout -q "$head"
 hand_over
 echo "check-lane: fetched $CHECK_BRANCH@$head, base $base"

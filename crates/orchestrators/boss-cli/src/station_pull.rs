@@ -3,6 +3,9 @@
 use anyhow::{Context, Result, bail};
 use boss_jobs::station_claim::SelectionReceipt;
 
+/// The packet door's one 404 body (`boss-jobs` `packet_not_found`).
+const NOT_FOUND: &[u8] = b"job not found";
+
 #[derive(Debug)]
 pub(crate) struct RecordedRefusal {
     original: String,
@@ -44,6 +47,14 @@ impl std::fmt::Display for AnsweredRefusal {
 }
 impl std::error::Error for AnsweredRefusal {}
 
+impl AnsweredRefusal {
+    /// The packet the station chose no longer headed its queue at the claim.
+    pub(crate) fn head_moved(&self) -> bool {
+        self.status == reqwest::StatusCode::CONFLICT
+            && self.original.contains(boss_jobs::station_claim::HEAD_MOVED)
+    }
+}
+
 /// Whether a receipt's `actor` names this pull: the spelling it signs as,
 /// or the id the agents registry ties to that spelling (`registered`,
 /// resolved by the caller through `dispatch::resolve_agent`, never typed).
@@ -61,11 +72,13 @@ pub(crate) fn names_puller(found: Option<&str>, actor: &str, registered: Option<
 pub(crate) enum ReceiptRead {
     /// The door's own 404, naming this request: nothing committed under it.
     None,
-    /// A stored original for this request and actor: a claim to replay.
+    /// A stored original for this request, station and actor: a claim to
+    /// replay.
     /// It is handed back, exactly as the door served it, so a settled
     /// attempt can be judged from it (backlog b1b5c0aa).
     Recorded(SelectionReceipt),
-    /// The station's Empty original for this request and actor: the pull
+    /// The station's Empty original for this request, asked at this
+    /// station by this actor: the pull
     /// found nothing ready, claimed nothing, and its request is ended
     /// (design ecc45bb1 Q1, item 2ae53ee2). Replaying it claims nothing.
     Empty,
@@ -77,9 +90,16 @@ pub(crate) enum ReceiptRead {
 /// [`ReceiptRead::None`]. A bare 404 is a server without the door, and a
 /// wrong target answers instead of erroring, so it is an error like any
 /// other unreadable answer, and the caller keeps its request.
+///
+/// `station` is where the request asked. The original is matched whole
+/// ([`matches_request`]) BEFORE it is reduced to an outcome, so no arm can
+/// drop a field it disagreed on: the Empty arm used to carry no original,
+/// and one asked at another station ended this request (review dd77d980 F2
+/// of car 2d14cf3a).
 pub(crate) async fn receipt_at(
     http: &crate::machine_http::MachineClient,
     base: &str,
+    station: &str,
     actor: &str,
     registered: Option<&str>,
     request_id: uuid::Uuid,
@@ -94,13 +114,19 @@ pub(crate) async fn receipt_at(
         &[],
     )
     .await?;
-    let body = String::from_utf8_lossy(&bytes);
-    let read = SelectionReceipt::from_door(request_id, status.as_u16(), &body);
+    let body = std::str::from_utf8(&bytes).context("selection receipt was not UTF-8")?;
+    let read = SelectionReceipt::from_door(request_id, status.as_u16(), body);
     let Some(receipt) = read.map_err(anyhow::Error::msg)? else {
         return Ok(ReceiptRead::None);
     };
-    if !names_puller(receipt["actor"].as_str(), actor, registered) {
-        bail!("the receipt door returned an original for another actor");
+    if !matches_request(&receipt, request_id, station, actor, registered) {
+        bail!(
+            "the stored original belongs to another request, station or actor (request {}, \
+             station {}, actor {}), not to {request_id} at {station} as {actor}",
+            receipt["request_id"],
+            receipt["station"]["name"],
+            receipt["actor"],
+        );
     }
     if receipt.is_empty_pull() {
         return Ok(ReceiptRead::Empty);
@@ -147,7 +173,7 @@ impl Drop for Journal {
 /// directory, or a per-process scratch path under test. One function, so
 /// the pending view ([`inspect_journal`]) reads the directory the pull
 /// writes.
-fn journal_root() -> Result<std::path::PathBuf> {
+pub(crate) fn journal_root() -> Result<std::path::PathBuf> {
     if cfg!(test) {
         return Ok(crate::own_temp::own_temp_path("boss-station-pull-tests"));
     }
@@ -164,10 +190,13 @@ fn journal_key(base: &str, actor: &str) -> String {
 
 impl Journal {
     pub(crate) fn open(base: &str, actor: &str) -> Result<Self> {
+        Self::open_at(&journal_root()?, base, actor)
+    }
+
+    fn open_at(root: &std::path::Path, base: &str, actor: &str) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let key = journal_key(base, actor);
-        let root = journal_root()?;
-        std::fs::create_dir_all(&root).context("creating the station pull journal directory")?;
+        std::fs::create_dir_all(root).context("creating the station pull journal directory")?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -311,7 +340,8 @@ impl Journal {
             if pending.station != station {
                 bail!(
                     "pending station pull {} belongs to {}; reconcile it before pulling \
-                     {station} (`boss station pending` shows it and what the server holds)",
+                     {station} (`boss station pending` shows it and what the server holds, and \
+                     `--reconcile` retires it once settled)",
                     pending.request_id,
                     pending.station
                 );
@@ -358,14 +388,18 @@ impl Journal {
     }
 
     pub(crate) fn refused(&mut self, refusal: &RecordedRefusal) -> Result<()> {
+        self.keep_refusal(refusal.request_id, &refusal.original)?;
+        self.save(None)
+    }
+
+    fn keep_refusal(&self, request: uuid::Uuid, original: &str) -> Result<()> {
         use sha2::{Digest, Sha256};
-        let original = refusal.original.as_bytes();
+        let original = original.as_bytes();
         let digest = hex::encode(Sha256::digest(original));
         let path = self
             .path
-            .with_extension(format!("{}.{digest}.refused.json", refusal.request_id));
-        self.keep(&path, original, "retained native refusal differs")?;
-        self.save(None)
+            .with_extension(format!("{request}.{digest}.refused.json"));
+        self.keep(&path, original, "retained native refusal differs")
     }
 
     /// End a request the receipt door holds nothing for. One
@@ -399,9 +433,11 @@ impl Journal {
     ///
     /// Retired only when the receipt door holds the request's own
     /// original and the attempt is observed ended — the Empty original
-    /// of a pull that claimed nothing, or a claimed one the ordinary
+    /// of a pull that claimed nothing or a recorded resource refusal, each
+    /// with no planned run, or a claimed one the ordinary
     /// lifecycle's reads ([`attempt_ended_at`]) call ended: its planned
-    /// run absent or closed, its selected step no longer held by this
+    /// run absent, or closed and holding this same original
+    /// ([`ComparedRun`]), its selected step no longer held by this
     /// request's claim. A missing run is trusted only because of who could
     /// file it. The run id is minted here when the request opens, never
     /// the caller's and never the server's; no claim-next carries it; and
@@ -432,16 +468,34 @@ impl Journal {
         wanted: uuid::Uuid,
         content_base: Option<&str>,
     ) -> Result<Option<std::path::PathBuf>> {
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.request_id == wanted)
+        {
+            return Ok(None);
+        }
+        let refusal = format!("is not the caller's request {wanted}, and");
+        self.retire_settled(http, registered, &refusal, content_base)
+            .await
+    }
+
+    /// The one judgement every retirement shares: a caller's other request
+    /// above, and the explicit [`reconcile_at`]. `refusal` only words, in
+    /// a refusal, what the pending request was kept from.
+    async fn retire_settled(
+        &mut self,
+        http: &crate::machine_http::MachineClient,
+        registered: Option<&str>,
+        refusal: &str,
+        content_base: Option<&str>,
+    ) -> Result<Option<std::path::PathBuf>> {
         let Some(pending) = self.pending.clone() else {
             return Ok(None);
         };
-        if pending.request_id == wanted {
-            return Ok(None);
-        }
         let kept = |why: String| {
             anyhow::anyhow!(
-                "pending station pull {} at {} is not the caller's request {wanted}, and {why}; \
-                 it is kept, and nothing claimed",
+                "pending station pull {} at {} {refusal} {why}; it is kept, and nothing claimed",
                 pending.request_id,
                 pending.station
             )
@@ -449,6 +503,7 @@ impl Journal {
         let read = receipt_at(
             http,
             &self.base,
+            &pending.station,
             &self.actor,
             registered,
             pending.request_id,
@@ -459,27 +514,20 @@ impl Journal {
                 "the receipt door could not say whether it settled: {door:#}"
             ))
         })?;
-        let mut closed_run_metadata = None;
-        match read {
+        let settled = match read {
             ReceiptRead::None => return Ok(None),
             ReceiptRead::Empty if pending.receipt_json.is_some() => {
                 return Err(kept(
                     "the server holds an empty original for a request that recorded a claim".into(),
                 ));
             }
-            ReceiptRead::Empty => {}
+            ReceiptRead::Empty => {
+                planned_run_absent(http, &self.base, &self.actor, &pending)
+                    .await
+                    .map_err(|error| kept(format!("{error:#}")))?;
+                Settled::Unclaimed
+            }
             ReceiptRead::Recorded(original) => {
-                if !matches_request(
-                    &original,
-                    pending.request_id,
-                    &pending.station,
-                    &self.actor,
-                    registered,
-                ) {
-                    return Err(kept(
-                        "the stored original belongs to another request, station or actor".into(),
-                    ));
-                }
                 if pending
                     .receipt_json
                     .as_deref()
@@ -489,50 +537,77 @@ impl Journal {
                         "the stored original differs from the bytes this journal recorded".into(),
                     ));
                 }
-                match read_attempt_end(http, &self.base, &self.actor, &pending, &original, |run| {
-                    closed_run_metadata = Some(run["metadata"].clone());
-                })
-                .await
+                if original.get("outcome").is_some()
+                    || original.get("refused_step").is_some()
+                    || !original["claimed_step"].is_object()
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(kept(
+                    self.keep_settled_refusal(http, &pending, &original)
+                        .await
+                        .map_err(|error| kept(format!("{error:#}")))?;
+                    Settled::Unclaimed
+                } else {
+                    let end = read_attempt_end(
+                        http,
+                        &self.base,
+                        content_base,
+                        &self.actor,
+                        &pending,
+                        &original,
+                    )
+                    .await
+                    .map_err(|error| {
+                        kept(format!(
+                            "whether its attempt ended could not be read: {error:#}"
+                        ))
+                    })?;
+                    end.ok_or_else(|| {
+                        kept(
                             "its claim or its planned run is still live; their own lifecycle \
                              ends it"
                                 .into(),
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(kept(format!(
-                            "whether its attempt ended could not be read: {error:#}"
-                        )));
-                    }
+                        )
+                    })?
                 }
             }
-        }
+        };
         let evidence = self.keep_bytes(pending.request_id)?;
-        if let Some(metadata) = closed_run_metadata {
+        if let Settled::RunClosed(run) = &settled {
             // This retirement skips the ordinary dispatch retry. Recover
             // the same pins from the closed run we found under this lock
             // before clearing the journal (review 4977f03e F5).
+            let metadata = run.metadata();
             let run = pending.run_id.to_string();
-            let pins = if metadata.is_object() {
-                crate::dispatch_brief::reconcile_run_originals(
-                    http,
-                    &self.base,
-                    content_base,
-                    &self.actor,
-                    &run,
-                    &metadata,
-                )
-                .await
-            } else {
-                "WARNING: its retained originals are NOT pinned: the committed run has no metadata object".to_owned()
-            };
+            let pins = crate::dispatch_brief::reconcile_run_originals(
+                http,
+                &self.base,
+                content_base,
+                &self.actor,
+                &run,
+                metadata,
+            )
+            .await;
+            if pins.starts_with("WARNING") {
+                self.land(&pins_missed(&evidence), format!("{pins}\n").as_bytes())?;
+            }
             eprintln!("boss station pull: closed planned run {run} ({pins})");
         }
         self.save(None)?;
         Ok(Some(evidence))
+    }
+
+    async fn keep_settled_refusal(
+        &self,
+        http: &crate::machine_http::MachineClient,
+        pending: &Pending,
+        original: &SelectionReceipt,
+    ) -> Result<()> {
+        if !is_recorded_resource_refusal(original) {
+            bail!("the stored original does not establish a recorded resource refusal");
+        }
+        planned_run_absent(http, &self.base, &self.actor, pending).await?;
+        // The immutable refusal won the request. A later claim on its
+        // selected step cannot change that decision (backlog b1b5c0aa).
+        self.keep_refusal(pending.request_id, original.json())
     }
 
     /// Copy the journal file's own bytes, as they stand under the lock,
@@ -601,20 +676,7 @@ pub(crate) async fn claim_next_declining_at(
     let original = String::from_utf8(bytes).context("selection receipt was not UTF-8")?;
     if status == reqwest::StatusCode::CONFLICT
         && let Ok(receipt) = SelectionReceipt::from_json(original.clone())
-        && receipt["version"] == 2
-        && receipt["outcome"] == "resource-refused"
-        && receipt.get("owner_consumption_hash").is_some()
-        && receipt.get("claimed_step").is_none()
-        && receipt["selected"]["job_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
-        && receipt["selected"]["step_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
-        && receipt["refusal"].is_object()
-        && receipt["refused_step"]["status"] == "ready"
-        && receipt["refused_step"]["id"] == receipt["selected"]["step_id"]
-        && receipt["refused_step"]["job_id"] == receipt["selected"]["job_id"]
+        && is_recorded_resource_refusal(&receipt)
         && matches_request(&receipt, request_id, requested_station, actor, registered)
     {
         return Err(RecordedRefusal {
@@ -661,6 +723,25 @@ pub(crate) async fn claim_next_declining_at(
     Ok(Some(receipt))
 }
 
+/// Both the original conflict response and the receipt door can serve the
+/// same refusal. The caller separately checks the request, station and actor.
+fn is_recorded_resource_refusal(receipt: &SelectionReceipt) -> bool {
+    receipt["version"] == 2
+        && receipt["outcome"] == "resource-refused"
+        && receipt.get("owner_consumption_hash").is_some()
+        && receipt.get("claimed_step").is_none()
+        && receipt["selected"]["job_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && receipt["selected"]["step_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && receipt["refusal"].is_object()
+        && receipt["refused_step"]["status"] == "ready"
+        && receipt["refused_step"]["id"] == receipt["selected"]["step_id"]
+        && receipt["refused_step"]["job_id"] == receipt["selected"]["job_id"]
+}
+
 /// Whether an original is this pull's own. `station` is the station the
 /// pull ASKED at — the receipt's `station` — and never its
 /// `claim_station`: a pull at a group resolves to a queue in its subtree
@@ -678,6 +759,166 @@ fn matches_request(
         && names_puller(receipt["actor"].as_str(), actor, registered)
 }
 
+/// The planned run as the packet door serves it, or `None` on the door's
+/// own 404. Any other answer establishes neither: a bare 404 is another
+/// server's, and a wrong target answers instead of erroring.
+async fn read_planned_run(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    actor: &str,
+    pending: &Pending,
+) -> Result<Option<serde_json::Value>> {
+    let (status, body) = crate::sor_client::api_response_at_signed_with(
+        http,
+        base,
+        reqwest::Method::GET,
+        &format!("/api/jobs/{}", pending.run_id),
+        None,
+        crate::identity::Signature::As(actor.to_owned()),
+        &[],
+    )
+    .await
+    .context("reading the planned run during pull reconciliation")?;
+    if status == reqwest::StatusCode::NOT_FOUND && body.as_slice() == NOT_FOUND {
+        return Ok(None);
+    }
+    let run = (status == reqwest::StatusCode::OK)
+        .then(|| serde_json::from_slice::<serde_json::Value>(&body).ok())
+        .flatten()
+        .with_context(|| {
+            format!("the planned run read did not establish the run or its absence (HTTP {status})")
+        })?;
+    let run = match run.get("data") {
+        Some(data) => data.clone(),
+        None => run,
+    };
+    if run["id"].as_str() != Some(pending.run_id.to_string().as_str()) || run["kind"] != "agent-run"
+    {
+        bail!("planned run read returned a different record; pending request retained");
+    }
+    Ok(Some(run))
+}
+
+/// A request that claimed nothing filed no run. The receipt read controls
+/// for the instance, so a run that exists contradicts the original.
+async fn planned_run_absent(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    actor: &str,
+    pending: &Pending,
+) -> Result<()> {
+    if read_planned_run(http, base, actor, pending)
+        .await?
+        .is_some()
+    {
+        bail!("a planned run exists for a pull its original records as no claim");
+    }
+    Ok(())
+}
+
+/// WHY A PENDING REQUEST MAY BE LET GO, each reason read off the server.
+/// A closed planned run can be given only as a [`ComparedRun`], so no path
+/// ends a request on a run whose original it did not compare (review
+/// 3f21de99 F3 of car 2d14cf3a).
+enum Settled {
+    /// The original records no claim, and no run was filed for it.
+    Unclaimed,
+    /// It claimed a step the claim no longer holds, and filed no run.
+    NoRun,
+    /// Its run is closed and holds the served original.
+    RunClosed(ComparedRun),
+}
+
+use compared::ComparedRun;
+mod compared {
+    use super::{Pending, SelectionReceipt};
+    use anyhow::{Context, Result, bail};
+    use serde_json::Value;
+
+    /// The journal's lock is held for this read, so a store that never
+    /// answers must not hold it for ever.
+    const ORIGINAL_READ: std::time::Duration =
+        std::time::Duration::from_secs(if cfg!(test) { 10 } else { 60 });
+
+    /// A planned run read back whole and found to hold THIS request's
+    /// served original. The field is private to this module, so
+    /// [`ComparedRun::read`] is the only way to have one.
+    pub(super) struct ComparedRun {
+        metadata: Value,
+    }
+
+    impl ComparedRun {
+        /// Design 73e6ed27 Q2 asks for completion "for that same receipt,
+        /// run, and source step". The pending view passes over a name the
+        /// run does not carry and a reference it does not open; here each
+        /// name must be present and equal, and a reference is read through
+        /// the verified evidence reader, parts and all, and its bytes
+        /// compared with the served ones.
+        pub(super) async fn read(
+            http: &crate::machine_http::MachineClient,
+            base: &str,
+            content_base: Option<&str>,
+            pending: &Pending,
+            original: &SelectionReceipt,
+            run: &Value,
+        ) -> Result<Self> {
+            let metadata = &run["metadata"];
+            let next = &metadata["selected_by"]["next"];
+            let named = |what: &str, found: &Value, wanted: &[Option<&str>]| {
+                if found.is_string() && wanted.contains(&found.as_str()) {
+                    return Ok(());
+                }
+                bail!("the closed planned run does not name this pull's {what}")
+            };
+            let planned = pending.run_id.to_string();
+            let selected = &original["selected"];
+            let puller = [Some(pending.actor.as_str()), original["actor"].as_str()];
+            let (packet, step) = (selected["job_id"].as_str(), selected["step_id"].as_str());
+            named("agent", &metadata["agent"], &puller)?;
+            named("source packet", &metadata["packet"], &[packet])?;
+            named("claimed step", &metadata["claim_receipt"]["id"], &[step])?;
+            named("planned run id", &next["run_id"], &[Some(&planned)])?;
+            let cited = &next["receipt_json"];
+            let retained = if let Some(text) = cited.as_str() {
+                text.to_owned()
+            } else if cited.get(boss_core::evidence::EVIDENCE_KEY).is_some() {
+                let content = match content_base {
+                    Some(content) => content.to_owned(),
+                    None => crate::tenant_publish::service_on_door(base, "content")?,
+                };
+                let file = cited[boss_core::evidence::EVIDENCE_KEY]["file_id"]
+                    .as_str()
+                    .unwrap_or("(none named)");
+                tokio::time::timeout(
+                    ORIGINAL_READ,
+                    crate::dispatch_brief::read_at(http, &content, &pending.actor, cited),
+                )
+                .await
+                .context("the content service did not answer in time")
+                .and_then(|read| read)
+                .with_context(|| {
+                    format!(
+                        "the closed planned run's original, file {file}, could not be read and \
+                         verified"
+                    )
+                })?
+            } else {
+                bail!("the closed planned run records no native selection original");
+            };
+            if retained != original.json() {
+                bail!("the closed planned run's retained original differs from the served one");
+            }
+            Ok(Self {
+                metadata: metadata.clone(),
+            })
+        }
+
+        pub(super) fn metadata(&self) -> &Value {
+            &self.metadata
+        }
+    }
+}
+
 /// Only fresh server observations can retire a pending transport attempt.
 pub(crate) async fn attempt_ended_at(
     http: &crate::machine_http::MachineClient,
@@ -686,54 +927,24 @@ pub(crate) async fn attempt_ended_at(
     pending: &Pending,
     receipt: &SelectionReceipt,
 ) -> Result<bool> {
-    read_attempt_end(http, base, actor, pending, receipt, |_| {}).await
+    let end = read_attempt_end(http, base, None, actor, pending, receipt).await?;
+    Ok(end.is_some())
 }
 
-/// Observe the closed run from the same signed read used to judge the
-/// attempt. A caller uses that snapshot only after the source step also
-/// confirms the attempt has ended.
+/// How a claimed attempt ended, or `None` while its run or its claim is
+/// live. A closed run is compared last, with the snapshot this judged, so
+/// the content service is asked only about an attempt that has ended.
 async fn read_attempt_end(
     http: &crate::machine_http::MachineClient,
     base: &str,
+    content_base: Option<&str>,
     actor: &str,
     pending: &Pending,
     receipt: &SelectionReceipt,
-    observe_closed_run: impl FnOnce(&serde_json::Value),
-) -> Result<bool> {
-    async fn get(
-        http: &crate::machine_http::MachineClient,
-        base: &str,
-        actor: &str,
-        path: &str,
-    ) -> Result<Option<serde_json::Value>> {
-        crate::sor_client::api_at_signed(
-            http,
-            base,
-            reqwest::Method::GET,
-            path,
-            None,
-            crate::identity::Signature::As(actor.to_owned()),
-        )
-        .await
-    }
-    match get(http, base, actor, &format!("/api/jobs/{}", pending.run_id)).await {
-        Err(error) if format!("{error:#}").contains("-> 404 Not Found") => {}
-        Err(error) => {
-            return Err(error.context("reading the planned run during pull reconciliation"));
-        }
-        Ok(Some(run)) => {
-            let run = run.get("data").unwrap_or(&run);
-            if run["id"].as_str() != Some(pending.run_id.to_string().as_str())
-                || run["kind"] != "agent-run"
-            {
-                bail!("planned run read returned a different record; pending request retained");
-            }
-            if run["status"] != "closed" {
-                return Ok(false);
-            }
-            observe_closed_run(run);
-        }
-        Ok(None) => bail!("planned run read answered no record; pending request retained"),
+) -> Result<Option<Settled>> {
+    let run = read_planned_run(http, base, actor, pending).await?;
+    if run.as_ref().is_some_and(|run| run["status"] != "closed") {
+        return Ok(None);
     }
     let packet = receipt["selected"]["job_id"]
         .as_str()
@@ -741,9 +952,16 @@ async fn read_attempt_end(
     let step_id = receipt["selected"]["step_id"]
         .as_str()
         .context("original has no selected step")?;
-    let source = get(http, base, actor, &format!("/api/jobs/{packet}"))
-        .await?
-        .context("source read answered no record")?;
+    let source = crate::sor_client::api_at_signed(
+        http,
+        base,
+        reqwest::Method::GET,
+        &format!("/api/jobs/{packet}"),
+        None,
+        crate::identity::Signature::As(actor.to_owned()),
+    )
+    .await?
+    .context("source read answered no record")?;
     if crate::envelope::job_id(&source) != Some(packet) {
         bail!("source read returned another packet; pending request retained");
     }
@@ -751,11 +969,33 @@ async fn read_attempt_end(
         .into_iter()
         .find(|step| step["id"] == step_id)
         .context("selected source step is unavailable; pending request retained")?;
-    match step["status"].as_str() {
-        Some("ready" | "completed" | "skipped") => Ok(true),
-        Some("active") => taken_by_another(pending, receipt, step),
-        _ => Ok(false),
+    let over = match step["status"].as_str() {
+        Some("ready" | "completed" | "skipped") => true,
+        Some("active") => taken_by_another(pending, receipt, step)?,
+        _ => false,
+    };
+    if !over {
+        return Ok(None);
     }
+    let Some(run) = run else {
+        // The door answers one 404 for no run and for one outside this
+        // actor's read scope. The id reaches the server only when the run
+        // is filed, so a source step carrying it, as its tie or in a
+        // release's record, says there is one this actor could not read.
+        if step["metadata"]
+            .to_string()
+            .contains(&pending.run_id.to_string())
+        {
+            bail!(
+                "the source step names the planned run {}, which the run read answered as absent",
+                pending.run_id
+            );
+        }
+        return Ok(Some(Settled::NoRun));
+    };
+    ComparedRun::read(http, base, content_base, pending, receipt, &run)
+        .await
+        .map(|run| Some(Settled::RunClosed(run)))
 }
 
 /// An active step can be held by another request or a named claim
@@ -793,7 +1033,7 @@ fn taken_by_another(
 // read-only half the design decided first. It reads; it never ends an
 // entry. Retiring one needs a durable server-owned outcome or the
 // ordinary lifecycle's completion (design 73e6ed27 Q1/Q2), and neither
-// is a read at one moment.
+// is a read at one moment. [`reconcile_at`] is the other half.
 
 /// What the actor's journal on one jobs instance holds, read for the
 /// pending view.
@@ -1234,8 +1474,9 @@ pub(crate) fn render(
          \x20 recorded    {recorded}\n\
          \x20 read at     {at}\n\
          evidence: {outcome}\n\
-         nothing was claimed, filed, released or written: the entry stays pending, and only \
-         the ordinary lifecycle or a durable server-owned outcome may end it (design 73e6ed27)\n",
+         nothing was claimed, filed, released or written: the entry stays pending until \
+         the ordinary lifecycle ends it, or `boss station pending --reconcile` retires it once \
+         the server shows it settled (design 73e6ed27)\n",
         pending.actor,
         pending.base,
         path.display(),
@@ -1310,6 +1551,161 @@ pub(crate) async fn show_pending(clock: impl Fn() -> chrono::DateTime<chrono::Ut
         Some(why) => bail!("{why}"),
         None => Ok(()),
     }
+}
+
+// ---- THE EXPLICIT RECONCILIATION (backlog b1b5c0aa, design 73e6ed27) ----
+
+/// The receipt door's "none held", which is a read at one moment.
+const UNHELD: &str =
+    "the server holds no receipt for it, and an original still in flight could commit";
+
+/// What the pending view's evidence leaves unknown, unread or partial, in
+/// words, when that alone keeps the marker. EVERY VARIANT AND EVERY FIELD
+/// IS NAMED HERE, with no `..` and no wildcard, so one added to the view
+/// does not compile until its author says whether it keeps the marker: car
+/// 2d14cf3a came back three times for a shape nobody had asked about.
+/// `None` clears nothing by itself. The entry goes only on a [`Settled`],
+/// which reads and compares again what the view did not.
+fn unestablished(evidence: &Evidence) -> Option<String> {
+    let names = |original: &OriginalView| {
+        let OriginalView {
+            // Digests and names the served original in the view's text.
+            sha256: _,
+            // Compared with the signer and its registered id by `receipt_at`.
+            actor: _,
+            packet,
+            step,
+        } = original;
+        match (packet, step) {
+            (None, _) => Some("the stored original names no selected packet".to_owned()),
+            (_, None) => Some("the stored original names no selected step".to_owned()),
+            (Some(_), Some(_)) => None,
+        }
+    };
+    match evidence {
+        Evidence::Stored { original, standing } => match standing {
+            // It selected nothing, so it names no packet or step.
+            Standing::Empty => None,
+            Standing::Claimed(Some(_)) => names(original),
+            Standing::Claimed(None) => names(original)
+                .or_else(|| Some("the stored original names no claim station".to_owned())),
+            // Its whole shape is judged by `is_recorded_resource_refusal`.
+            Standing::Unclaimed(outcome) if outcome == "resource-refused" => names(original),
+            Standing::Unclaimed(outcome) => names(original).or_else(|| {
+                Some(format!(
+                    "the stored original's outcome {outcome} is not one that ends a request"
+                ))
+            }),
+        },
+        Evidence::Linked {
+            original,
+            run_status,
+            // Never trusted, true or false: a closed run's original is read
+            // and compared by `ComparedRun::read`, or the entry stays.
+            original_compared: _,
+        } => names(original).or_else(|| {
+            (run_status != "closed").then(|| {
+                format!("its planned run is {run_status}, not closed, so it reads as still live")
+            })
+        }),
+        Evidence::NoReceiptObserved => Some(UNHELD.to_owned()),
+        Evidence::Unavailable(why) => Some(format!(
+            "the server's evidence is unavailable or contradictory ({why})"
+        )),
+    }
+}
+
+/// RECONCILING IS AN ACT OF ITS OWN (design 73e6ed27: "Permit only an
+/// explicit operation on the currently locked pending tuple", with "no
+/// path to candidate selection, claim-next, run creation, release"). Under
+/// the journal's lock it reads the evidence twice over: the pending view's
+/// own judgement ([`inspect_at`]), so what `boss station pending` calls
+/// contradictory is never retired beside it, then the ordinary lifecycle's
+/// ([`Journal::retire_settled`]), which also reads the original a closed
+/// run retains and compares it with the served one. An entry both show
+/// settled is kept beside the journal and cleared; anything else leaves it
+/// as it stood and says why. Only GETs reach the jobs API and no request
+/// opens, so the pull that was blocked is a separate command; a closed
+/// run's retained originals are pinned first, as the ordinary retry pins
+/// them. (Until review dd77d980 F1 of car 2d14cf3a, a pull naming another
+/// station did both at once.)
+pub(crate) async fn reconcile_at(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    actor: &str,
+    root: &std::path::Path,
+) -> Result<String> {
+    reconcile_with_content(http, base, actor, root, None).await
+}
+
+async fn reconcile_with_content(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    actor: &str,
+    root: &std::path::Path,
+    content_base: Option<&str>,
+) -> Result<String> {
+    let mut journal = Journal::open_at(root, base, actor)?;
+    let Some(pending) = journal.pending.clone() else {
+        return Ok(format!(
+            "no pending station pull for {actor} on {base}; nothing read from the server\n"
+        ));
+    };
+    let (request, station) = (pending.request_id, &pending.station);
+    let kept = |why: String| {
+        anyhow::anyhow!(
+            "pending station pull {request} at {station} is not reconciled: {why}; it is kept, \
+             and nothing claimed"
+        )
+    };
+    let evidence = inspect_at(http, base, &pending).await;
+    unestablished(&evidence).map_or(Ok(()), |why| Err(kept(why)))?;
+    let agents = crate::dispatch_launch::agents_at(http, base, actor)
+        .await
+        .map_err(|error| {
+            kept(format!(
+                "the agents registry, which says whose original it is, could not be read: \
+                 {error:#}"
+            ))
+        })?;
+    let registered = crate::dispatch::resolve_agent(&agents, actor);
+    let evidence = journal
+        .retire_settled(
+            http,
+            registered.as_deref(),
+            "is not reconciled:",
+            content_base,
+        )
+        .await?
+        .ok_or_else(|| kept(UNHELD.into()))?;
+    Ok(format!(
+        "reconciled station pull {request} at {station}: the server shows it settled, so the \
+         journal let it go; its entry is kept at {}\n\
+         nothing was claimed or pulled: a pull is a separate command\n",
+        evidence.display()
+    ))
+}
+
+/// `boss station pending --reconcile`: [`reconcile_at`] for the actor a
+/// pull signs as, on the instance a pull reads. Exits nonzero, keeping the
+/// entry, on anything short of a settled one.
+pub(crate) async fn reconcile_pending() -> Result<()> {
+    let base = crate::sor_client::resolve_jobs_base(None)?;
+    let actor = crate::identity::sign(&reqwest::Method::POST, "/api/jobs")?;
+    let http = crate::sor_client::machine_client()?;
+    print!(
+        "{}",
+        reconcile_at(&http, &base, &actor, &journal_root()?).await?
+    );
+    Ok(())
+}
+
+/// Where a retirement records the originals it could not pin: beside the
+/// retired entry's archive, under that archive's own name.
+fn pins_missed(archive: &std::path::Path) -> std::path::PathBuf {
+    let mut name = archive.as_os_str().to_owned();
+    name.push(".pins-missed.txt");
+    name.into()
 }
 
 #[cfg(test)]
@@ -1485,7 +1881,7 @@ mod tests {
                 .into_boxed_str(),
         );
         let (base, served) = crate::sor_client::stub::one_response("404 Not Found", own).await;
-        let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
+        let read = receipt_at(&http, &base, "company", "agent-codex", None, request_id()).await;
         let request = served.await.unwrap().unwrap();
         assert!(matches!(read, Ok(ReceiptRead::None)), "{read:?}");
         assert!(request.starts_with(&format!("GET /api/stations/claims/{} ", request_id())));
@@ -1510,7 +1906,7 @@ mod tests {
             ),
         ] {
             let (base, served) = crate::sor_client::stub::one_response(status, body).await;
-            let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
+            let read = receipt_at(&http, &base, "company", "agent-codex", None, request_id()).await;
             assert!(served.await.unwrap().is_some());
             assert!(
                 read.is_err(),
@@ -1518,7 +1914,7 @@ mod tests {
             );
         }
         let (base, served) = crate::sor_client::stub::one_response("200 OK", ORIGINAL).await;
-        let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
+        let read = receipt_at(&http, &base, "company", "agent-codex", None, request_id()).await;
         assert!(served.await.unwrap().is_some());
         assert!(matches!(read, Ok(ReceiptRead::Recorded(_))), "{read:?}");
     }
@@ -1645,11 +2041,19 @@ mod tests {
             );
         }
         let (base, served) = crate::sor_client::stub::one_response("200 OK", ALIAS_ORIGINAL).await;
-        let read = receipt_at(&http, &base, alias, Some("agent-claude"), request_id()).await;
+        let read = receipt_at(
+            &http,
+            &base,
+            "algedonic",
+            alias,
+            Some("agent-claude"),
+            request_id(),
+        )
+        .await;
         assert!(served.await.unwrap().is_some());
         assert!(matches!(read, Ok(ReceiptRead::Recorded(_))), "{read:?}");
         let (base, served) = crate::sor_client::stub::one_response("200 OK", ALIAS_ORIGINAL).await;
-        let read = receipt_at(&http, &base, alias, None, request_id()).await;
+        let read = receipt_at(&http, &base, "algedonic", alias, None, request_id()).await;
         assert!(served.await.unwrap().is_some());
         assert!(read.is_err(), "an unregistered alias owns no other id");
     }
@@ -1680,14 +2084,26 @@ mod tests {
         };
         let (base, served) =
             crate::sor_client::stub::one_response("200 OK", empty("agent-codex")).await;
-        let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
+        let read = receipt_at(&http, &base, "build", "agent-codex", None, request_id()).await;
         assert!(served.await.unwrap().is_some());
         assert!(matches!(read, Ok(ReceiptRead::Empty)), "{read:?}");
         let (base, served) =
             crate::sor_client::stub::one_response("200 OK", empty("agent-other")).await;
-        let read = receipt_at(&http, &base, "agent-codex", None, request_id()).await;
+        let read = receipt_at(&http, &base, "build", "agent-codex", None, request_id()).await;
         assert!(served.await.unwrap().is_some());
         assert!(read.is_err(), "another actor's Empty original: {read:?}");
+        // Review dd77d980 F2: nor one asked at another station, whichever
+        // outcome it is reduced to.
+        for original in [empty("agent-codex"), ORIGINAL] {
+            let (base, served) = crate::sor_client::stub::one_response("200 OK", original).await;
+            let read = receipt_at(&http, &base, "scoping", "agent-codex", None, request_id()).await;
+            assert!(served.await.unwrap().is_some());
+            let said = format!("{:#}", read.unwrap_err());
+            assert!(
+                said.contains("another request, station or actor") && said.contains("scoping"),
+                "{said}"
+            );
+        }
     }
 
     // ---- THE PENDING VIEW (backlog b1b5c0aa, design 73e6ed27) ----
@@ -1727,15 +2143,28 @@ mod tests {
     fn run_for(pending: &Pending, original: serde_json::Value) -> String {
         serde_json::json!({
             "id": pending.run_id, "kind": "agent-run", "status": "open",
-            "metadata": {"packet": "packet-1", "claim_receipt": {"id": "step-1"},
+            "metadata": {"agent": pending.actor,
+                         "packet": "packet-1", "claim_receipt": {"id": "step-1"},
                          "selected_by": {"next": {"run_id": pending.run_id,
                                                   "receipt_json": original}}},
         })
         .to_string()
     }
 
-    /// The packet door's one 404 body (`boss-jobs` `packet_not_found`).
-    const NOT_FOUND: &[u8] = b"job not found";
+    /// [`run_for`], closed: a finished run still naming its original.
+    fn closed_run(pending: &Pending, original: serde_json::Value) -> serde_json::Value {
+        let mut run: serde_json::Value = serde_json::from_str(&run_for(pending, original)).unwrap();
+        run["status"] = serde_json::json!("closed");
+        run
+    }
+
+    /// [`closed_run`], holding `brief` among its originals.
+    fn closed_run_with_brief(pending: &Pending, brief: &serde_json::Value) -> serde_json::Value {
+        let original = original_for(pending, "build", "agent-codex");
+        let mut run = closed_run(pending, serde_json::json!(original));
+        run["metadata"]["brief"] = brief.clone();
+        run
+    }
 
     fn sha(bytes: &str) -> String {
         use sha2::{Digest, Sha256};
@@ -2057,8 +2486,23 @@ mod tests {
     /// delivery") — and the journal's own files left as they were.
     async fn viewed(actor: &str, answers: impl Fn(&Pending) -> Answers) -> PendingView {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        view_from_listener(listener, actor, answers).await
+    }
+
+    fn fixture_journal_root() -> std::path::PathBuf {
+        // The OS can reuse a loopback port for a different fixture. Its
+        // previous journal's key can then match even after its server exits.
+        boss_testing::scratch_dir("boss-station-pull-fixture")
+    }
+
+    async fn view_from_listener(
+        listener: tokio::net::TcpListener,
+        actor: &str,
+        answers: impl Fn(&Pending) -> Answers,
+    ) -> PendingView {
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut journal = Journal::open(&base, actor).unwrap();
+        let root = fixture_journal_root();
+        let mut journal = Journal::open_at(&root, &base, actor).unwrap();
         let pending = journal.request("build").unwrap();
         drop(journal);
         let (receipt, run) = answers(&pending);
@@ -2077,7 +2521,6 @@ mod tests {
             async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let root = journal_root().unwrap();
         let before = files_of(&root, &journal_key(&base, actor));
         assert_eq!(before.len(), 2, "the journal and its lock: {before:?}");
         let http = crate::sor_client::machine_client().unwrap();
@@ -2120,6 +2563,34 @@ mod tests {
                 (name, (std::fs::read(entry.path()).unwrap(), written))
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn the_pending_view_fixture_has_its_own_journal_directory() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let actor = "agent-codex";
+        let key = journal_key(&base, actor);
+        let earlier_root = fixture_journal_root();
+        // Gate 43776814 saw a retirement archive left by a different
+        // fixture that used this same actor and loopback address.
+        let mut earlier = Journal::open_at(&earlier_root, &base, actor).unwrap();
+        let request = earlier.request("build").unwrap().request_id;
+        let archive = earlier.keep_bytes(request).unwrap();
+        earlier.handed().unwrap();
+        drop(earlier);
+        assert!(archive.is_file());
+        let before = files_of(&earlier_root, &key);
+
+        view_from_listener(listener, actor, |pending| {
+            (
+                (404, none_held(pending)),
+                (404, String::from_utf8(NOT_FOUND.to_vec()).unwrap()),
+            )
+        })
+        .await;
+
+        assert_eq!(files_of(&earlier_root, &key), before);
     }
 
     /// OVER THE WIRE THE VIEW ONLY READS, and only its two doors, for an
@@ -2398,14 +2869,9 @@ mod tests {
             let (retired, _, pending, _, journal) =
                 settling_with_content(true, Some(&content), move |pending, method, path| {
                     if method == "GET" && path == format!("/api/jobs/{}", pending.run_id) {
-                        return Some((
-                            200,
-                            json!({
-                                "id": pending.run_id, "kind": "agent-run", "status": status,
-                                "metadata": {"brief": brief}
-                            })
-                            .to_string(),
-                        ));
+                        let mut run = closed_run_with_brief(pending, &brief);
+                        run["status"] = json!(status);
+                        return Some((200, run.to_string()));
                     }
                     handed_back(pending, method, path)
                 })
@@ -2455,22 +2921,21 @@ mod tests {
         let (retired, reads, _, before, journal) =
             settling_with_content(true, Some(&content), move |pending, method, path| {
                 if method == "GET" && path == format!("/api/jobs/{}", pending.run_id) {
-                    return Some((
-                        200,
-                        json!({
-                            "id": pending.run_id, "kind": "agent-run", "status": "closed",
-                            "metadata": {"brief": {
-                                "kind": "attachment", "file_id": file, "sha256": sha("brief"),
-                                "size_bytes": 5, "encoding": "utf-8"
-                            }}
-                        })
-                        .to_string(),
-                    ));
+                    let brief = json!({
+                        "kind": "attachment", "file_id": file, "sha256": sha("brief"),
+                        "size_bytes": 5, "encoding": "utf-8"
+                    });
+                    return Some((200, closed_run_with_brief(pending, &brief).to_string()));
                 }
                 handed_back(pending, method, path)
             })
             .await;
         let archive = retired.unwrap().expect("the settled request retires");
+        // What was left unpinned is on file beside the entry it was for,
+        // not only on a terminal (review a166660f F1).
+        let missed = std::fs::read_to_string(pins_missed(&archive)).unwrap();
+        assert!(missed.contains(&file.to_string()), "{missed}");
+        assert!(missed.contains("test policy denied this pin"), "{missed}");
         assert_eq!(std::fs::read(archive).unwrap(), before);
         assert!(journal.pending_station().is_none());
         assert!(reads.iter().all(|call| call.starts_with("GET ")));
@@ -2506,9 +2971,9 @@ mod tests {
     }
 
     /// The journal's files beside its own two, under one actor's key.
-    fn kept_beside(base: &str, actor: &str) -> Vec<String> {
-        let key = journal_key(base, actor);
-        files_of(&journal_root().unwrap(), &key)
+    fn kept_beside(journal: &Journal) -> Vec<String> {
+        let key = journal_key(&journal.base, &journal.actor);
+        files_of(journal.path.parent().unwrap(), &key)
             .into_keys()
             .filter(|name| *name != format!("{key}.json") && *name != format!("{key}.lock"))
             .collect()
@@ -2539,8 +3004,18 @@ mod tests {
         answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
     ) -> Settlement {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        settling_from_listener(listener, recorded, content_base, answers).await
+    }
+
+    async fn settling_from_listener(
+        listener: tokio::net::TcpListener,
+        recorded: bool,
+        content_base: Option<&str>,
+        answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Settlement {
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let root = fixture_journal_root();
+        let mut journal = Journal::open_at(&root, &base, "agent-codex").unwrap();
         let pending = journal.request("build").unwrap();
         if recorded {
             journal
@@ -2555,7 +3030,7 @@ mod tests {
             // can open this journal, so none can create the planned run
             // between the read that found it absent and the retirement.
             if path == format!("/api/jobs/{}", route_pending.run_id)
-                && Journal::open(&route_base, "agent-codex").is_ok()
+                && Journal::open_at(&root, &route_base, "agent-codex").is_ok()
             {
                 return (
                     500,
@@ -2617,6 +3092,116 @@ mod tests {
         (path == "/api/jobs/packet-1")
             .then_some((200, source))
             .or_else(|| handed_back(pending, method, path))
+    }
+
+    fn recorded_refusal(pending: &Pending) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let mut original: Value =
+            serde_json::from_str(&original_for(pending, "build", "agent-codex")).unwrap();
+        let mut step = original
+            .as_object_mut()
+            .unwrap()
+            .remove("claimed_step")
+            .unwrap();
+        step["status"] = json!("ready");
+        step.as_object_mut().unwrap().remove("assignee_id");
+        original["refused_step"] = step;
+        original["outcome"] = json!("resource-refused");
+        original["refusal"] = json!({"pool": "builder", "reason": "slot-kept"});
+        original["owner_consumption"] = json!({"version": 1});
+        original["owner_consumption_hash"] = json!(boss_core::evidence::sha256_hex(
+            &boss_core::job::canonical_json_bytes(&original["owner_consumption"])
+        ));
+        original
+    }
+
+    #[tokio::test]
+    async fn a_recorded_refusal_retires_after_the_lost_reply_even_if_the_step_is_active() {
+        let (retired, sent, pending, before, journal) = settling(false, |pending, method, path| {
+            if path == format!("/api/stations/claims/{}", pending.request_id) {
+                return Some((200, recorded_refusal(pending).to_string()));
+            }
+            if path == "/api/jobs/packet-1" {
+                return Some((
+                    200,
+                    held_by(
+                        "agent-other",
+                        serde_json::json!({"claim_request": OTHER_REQUEST}),
+                    ),
+                ));
+            }
+            handed_back(pending, method, path)
+        })
+        .await;
+        let kept = retired.unwrap().expect("the recorded refusal retires");
+        assert_eq!(std::fs::read(kept).unwrap(), before);
+        assert!(journal.pending_station().is_none());
+        let original = recorded_refusal(&pending).to_string();
+        let digest = sha(&original);
+        let refusal = journal
+            .path
+            .with_extension(format!("{}.{digest}.refused.json", pending.request_id));
+        assert_eq!(std::fs::read(refusal).unwrap(), original.as_bytes());
+        assert_eq!(
+            sent,
+            [
+                format!("GET /api/stations/claims/{}", pending.request_id),
+                format!("GET /api/jobs/{}", pending.run_id)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_refusal_needs_unambiguous_no_claim_evidence() {
+        use serde_json::json;
+
+        for case in [
+            "legacy",
+            "wrong step",
+            "missing refusal",
+            "with claim",
+            "unread run",
+            "bare run 404",
+            "open run",
+            "closed run",
+            "different local bytes",
+        ] {
+            let (retired, sent, _, before, journal) =
+                settling(case == "different local bytes", move |pending, method, path| {
+                    if path == format!("/api/stations/claims/{}", pending.request_id) {
+                        let mut original = recorded_refusal(pending);
+                        match case {
+                            "legacy" => original["version"] = json!(1),
+                            "wrong step" => original["refused_step"]["id"] = json!("different"),
+                            "missing refusal" => original["refusal"] = json!(null),
+                            "with claim" => original["claimed_step"] = json!(null),
+                            _ => {}
+                        }
+                        return Some((200, original.to_string()));
+                    }
+                    if path == format!("/api/jobs/{}", pending.run_id) {
+                        match case {
+                            "unread run" => return Some((503, "unavailable".into())),
+                            "bare run 404" => return Some((404, String::new())),
+                            "open run" | "closed run" => {
+                                let status = if case == "open run" { "open" } else { "closed" };
+                                return Some((
+                                    200,
+                                    json!({"id": pending.run_id, "kind": "agent-run", "status": status})
+                                        .to_string(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    handed_back(pending, method, path)
+                })
+                .await;
+            assert!(retired.is_err(), "{case}");
+            assert!(sent.iter().all(|line| line.starts_with("GET ")), "{case}");
+            assert_eq!(std::fs::read(&journal.path).unwrap(), before, "{case}");
+            assert!(kept_beside(&journal).is_empty(), "{case}");
+        }
     }
 
     /// A CLAIM HANDED BACK AND TAKEN BY SOMEONE ELSE IS SETTLED FOR THIS
@@ -2692,11 +3277,16 @@ mod tests {
 
     /// The doors of a request the station recorded as an empty pull.
     fn recorded_empty(pending: &Pending, _: &str, path: &str) -> Option<(u16, String)> {
+        empty_asked_at("build", pending, path)
+    }
+
+    /// The same door, its Empty original asked at `station`.
+    fn empty_asked_at(station: &str, pending: &Pending, path: &str) -> Option<(u16, String)> {
         (path == format!("/api/stations/claims/{}", pending.request_id)).then(|| {
             let original = serde_json::json!({
                 "version": 2, "event_id": "0b9d2a61-6f0e-4c39-9d8e-2a52a0c2d0b1",
                 "request_id": pending.request_id, "actor": "agent-codex",
-                "station": {"name": "build"}, "outcome": "empty",
+                "station": {"name": station}, "outcome": "empty",
                 "check_at": "2026-12-14T02:00:00Z",
             });
             (200, original.to_string())
@@ -2707,14 +3297,14 @@ mod tests {
     /// it, and a contradiction is kept to be read (review 4977f03e F3).
     #[tokio::test]
     async fn an_empty_original_against_a_recorded_claim_is_kept() {
-        let (retired, _, pending, before, mut journal) = settling(true, recorded_empty).await;
+        let (retired, _, _, before, mut journal) = settling(true, recorded_empty).await;
         let said = format!("{:#}", retired.unwrap_err());
         assert!(
             said.contains("empty original for a request that recorded a claim"),
             "{said}"
         );
         assert_eq!(std::fs::read(&journal.path).unwrap(), before);
-        assert!(kept_beside(&pending.base, "agent-codex").is_empty());
+        assert!(kept_beside(&journal).is_empty());
         journal.handed().unwrap();
     }
 
@@ -2730,7 +3320,7 @@ mod tests {
     async fn settled_at_the_server() -> (crate::machine_http::MachineClient, Journal, Pending) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let mut journal = Journal::open_at(&fixture_journal_root(), &base, "agent-codex").unwrap();
         let pending = journal.request("build").unwrap();
         let of = pending.clone();
         serve_on(listener, move |method, path| {
@@ -2897,8 +3487,8 @@ mod tests {
     async fn a_settled_request_whose_planned_run_closed_lets_go() {
         let (retired, _, _, _, journal) = settling(true, |pending, method, path| {
             if path == format!("/api/jobs/{}", pending.run_id) {
-                let run = serde_json::json!({"id": pending.run_id, "kind": "agent-run",
-                                             "status": "closed"});
+                let original = original_for(pending, "build", "agent-codex");
+                let run = closed_run(pending, serde_json::json!(original));
                 return Some((200, run.to_string()));
             }
             (path == "/api/jobs/packet-1")
@@ -2914,7 +3504,7 @@ mod tests {
     /// claimed, and the request ended as a 204 would have ended it.
     #[tokio::test]
     async fn a_request_the_station_recorded_empty_lets_go() {
-        let (retired, sent, pending, before, journal) = settling(false, recorded_empty).await;
+        let (retired, sent, pending, before, journal) = settling(false, empty_without_a_run).await;
         let kept = retired
             .unwrap()
             .expect("an empty original ends its request");
@@ -2922,7 +3512,10 @@ mod tests {
         assert!(journal.pending_station().is_none());
         assert_eq!(
             sent,
-            vec![format!("GET /api/stations/claims/{}", pending.request_id)]
+            vec![
+                format!("GET /api/stations/claims/{}", pending.request_id),
+                format!("GET /api/jobs/{}", pending.run_id),
+            ]
         );
     }
 
@@ -2946,7 +3539,7 @@ mod tests {
             "one read of the receipt door, and nothing else"
         );
         assert_eq!(std::fs::read(&journal.path).unwrap(), before);
-        assert!(kept_beside(&pending.base, "agent-codex").is_empty());
+        assert!(kept_beside(&journal).is_empty());
         let wanted = uuid::Uuid::new_v4();
         let refused = format!(
             "{:#}",
@@ -2969,7 +3562,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_not_shown_settled_is_kept() {
         type Doors = fn(&Pending, &str, &str) -> Option<(u16, String)>;
-        let cases: [(&str, bool, Doors, &str); 14] = [
+        let cases: [(&str, bool, Doors, &str); 15] = [
             (
                 "its claim is still held",
                 false,
@@ -3008,6 +3601,14 @@ mod tests {
                         .then(|| (200, original_for(pending, "engineering", "agent-codex")))
                         .or_else(|| handed_back(pending, method, path))
                 },
+                "another request, station or actor",
+            ),
+            // Review dd77d980 F2: an Empty original was reduced to its
+            // outcome before its station was compared.
+            (
+                "the empty original was asked at another station",
+                false,
+                |pending, _, path| empty_asked_at("engineering", pending, path),
                 "another request, station or actor",
             ),
             (
@@ -3148,11 +3749,58 @@ mod tests {
             );
             assert_eq!(journal.pending_station(), Some("build"), "{case}");
             assert!(
-                kept_beside(&pending.base, "agent-codex").is_empty(),
+                kept_beside(&journal).is_empty(),
                 "{case}: nothing is retired, so nothing is kept beside it"
             );
             journal.handed().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_settlement_fixture_ignores_a_previous_journal_at_the_same_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let actor = "agent-codex";
+        // Simulate a previous listener that left its recorded claim under
+        // this address, as in gate e09b127f. No OS port reuse is needed.
+        let mut earlier = Journal::open(&base, actor).unwrap();
+        let earlier_pending = earlier.request("build").unwrap();
+        earlier
+            .remember(&original_for(&earlier_pending, "build", actor))
+            .unwrap();
+        let earlier_path = earlier.path.clone();
+        let earlier_bytes = std::fs::read(&earlier_path).unwrap();
+        drop(earlier);
+
+        let (retired, sent, pending, before, journal) =
+            settling_from_listener(listener, false, None, |pending, method, path| {
+                let nil = serde_json::json!({"claim_request": uuid::Uuid::nil(),
+                                             "agent_run": OTHER_RUN});
+                stamped(pending, method, path, held_by("agent-claude-b", nil))
+            })
+            .await;
+        let fixture_bytes = std::fs::read(&journal.path).unwrap();
+        let kept = kept_beside(&journal);
+        drop(journal);
+        let bytes_after = std::fs::read(&earlier_path).unwrap();
+        Journal::open(&base, actor).unwrap().handed().unwrap();
+
+        let said = format!("{:#}", retired.unwrap_err());
+        assert!(said.contains("could not be read"), "{said}");
+        assert!(said.contains(&pending.request_id.to_string()), "{said}");
+        assert!(said.contains("nothing claimed"), "{said}");
+        assert_ne!(pending.request_id, earlier_pending.request_id);
+        assert_eq!(fixture_bytes, before);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(bytes_after, earlier_bytes);
+        assert_eq!(
+            sent,
+            [
+                format!("GET /api/stations/claims/{}", pending.request_id),
+                format!("GET /api/jobs/{}", pending.run_id),
+                "GET /api/jobs/packet-1".into(),
+            ]
+        );
     }
 
     /// THE PLANNED RUN ID IS MINTED HERE, AND ONLY HERE. The design says
@@ -3169,7 +3817,8 @@ mod tests {
     async fn the_planned_run_id_is_minted_by_the_journal_alone() {
         let (base, served) = crate::sor_client::stub::one_response("204 No Content", "").await;
         let wanted = uuid::Uuid::new_v4();
-        let mut journal = Journal::open(&base, "agent-codex").unwrap();
+        let root = fixture_journal_root();
+        let mut journal = Journal::open_at(&root, &base, "agent-codex").unwrap();
         let pending = journal.request_as("build", Some(wanted)).unwrap();
         assert!(
             pending.run_id != wanted
@@ -3183,7 +3832,7 @@ mod tests {
             "and the request's replay keeps it"
         );
         assert!(
-            Journal::open(&base, "agent-codex").is_err(),
+            Journal::open_at(&root, &base, "agent-codex").is_err(),
             "while one journal is open, no second pull can hold it"
         );
         let http = crate::sor_client::machine_client().unwrap();
@@ -3227,5 +3876,1006 @@ mod tests {
             said.contains("boss station pending") && said.contains("nothing claimed"),
             "{said}"
         );
+    }
+    /// One pull pending at `build` on a fresh address, its journal closed.
+    struct Opened {
+        listener: tokio::net::TcpListener,
+        base: String,
+        root: std::path::PathBuf,
+        pending: Pending,
+        before: Vec<u8>,
+    }
+
+    async fn opened(recorded: bool) -> Opened {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let root = fixture_journal_root();
+        let mut journal = Journal::open_at(&root, &base, "agent-codex").unwrap();
+        let pending = journal.request("build").unwrap();
+        if recorded {
+            journal
+                .remember(&original_for(&pending, "build", "agent-codex"))
+                .unwrap();
+        }
+        let before = std::fs::read(&journal.path).unwrap();
+        Opened {
+            listener,
+            base,
+            root,
+            pending,
+            before,
+        }
+    }
+
+    type Reconciliation = (Result<String>, Vec<String>, Pending, Vec<u8>, Journal);
+
+    /// One pull pending at `build`, `answers` served for it and an agents
+    /// registry that ties the signer to nothing else, then reconciled: the
+    /// answer, what was sent, the journal's bytes before, and the journal.
+    async fn reconciling(
+        recorded: bool,
+        answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Reconciliation {
+        reconciling_opened(opened(recorded).await, None, answers).await
+    }
+
+    async fn reconciling_opened(
+        of: Opened,
+        content_base: Option<&str>,
+        answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> Reconciliation {
+        let Opened {
+            listener,
+            base,
+            root,
+            pending,
+            before,
+        } = of;
+        let of = pending.clone();
+        let answers = std::sync::Arc::new(answers);
+        let (held_root, held_base) = (root.clone(), base.clone());
+        let seen = serve_on(listener, move |method, path| {
+            // THE TUPLE IS LOCKED FOR EVERY READ IT IS JUDGED ON: no pull
+            // can open this journal between a read and the retirement.
+            if Journal::open_at(&held_root, &held_base, "agent-codex").is_ok() {
+                return (500, "read with the journal's lock free".into());
+            }
+            answers(&of, method, path).unwrap_or_else(|| match path {
+                "/api/agents" => (200, r#"{"total":0,"data":[]}"#.into()),
+                _ => (418, format!("unstubbed {method} {path}")),
+            })
+        });
+        let http = crate::sor_client::machine_client().unwrap();
+        let answer = reconcile_with_content(&http, &base, "agent-codex", &root, content_base).await;
+        let sent = seen.lock().unwrap().clone();
+        let journal = Journal::open_at(&root, &base, "agent-codex").unwrap();
+        (answer, sent, pending, before, journal)
+    }
+
+    /// The doors of a pull recorded empty whose planned run was never
+    /// filed.
+    fn empty_without_a_run(pending: &Pending, method: &str, path: &str) -> Option<(u16, String)> {
+        recorded_empty(pending, method, path).or_else(|| {
+            (path == format!("/api/jobs/{}", pending.run_id))
+                .then(|| (404, String::from_utf8(NOT_FOUND.to_vec()).unwrap()))
+        })
+    }
+
+    /// THE EXPLICIT OPERATION RETIRES A SETTLED ENTRY AND CLAIMS NOTHING
+    /// (design 73e6ed27; review dd77d980 F1 of car 2d14cf3a). Its bytes
+    /// are kept beside the journal, only GETs were sent, and no new
+    /// request stands in its place: the next pull is its own command.
+    #[tokio::test]
+    async fn reconciling_retires_a_settled_pull_and_claims_nothing() {
+        type Doors = fn(&Pending, &str, &str) -> Option<(u16, String)>;
+        let refused: Doors = |pending, method, path| {
+            (path == format!("/api/stations/claims/{}", pending.request_id))
+                .then(|| (200, recorded_refusal(pending).to_string()))
+                .or_else(|| handed_back(pending, method, path))
+        };
+        let closed: Doors = |pending, method, path| {
+            let original = original_for(pending, "build", "agent-codex");
+            (path == format!("/api/jobs/{}", pending.run_id))
+                .then(|| {
+                    let run = run_for(pending, serde_json::json!(original));
+                    (
+                        200,
+                        run.replace(r#""status":"open""#, r#""status":"closed""#),
+                    )
+                })
+                .or_else(|| handed_back(pending, method, path))
+        };
+        let cases: [(&str, bool, Doors); 5] = [
+            ("a claim whose planned run closed", true, closed),
+            ("a claim handed back", false, handed_back),
+            ("a recorded claim handed back", true, handed_back),
+            ("an empty pull", false, empty_without_a_run),
+            ("a recorded resource refusal", false, refused),
+        ];
+        for (case, recorded, doors) in cases {
+            let (answer, sent, pending, before, journal) = reconciling(recorded, doors).await;
+            let said = answer.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            let digest = boss_core::evidence::sha256_hex(&before);
+            let kept = journal
+                .path
+                .with_extension(format!("{}.{digest}.retired.json", pending.request_id));
+            assert_eq!(std::fs::read(&kept).unwrap(), before, "{case}");
+            assert!(
+                said.contains(&kept.display().to_string())
+                    && said.contains(&pending.request_id.to_string())
+                    && said.contains("nothing was claimed or pulled"),
+                "{case}: {said}"
+            );
+            assert!(journal.pending_station().is_none(), "{case}");
+            assert_eq!(std::fs::read(&journal.path).unwrap(), b"null", "{case}");
+            assert!(
+                sent.iter().all(|line| line.starts_with("GET ")),
+                "{case}: {sent:?}"
+            );
+        }
+    }
+
+    /// A missing, failed or contradictory read clears no marker, and says
+    /// what it was: each keeps the entry's own bytes, with nothing beside
+    /// them, and sends only GETs.
+    #[tokio::test]
+    async fn reconciling_keeps_anything_not_shown_settled() {
+        type Doors = fn(&Pending, &str, &str) -> Option<(u16, String)>;
+        let cases: [(&str, bool, Doors, &str); 10] = [
+            (
+                "its closed planned run cites another original",
+                false,
+                |pending, method, path| {
+                    (path == format!("/api/jobs/{}", pending.run_id))
+                        .then(|| {
+                            let run = run_for(pending, serde_json::json!("another original"));
+                            (
+                                200,
+                                run.replace(r#""status":"open""#, r#""status":"closed""#),
+                            )
+                        })
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "selection original differs",
+            ),
+            (
+                "the door holds no receipt",
+                false,
+                |pending, method, path| {
+                    path.starts_with("/api/stations/claims/")
+                        .then(|| (404, none_held(pending)))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "holds no receipt",
+            ),
+            (
+                "the receipt door fails",
+                false,
+                |pending, method, path| {
+                    path.starts_with("/api/stations/claims/")
+                        .then(|| (500, "storage error".into()))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "unavailable or contradictory",
+            ),
+            (
+                "the empty original was asked at another station",
+                false,
+                |pending, method, path| {
+                    empty_asked_at("engineering", pending, path)
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "asked at engineering",
+            ),
+            (
+                "an empty original beside a planned run",
+                false,
+                |pending, method, path| {
+                    recorded_empty(pending, method, path).or_else(|| {
+                        (path == format!("/api/jobs/{}", pending.run_id))
+                            .then(|| (200, run_for(pending, serde_json::json!(null))))
+                    })
+                },
+                "a planned run exists",
+            ),
+            (
+                "an empty original for a request that recorded a claim",
+                true,
+                empty_without_a_run,
+                "differs from the bytes",
+            ),
+            (
+                "the original was recorded for another actor",
+                false,
+                |pending, method, path| {
+                    path.starts_with("/api/stations/claims/")
+                        .then(|| (200, original_for(pending, "build", "agent-other")))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "another request, station or actor",
+            ),
+            (
+                "the agents registry cannot be read",
+                false,
+                |pending, method, path| {
+                    (path == "/api/agents")
+                        .then(|| (503, "unavailable".into()))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "agents registry",
+            ),
+            (
+                "its claim is still held",
+                false,
+                |pending, method, path| {
+                    (path == "/api/jobs/packet-1")
+                        .then(|| (200, source_at("active")))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "still live",
+            ),
+            (
+                "the source packet fails",
+                false,
+                |pending, method, path| {
+                    (path == "/api/jobs/packet-1")
+                        .then(|| (500, "storage error".into()))
+                        .or_else(|| handed_back(pending, method, path))
+                },
+                "could not be read",
+            ),
+        ];
+        for (case, recorded, doors, says) in cases {
+            let (answer, sent, pending, before, mut journal) = reconciling(recorded, doors).await;
+            let said = format!("{:#}", answer.unwrap_err());
+            assert!(
+                said.contains(says)
+                    && said.contains(&pending.request_id.to_string())
+                    && said.contains("not reconciled")
+                    && said.contains("it is kept, and nothing claimed"),
+                "{case}: {said}"
+            );
+            assert!(
+                sent.iter().all(|line| line.starts_with("GET ")),
+                "{case}: {sent:?}"
+            );
+            assert_eq!(std::fs::read(&journal.path).unwrap(), before, "{case}");
+            assert_eq!(journal.pending_station(), Some("build"), "{case}");
+            assert!(kept_beside(&journal).is_empty(), "{case}");
+            journal.handed().unwrap();
+        }
+    }
+
+    // ---- ONLY VERIFIED EVIDENCE CLEARS THE MARKER (review 3f21de99 F3) ----
+
+    /// The one file a planned run's reference names in these fixtures.
+    const RETAINED: &str = "7d1a5f0c-6a5e-4a57-9a0e-3a9a5f6f2b11";
+
+    /// A reference to [`RETAINED`] whose digest and size are `held`'s.
+    fn citing(held: &str) -> serde_json::Value {
+        serde_json::json!({"$evidence": {
+            "file_id": RETAINED, "mime": "application/json", "encoding": "json-v1",
+            "sha256": boss_core::evidence::sha256_hex(held.as_bytes()),
+            "size_bytes": held.len(),
+        }})
+    }
+
+    /// What the server shows of one pending pull: the receipt door's
+    /// answer, the planned run's, the source packet's, and the content
+    /// service's answer for [`RETAINED`].
+    struct Shown {
+        receipt: (u16, String),
+        run: (u16, String),
+        source: (u16, String),
+        file: (u16, String),
+    }
+
+    /// A claim handed back, its planned run never filed: settled.
+    fn shown(pending: &Pending) -> Shown {
+        Shown {
+            receipt: (200, original_for(pending, "build", "agent-codex")),
+            run: (404, "job not found".into()),
+            source: (200, source_at("ready")),
+            file: (404, "no such file".into()),
+        }
+    }
+
+    /// The same original with `edit` made to it.
+    fn original_with(pending: &Pending, edit: impl Fn(&mut serde_json::Value)) -> Shown {
+        let mut original =
+            serde_json::from_str(&original_for(pending, "build", "agent-codex")).unwrap();
+        edit(&mut original);
+        Shown {
+            receipt: (200, original.to_string()),
+            ..shown(pending)
+        }
+    }
+
+    /// The planned run closed, citing the served original inline, then
+    /// `edit` made to the run.
+    fn run_with(pending: &Pending, edit: impl Fn(&mut serde_json::Value)) -> Shown {
+        let original = original_for(pending, "build", "agent-codex");
+        let mut run = closed_run(pending, serde_json::json!(original));
+        edit(&mut run);
+        Shown {
+            run: (200, run.to_string()),
+            source: (200, source_at("completed")),
+            ..shown(pending)
+        }
+    }
+
+    /// The planned run closed, citing [`RETAINED`] as `cited`, and the
+    /// content service answering `file` for it.
+    fn run_citing(pending: &Pending, cited: &str, file: (u16, String)) -> Shown {
+        let reference = citing(cited);
+        Shown {
+            file,
+            ..run_with(pending, |run| {
+                run["metadata"]["selected_by"]["next"]["receipt_json"] = reference.clone();
+            })
+        }
+    }
+
+    /// The served original as a `json-v1` object holds it: a JSON string.
+    fn as_held(pending: &Pending) -> String {
+        serde_json::json!(original_for(pending, "build", "agent-codex")).to_string()
+    }
+
+    /// Every shape the pending view can give a pull, each unknown,
+    /// unread, uncompared or partial one apart from its established twin.
+    const SHAPES: [&str; 13] = [
+        "stored, empty",
+        "stored, claimed",
+        "stored, claimed at a station it does not name",
+        "stored, resource refusal",
+        "stored, another outcome",
+        "stored, no packet named",
+        "stored, no step named",
+        "linked, closed and compared",
+        "linked, closed and not compared",
+        "linked, open",
+        "linked, status unknown",
+        "no receipt observed",
+        "unavailable or contradictory",
+    ];
+
+    /// No wildcard and no `..`: a variant or a field added to the view
+    /// does not compile here until it has a shape, and a shape no case
+    /// below shows fails the test.
+    fn shape(evidence: &Evidence) -> &'static str {
+        let names = |original: &OriginalView| {
+            let OriginalView {
+                sha256: _,
+                actor: _,
+                packet,
+                step,
+            } = original;
+            (packet.is_some(), step.is_some())
+        };
+        match evidence {
+            Evidence::Stored { original, standing } => match (standing, names(original)) {
+                (Standing::Empty, _) => SHAPES[0],
+                (_, (false, _)) => SHAPES[5],
+                (_, (_, false)) => SHAPES[6],
+                (Standing::Claimed(Some(_)), _) => SHAPES[1],
+                (Standing::Claimed(None), _) => SHAPES[2],
+                (Standing::Unclaimed(outcome), _) if outcome == "resource-refused" => SHAPES[3],
+                (Standing::Unclaimed(_), _) => SHAPES[4],
+            },
+            Evidence::Linked {
+                original: _,
+                run_status,
+                original_compared,
+            } => match (run_status.as_str(), original_compared) {
+                ("closed", true) => SHAPES[7],
+                ("closed", false) => SHAPES[8],
+                ("unknown", _) => SHAPES[10],
+                (_, _) => SHAPES[9],
+            },
+            Evidence::NoReceiptObserved => SHAPES[11],
+            Evidence::Unavailable(_) => SHAPES[12],
+        }
+    }
+
+    /// Whether a path clears the marker, or keeps it saying this.
+    #[derive(Clone, Copy, Debug)]
+    enum Marker {
+        Cleared,
+        Kept(&'static str),
+    }
+    use Marker::{Cleared, Kept};
+
+    /// ONLY WHAT WAS VERIFIED CLEARS THE MARKER, ON BOTH PATHS (review
+    /// 3f21de99 F3 of car 2d14cf3a). The view may say "only identities
+    /// were compared"; a retirement may not, and it used to accept every
+    /// linked run. Each case is judged by the view, reconciled by
+    /// [`reconcile_at`]'s path, and met by a caller's other request on the
+    /// pull's own station. The two columns differ where the view itself
+    /// names something unknown, which only the explicit act refuses.
+    #[tokio::test]
+    async fn only_verified_evidence_clears_the_marker() {
+        use serde_json::json;
+        type Doors = fn(&Pending) -> Shown;
+        const LIVE: Marker = Kept("still live");
+        let cases: Vec<(&str, usize, Doors, Marker, Marker)> = vec![
+            // Stored: no planned run was read.
+            ("a claim handed back", 1, shown, Cleared, Cleared),
+            (
+                "a claim still held",
+                1,
+                |p| Shown {
+                    source: (200, source_at("active")),
+                    ..shown(p)
+                },
+                LIVE,
+                LIVE,
+            ),
+            (
+                "a planned run 404 that is not the packet door's own",
+                1,
+                |p| Shown {
+                    run: (404, String::new()),
+                    ..shown(p)
+                },
+                Kept("did not establish"),
+                Kept("did not establish"),
+            ),
+            (
+                "a planned run read as absent and named by the source step",
+                1,
+                |p| {
+                    let step = json!({"id": "step-1", "status": "ready",
+                                      "metadata": {"released_on_run_close": {"from_run": p.run_id}}});
+                    let source = json!({"id": "packet-1", "steps": [step]});
+                    Shown {
+                        source: (200, source.to_string()),
+                        ..shown(p)
+                    }
+                },
+                Kept("names the planned run"),
+                Kept("names the planned run"),
+            ),
+            (
+                "a claim at a station the original does not name",
+                2,
+                |p| original_with(p, |o| o["claim_station"] = json!(null)),
+                Kept("claim station"),
+                Cleared,
+            ),
+            (
+                "no packet named",
+                5,
+                |p| original_with(p, |o| o["selected"]["job_id"] = json!(null)),
+                Kept("names no selected packet"),
+                Kept("has no selected packet"),
+            ),
+            (
+                "no step named",
+                6,
+                |p| original_with(p, |o| o["selected"]["step_id"] = json!(null)),
+                Kept("names no selected step"),
+                Kept("has no selected step"),
+            ),
+            (
+                "a recorded resource refusal",
+                3,
+                |p| Shown {
+                    receipt: (200, recorded_refusal(p).to_string()),
+                    ..shown(p)
+                },
+                Cleared,
+                Cleared,
+            ),
+            (
+                "a resource refusal naming no refusal",
+                3,
+                |p| {
+                    let mut refusal = recorded_refusal(p);
+                    refusal["refusal"] = json!(null);
+                    Shown {
+                        receipt: (200, refusal.to_string()),
+                        ..shown(p)
+                    }
+                },
+                Kept("recorded resource refusal"),
+                Kept("recorded resource refusal"),
+            ),
+            (
+                "an outcome nobody knows",
+                4,
+                |p| {
+                    original_with(p, |o| {
+                        o.as_object_mut().unwrap().remove("claimed_step");
+                        o["outcome"] = json!("deferred");
+                    })
+                },
+                Kept("deferred"),
+                Kept("recorded resource refusal"),
+            ),
+            (
+                "an empty pull",
+                0,
+                |p| Shown {
+                    receipt: recorded_empty(p, "GET", &claims_path(p)).unwrap(),
+                    ..shown(p)
+                },
+                Cleared,
+                Cleared,
+            ),
+            (
+                "an empty pull whose planned run 404 is not the door's own",
+                0,
+                |p| Shown {
+                    receipt: recorded_empty(p, "GET", &claims_path(p)).unwrap(),
+                    run: (404, String::new()),
+                    ..shown(p)
+                },
+                Kept("did not establish"),
+                Kept("did not establish"),
+            ),
+            // Linked: the run holds the original inline.
+            (
+                "a closed run holding the original",
+                7,
+                |p| run_with(p, |_| {}),
+                Cleared,
+                Cleared,
+            ),
+            (
+                "a closed run whose source step is held",
+                7,
+                |p| Shown {
+                    source: (200, source_at("active")),
+                    ..run_with(p, |_| {})
+                },
+                LIVE,
+                LIVE,
+            ),
+            (
+                "an open run",
+                9,
+                |p| run_with(p, |r| r["status"] = json!("open")),
+                LIVE,
+                LIVE,
+            ),
+            (
+                "a run serving no status",
+                10,
+                |p| run_with(p, |r| r["status"] = json!(null)),
+                Kept("unknown"),
+                LIVE,
+            ),
+            (
+                "a closed run naming no agent",
+                7,
+                |p| run_with(p, |r| r["metadata"]["agent"] = json!(null)),
+                Kept("agent"),
+                Kept("agent"),
+            ),
+            (
+                "a closed run whose selection names no run",
+                7,
+                |p| {
+                    run_with(p, |r| {
+                        let next = &mut r["metadata"]["selected_by"]["next"];
+                        next.as_object_mut().unwrap().remove("run_id");
+                    })
+                },
+                Kept("planned run id"),
+                Kept("planned run id"),
+            ),
+            (
+                "a closed run naming no claimed step",
+                7,
+                |p| run_with(p, |r| r["metadata"]["claim_receipt"] = json!(null)),
+                Kept("claimed step"),
+                Kept("claimed step"),
+            ),
+            // Linked: the run holds a reference to it, matching by digest.
+            (
+                "a reference to the original, read back",
+                7,
+                |p| run_citing(p, &as_held(p), (200, as_held(p))),
+                Cleared,
+                Cleared,
+            ),
+            (
+                "a reference to the original, its file gone",
+                7,
+                |p| run_citing(p, &as_held(p), (404, String::new())),
+                Kept(RETAINED),
+                Kept(RETAINED),
+            ),
+            (
+                "a reference to the original, its file unreadable",
+                7,
+                |p| run_citing(p, &as_held(p), (503, String::new())),
+                Kept(RETAINED),
+                Kept(RETAINED),
+            ),
+            (
+                "a reference to the original, other bytes served",
+                7,
+                |p| run_citing(p, &as_held(p), (200, "\"other\"".into())),
+                Kept(RETAINED),
+                Kept(RETAINED),
+            ),
+            // Linked: a reference the view leaves uncompared.
+            (
+                "a reference of another digest, holding the original",
+                8,
+                |p| {
+                    let held = format!("{}\n", as_held(p));
+                    run_citing(p, &held, (200, held.clone()))
+                },
+                Cleared,
+                Cleared,
+            ),
+            (
+                "a reference to another original",
+                8,
+                |p| {
+                    run_citing(
+                        p,
+                        "\"another original\"",
+                        (200, "\"another original\"".into()),
+                    )
+                },
+                Kept("differs from the served one"),
+                Kept("differs from the served one"),
+            ),
+            (
+                "a reference not compared, its file gone",
+                8,
+                |p| run_citing(p, "\"another original\"", (410, String::new())),
+                Kept(RETAINED),
+                Kept(RETAINED),
+            ),
+            (
+                "a reference not compared, its file unreadable",
+                8,
+                |p| run_citing(p, "\"another original\"", (500, String::new())),
+                Kept(RETAINED),
+                Kept(RETAINED),
+            ),
+            (
+                "a reference not compared, the served original standing in its file",
+                8,
+                |p| run_citing(p, "\"another original\"", (200, as_held(p))),
+                Kept(RETAINED),
+                Kept(RETAINED),
+            ),
+            (
+                "a reference to a parts manifest that is none",
+                8,
+                |p| {
+                    run_citing(
+                        p,
+                        "{\"format\":\"other\"}",
+                        (200, "{\"format\":\"other\"}".into()),
+                    )
+                },
+                Kept("manifest"),
+                Kept("manifest"),
+            ),
+            (
+                "a reference whose encoding is not the original's",
+                7,
+                |p| {
+                    let mut cited = citing(&as_held(p));
+                    cited["$evidence"]["encoding"] = json!("bytes");
+                    Shown {
+                        file: (200, as_held(p)),
+                        ..run_with(p, |r| {
+                            r["metadata"]["selected_by"]["next"]["receipt_json"] = cited.clone();
+                        })
+                    }
+                },
+                Kept(RETAINED),
+                Kept(RETAINED),
+            ),
+            // Nothing held, and everything the view cannot read as one.
+            (
+                "no receipt observed",
+                11,
+                |p| Shown {
+                    receipt: (404, none_held(p)),
+                    ..shown(p)
+                },
+                Kept("holds no receipt"),
+                Kept(""),
+            ),
+            (
+                "the receipt door unreadable",
+                12,
+                |p| Shown {
+                    receipt: (503, String::new()),
+                    ..shown(p)
+                },
+                Kept("unavailable or contradictory"),
+                Kept("could not say"),
+            ),
+            (
+                "the planned run unreadable",
+                12,
+                |p| Shown {
+                    run: (503, String::new()),
+                    ..shown(p)
+                },
+                Kept("unavailable or contradictory"),
+                Kept("did not establish"),
+            ),
+            (
+                "the planned run not JSON",
+                12,
+                |p| Shown {
+                    run: (200, "<html>".into()),
+                    ..shown(p)
+                },
+                Kept("not JSON"),
+                Kept("did not establish"),
+            ),
+            (
+                "another record at the planned run's id",
+                12,
+                |p| run_with(p, |r| r["kind"] = json!("gate-run")),
+                Kept("another record"),
+                Kept("different record"),
+            ),
+            (
+                "a closed run of another agent",
+                12,
+                |p| run_with(p, |r| r["metadata"]["agent"] = json!("agent-other")),
+                Kept("runs as agent-other"),
+                Kept("agent"),
+            ),
+            (
+                "a closed run of another packet",
+                12,
+                |p| run_with(p, |r| r["metadata"]["packet"] = json!("packet-2")),
+                Kept("source packet"),
+                Kept("source packet"),
+            ),
+            (
+                "a closed run of another step",
+                12,
+                |p| {
+                    run_with(p, |r| {
+                        r["metadata"]["claim_receipt"]["id"] = json!("step-2")
+                    })
+                },
+                Kept("another step"),
+                Kept("claimed step"),
+            ),
+            (
+                "a closed run selected for another run",
+                12,
+                |p| {
+                    run_with(p, |r| {
+                        r["metadata"]["selected_by"]["next"]["run_id"] = json!(OTHER_RUN);
+                    })
+                },
+                Kept("another planned run"),
+                Kept("planned run id"),
+            ),
+            (
+                "a closed run holding another original",
+                12,
+                |p| {
+                    run_with(p, |r| {
+                        r["metadata"]["selected_by"]["next"]["receipt_json"] = json!("another");
+                    })
+                },
+                Kept("differs"),
+                Kept("differs from the served one"),
+            ),
+            (
+                "a closed run holding no original",
+                12,
+                |p| {
+                    run_with(p, |r| {
+                        r["metadata"]["selected_by"]["next"]["receipt_json"] = json!(null);
+                    })
+                },
+                Kept("no native selection original"),
+                Kept("no native selection original"),
+            ),
+            (
+                "a closed run whose reference is malformed",
+                12,
+                |p| {
+                    run_with(p, |r| {
+                        r["metadata"]["selected_by"]["next"]["receipt_json"] =
+                            json!({"$evidence": {"sha256": "none"}});
+                    })
+                },
+                Kept("malformed"),
+                Kept("not an evidence reference"),
+            ),
+        ];
+        let mut met = std::collections::BTreeSet::new();
+        let mut wrong = Vec::new();
+        for (case, of, doors, explicit, own_station) in cases {
+            for (path, wants) in [("explicit", explicit), ("own station", own_station)] {
+                let case = format!("{case}, {path}");
+                let of_case = opened(false).await;
+                let served = doors(&of_case.pending);
+                let seen = judge(
+                    &of_case.pending,
+                    (served.receipt.0, served.receipt.1.as_bytes()),
+                    (served.run.0, served.run.1.as_bytes()),
+                );
+                assert_eq!(shape(&seen), SHAPES[of], "{case}: {seen:?}");
+                met.insert(shape(&seen));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let content = format!("http://{}", listener.local_addr().unwrap());
+                let file = served.file.clone();
+                serve_on(listener, move |method, path| {
+                    if method == "GET" && path == format!("/api/files/{RETAINED}") {
+                        return file.clone();
+                    }
+                    (503, "no pin door here".into())
+                });
+                let answers = move |pending: &Pending, method: &str, path: &str| {
+                    (method == "GET").then_some(())?;
+                    if path == claims_path(pending) {
+                        Some(served.receipt.clone())
+                    } else if path == format!("/api/jobs/{}", pending.run_id) {
+                        Some(served.run.clone())
+                    } else {
+                        (path == "/api/jobs/packet-1").then(|| served.source.clone())
+                    }
+                };
+                let (said, sent, before, journal) = if path == "explicit" {
+                    let (answer, sent, _, before, journal) =
+                        reconciling_opened(of_case, Some(&content), answers).await;
+                    (answer, sent, before, journal)
+                } else {
+                    let (answer, sent, before, journal) =
+                        retiring_opened(of_case, &content, answers).await;
+                    // "None held" is no error there: the pull is refused next.
+                    let answer = answer.and_then(|kept| {
+                        kept.map(|kept| kept.display().to_string())
+                            .context("the caller's request is refused")
+                    });
+                    (answer, sent, before, journal)
+                };
+                assert!(
+                    sent.iter().all(|line| line.starts_with("GET ")),
+                    "{case}: {sent:?}"
+                );
+                let cleared = journal.pending_station().is_none();
+                let as_it_was = std::fs::read(&journal.path).unwrap() == before
+                    && kept_beside(&journal).is_empty();
+                let said = said.map_err(|error| format!("{error:#}"));
+                let right = match (wants, &said) {
+                    (Cleared, Ok(_)) => cleared,
+                    (Kept(why), Err(said)) => !cleared && as_it_was && said.contains(why),
+                    _ => false,
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{case}: wanted {wants:?}, cleared {cleared}: {said:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(
+            met,
+            std::collections::BTreeSet::from(SHAPES),
+            "every shape the view gives has a case"
+        );
+    }
+
+    fn claims_path(pending: &Pending) -> String {
+        format!("/api/stations/claims/{}", pending.request_id)
+    }
+
+    /// The same doors met by a caller's other request at its own station.
+    async fn retiring_opened(
+        of: Opened,
+        content: &str,
+        answers: impl Fn(&Pending, &str, &str) -> Option<(u16, String)> + Clone + Send + Sync + 'static,
+    ) -> (
+        Result<Option<std::path::PathBuf>>,
+        Vec<String>,
+        Vec<u8>,
+        Journal,
+    ) {
+        let pending = of.pending.clone();
+        let seen = serve_on(of.listener, move |method, path| {
+            answers(&pending, method, path)
+                .unwrap_or_else(|| (418, format!("unstubbed {method} {path}")))
+        });
+        let mut journal = Journal::open_at(&of.root, &of.base, "agent-codex").unwrap();
+        let http = crate::sor_client::machine_client().unwrap();
+        let retired = journal
+            .retire_settled_with_content(&http, None, uuid::Uuid::new_v4(), Some(content))
+            .await;
+        let sent = seen.lock().unwrap().clone();
+        (retired, sent, of.before, journal)
+    }
+
+    /// A content service that accepts and never answers holds neither the
+    /// command nor the journal's lock for ever, and clears nothing.
+    #[tokio::test]
+    async fn an_original_whose_read_never_answers_keeps_the_marker() {
+        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let content = format!("http://{}", hung.local_addr().unwrap());
+        let of = opened(false).await;
+        let bound = std::time::Duration::from_secs(60);
+        let reconciled = reconciling_opened(of, Some(&content), |pending, method, path| {
+            if path == format!("/api/jobs/{}", pending.run_id) {
+                let run = run_citing(pending, &as_held(pending), (200, String::new()));
+                return Some(run.run);
+            }
+            handed_back(pending, method, path)
+        });
+        let (answer, _, _, before, journal) = tokio::time::timeout(bound, reconciled)
+            .await
+            .expect("the read is bounded");
+        let said = format!("{:#}", answer.unwrap_err());
+        assert!(said.contains("did not answer in time"), "{said}");
+        assert_eq!(std::fs::read(&journal.path).unwrap(), before);
+        drop(hung);
+    }
+
+    /// AN ORIGINAL TOO LARGE FOR ONE FILE IS READ BACK WHOLE (review
+    /// 3f21de99 F3). Its run cites a parts manifest, which the view leaves
+    /// uncompared; the reconciliation reads every part through the
+    /// verified reader and clears on the complete bytes. One part of
+    /// another original, and the marker stays.
+    #[tokio::test]
+    async fn a_run_citing_its_original_in_parts_is_compared_whole() {
+        use serde_json::json;
+        for same in [true, false] {
+            let of = opened(false).await;
+            let pending = of.pending.clone();
+            let padded = |fill: &str| {
+                let mut original: serde_json::Value =
+                    serde_json::from_str(&original_for(&pending, "build", "agent-codex")).unwrap();
+                original["observed"] = json!(fill.repeat(crate::attach::largest_file() as usize));
+                original.to_string()
+            };
+            let served = padded("a");
+            let retained = if same { served.clone() } else { padded("b") };
+            let http = crate::sor_client::machine_client().unwrap();
+            let content = crate::attach::tests::store().await;
+            let run = crate::dispatch_brief::retain_at(
+                &http,
+                &content,
+                "agent-codex",
+                &uuid::Uuid::new_v4().to_string(),
+                closed_run(&pending, json!(retained)),
+            )
+            .await
+            .unwrap();
+            let seen = judge(
+                &pending,
+                (200, served.as_bytes()),
+                (200, run.to_string().as_bytes()),
+            );
+            assert_eq!(shape(&seen), "linked, closed and not compared", "{seen:?}");
+            let (answer, _, _, before, journal) =
+                reconciling_opened(of, Some(&content), move |pending, method, path| {
+                    if path == claims_path(pending) {
+                        return Some((200, served.clone()));
+                    }
+                    if path == format!("/api/jobs/{}", pending.run_id) {
+                        return Some((200, run.to_string()));
+                    }
+                    handed_back(pending, method, path)
+                })
+                .await;
+            if same {
+                answer.unwrap();
+                assert!(journal.pending_station().is_none());
+            } else {
+                let said = format!("{:#}", answer.unwrap_err());
+                assert!(said.contains("differs from the served one"), "{said}");
+                assert_eq!(std::fs::read(&journal.path).unwrap(), before);
+            }
+        }
     }
 }

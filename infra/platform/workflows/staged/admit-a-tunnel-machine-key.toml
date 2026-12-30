@@ -9,7 +9,7 @@ category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
 description = "One record per tunnel machine. Keep the filer's public proposal, the exact hub and forge lines, the human's signed decision, and audit evidence of placement and retirement."
-metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", owner_role = "platform-admin" }
+metadata = { owner = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5", owner_role = "platform-admin", department = "it" }
 
 [[workflow.step]]
 title = "propose"

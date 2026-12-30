@@ -1,0 +1,285 @@
+# Engineering's routes: where a change goes next from each station of the
+# line, for every way that station returns it (backlog 4d416279, decided
+# 2026-12-17; design ac03ddee D3). `boss station route` makes this file
+# live. A deploy does not: no seed reads it.
+#
+# A live version is never edited. To change a route, raise `version`.
+#
+# THE STATIONS, by their stable ids:
+#   admission     f337ece7-8cb3-46b2-830b-14f9c0e079e9
+#   gates         a426acd5-4c77-4ec9-9686-c96cd59b53d7
+#   development   8099c48c-abe1-4fa7-b6f5-c78bc0cd4439
+#   loading-dock  22b829b6-30d0-42b4-acf4-85617326aa89
+#   checks        b25ecfbc-a114-42f4-b83f-8b01c275327f
+#   design        cc856b32-3667-4e70-b6cd-667f6fe89007
+#   forge         b8f8a23b-f8da-428f-8df2-731be4ae597a
+#   mirror-publish-review  394ceb21-1329-4f79-a87c-cb76d95843af
+#   probe-shed    e24e53d8-62f9-4014-961f-dea0e428a3bb
+#
+# EVERY OUTCOME OF EVERY CHILD HAS A ROW, because the validator refuses a
+# set that leaves one out. `return` hands the change back to the station
+# that sent it to Engineering, under the outcome named in `as`.
+#
+# ADMISSION'S FOUR ARE NOT DECIDED. No row sends a change to admission, so
+# none of the four is reached.
+#
+# THE ORDER VERSION 2 GOES LIVE IN. It names `turned-away`, an outcome the
+# gates' protocol returns only from its contract version 2. The publish
+# door refuses that contract until the live routes name the outcome, and
+# accepts routes that name one not published yet. So: this file first
+# (`boss station route`), then make-a-change, then test-a-change.
+#
+# VERSION 3 GOES LIVE BEFORE default-station-admission does (backlog
+# 631e65d8). A deploy makes a new protocol live without asking for its
+# routes, so the other order would leave its returns with nowhere to go.
+# Before this file goes live, make-a-change must be live with a `refused`
+# that takes the default's four, and no change may stand at Engineering on
+# an older version of it: that frame would hold the return for good.
+
+parent = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5" # engineering
+version = 3
+
+# The gates. A green goes to development too: it holds a change for its
+# review, and returns one with no hold at once.
+[[rules]]
+from = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+outcome = "green"
+to = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+
+[[rules]]
+from = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+outcome = "red"
+to = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+
+# A lost gate, or one that judged nothing, says nothing about the change,
+# so it is tested again.
+[[rules]]
+from = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+outcome = "refused"
+to = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+
+[[rules]]
+from = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+outcome = "lost"
+to = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+
+# A change the gates' own intake turned away would be turned away again, so
+# it leaves Engineering (review 5f8531e8 F2).
+[[rules]]
+from = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+outcome = "turned-away"
+to = "return"
+as = "refused"
+
+# Development.
+[[rules]]
+from = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+outcome = "repaired"
+to = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+
+[[rules]]
+from = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+outcome = "cleared"
+to = "22b829b6-30d0-42b4-acf4-85617326aa89"
+
+[[rules]]
+from = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+outcome = "refused"
+to = "return"
+as = "refused"
+
+# The loading dock.
+[[rules]]
+from = "22b829b6-30d0-42b4-acf4-85617326aa89"
+outcome = "boarded"
+to = "return"
+as = "loaded"
+
+[[rules]]
+from = "22b829b6-30d0-42b4-acf4-85617326aa89"
+outcome = "refused"
+to = "return"
+as = "refused"
+
+# Admission.
+[[rules]]
+from = "f337ece7-8cb3-46b2-830b-14f9c0e079e9"
+outcome = "car-formed"
+to = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+
+[[rules]]
+from = "f337ece7-8cb3-46b2-830b-14f9c0e079e9"
+outcome = "joined"
+to = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+
+[[rules]]
+from = "f337ece7-8cb3-46b2-830b-14f9c0e079e9"
+outcome = "data-only"
+to = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+
+[[rules]]
+from = "f337ece7-8cb3-46b2-830b-14f9c0e079e9"
+outcome = "refused"
+to = "a426acd5-4c77-4ec9-9686-c96cd59b53d7"
+
+# THE FIVE THAT NAME NO PROTOCOL admit with the default one, once a version
+# of it is live, and return its five outcomes. No row sends a change to
+# them, so none of these is reached today; they are here because a set must
+# route every outcome of every child. What one turns away leaves
+# Engineering, as what the gates turn away does. What one keeps goes to
+# development, where a change is worked.
+
+# checks.
+
+[[rules]]
+from = "b25ecfbc-a114-42f4-b83f-8b01c275327f"
+outcome = "admitted"
+to = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+
+[[rules]]
+from = "b25ecfbc-a114-42f4-b83f-8b01c275327f"
+outcome = "not-here"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "b25ecfbc-a114-42f4-b83f-8b01c275327f"
+outcome = "duplicate"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "b25ecfbc-a114-42f4-b83f-8b01c275327f"
+outcome = "missing"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "b25ecfbc-a114-42f4-b83f-8b01c275327f"
+outcome = "returned"
+to = "return"
+as = "refused"
+
+# design.
+
+[[rules]]
+from = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+outcome = "admitted"
+to = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+
+[[rules]]
+from = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+outcome = "not-here"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+outcome = "duplicate"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+outcome = "missing"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "cc856b32-3667-4e70-b6cd-667f6fe89007"
+outcome = "returned"
+to = "return"
+as = "refused"
+
+# forge.
+
+[[rules]]
+from = "b8f8a23b-f8da-428f-8df2-731be4ae597a"
+outcome = "admitted"
+to = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+
+[[rules]]
+from = "b8f8a23b-f8da-428f-8df2-731be4ae597a"
+outcome = "not-here"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "b8f8a23b-f8da-428f-8df2-731be4ae597a"
+outcome = "duplicate"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "b8f8a23b-f8da-428f-8df2-731be4ae597a"
+outcome = "missing"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "b8f8a23b-f8da-428f-8df2-731be4ae597a"
+outcome = "returned"
+to = "return"
+as = "refused"
+
+# mirror-publish-review.
+
+[[rules]]
+from = "394ceb21-1329-4f79-a87c-cb76d95843af"
+outcome = "admitted"
+to = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+
+[[rules]]
+from = "394ceb21-1329-4f79-a87c-cb76d95843af"
+outcome = "not-here"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "394ceb21-1329-4f79-a87c-cb76d95843af"
+outcome = "duplicate"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "394ceb21-1329-4f79-a87c-cb76d95843af"
+outcome = "missing"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "394ceb21-1329-4f79-a87c-cb76d95843af"
+outcome = "returned"
+to = "return"
+as = "refused"
+
+# probe-shed.
+
+[[rules]]
+from = "e24e53d8-62f9-4014-961f-dea0e428a3bb"
+outcome = "admitted"
+to = "8099c48c-abe1-4fa7-b6f5-c78bc0cd4439"
+
+[[rules]]
+from = "e24e53d8-62f9-4014-961f-dea0e428a3bb"
+outcome = "not-here"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "e24e53d8-62f9-4014-961f-dea0e428a3bb"
+outcome = "duplicate"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "e24e53d8-62f9-4014-961f-dea0e428a3bb"
+outcome = "missing"
+to = "return"
+as = "refused"
+
+[[rules]]
+from = "e24e53d8-62f9-4014-961f-dea0e428a3bb"
+outcome = "returned"
+to = "return"
+as = "refused"

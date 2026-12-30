@@ -1451,9 +1451,18 @@ echo "gate-runner: web budgets scaled for gate load (BOSS_WEB_GATE_LOAD=1; the f
 # the_gate_builds_the_web_app_once.rs holds that.
 
 RECEIPT=/gate-target/receipt.json
+RECEIPTLESS_REFUSAL=
 setup_mark checks
 if BOSS_GATE_RECEIPT="$RECEIPT" ./infra/gate.sh ${GATE_MODE:-} > /gate-target/gate.log 2>&1; then
     VERDICT=green
+elif [ "$?" -eq 2 ] && [ ! -s "$RECEIPT" ]; then
+    # gate.sh reserves exit 2 for a refusal. Its startup checks can
+    # decline before the receipt writer exists (backlog f98e0764).
+    # Hold this receipt in memory: a full target may be what refused.
+    VERDICT=refused
+    diagnostic=$(tail -c 2048 /gate-target/gate.log || true)
+    RECEIPTLESS_REFUSAL=$(early_receipt "$VERDICT" refused_because \
+        "gate.sh exited 2 without a receipt${diagnostic:+: $diagnostic}")
 else
     VERDICT=failed
 fi
@@ -1480,10 +1489,8 @@ retain_runtime_raw
 # AN INFRASTRUCTURE REFUSAL IS NOT A CONSIST FAILURE (CLAUDE.md
 # §Diagnosis). gate.sh exits 2 for one and says in its own output that
 # the run "judged nothing about the branch". The if above stays as the
-# FALLBACK — a receipt that does not exist or will not parse leaves the
-# exit-status reading in place, which is the conservative answer, and
-# `failed` is the right conservative answer for a run whose record is
-# unreadable.
+# FALLBACK — an absent or malformed receipt leaves the invocation's
+# verdict in place. Only a receiptless exit 2 supplies a refusal.
 #
 # Only the words the protocol's `verdict` enum declares are accepted
 # here. A receipt naming anything else is ignored rather than reported:
@@ -2675,6 +2682,7 @@ SUMMARY=$(python3 - "$RECEIPT" "$HEAD_SHA" "${SEED_ORDER:-}" \
     "${RUNNER_SOURCE:-}" "${RUNNER_SHA256:-}" "${RUNNER_FALLBACK_REASON:-}" \
     "${CLONE_JSON:-}" "${SETUP_MARKS:-}" "${SEED_COPY:-}" \
     "${CACHE_START:-}" "${CACHE_END:-}" "${SEED_ROOTS_CHECKED:-}" \
+    "${RECEIPTLESS_REFUSAL:-}" \
     ${SEED_REFUSALS[@]+"${SEED_REFUSALS[@]}"} <<'PY'
 import datetime, json, sys
 def instant(at):
@@ -2732,7 +2740,7 @@ def seed_refusals():
     if sys.argv[12] != "yes":
         return None
     words = [word.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-             for word in sys.argv[13:]]
+             for word in sys.argv[14:]]
     return [{"path": words[i], "found": words[i + 1], "changed_at": words[i + 2] or None}
             for i in range(0, len(words) - 2, 3)]
 def with_order(body):
@@ -2764,10 +2772,11 @@ def with_order(body):
 try:
     print(json.dumps(with_order(json.load(open(sys.argv[1]))), separators=(",", ":")))
 except Exception as e:
-    # gate.sh died before writing a receipt, or wrote something
-    # unparseable. That is its own verdict, never a silent green.
-    print(json.dumps(with_order({"verdict": "unreadable", "head": sys.argv[2],
-                                 "error": str(e)}), separators=(",", ":")))
+    # An observed receiptless exit 2 carries the refusal prepared above.
+    # Other missing or unparseable receipts stay explicitly unreadable.
+    body = (json.loads(sys.argv[13]) if sys.argv[13] else
+            {"verdict": "unreadable", "head": sys.argv[2], "error": str(e)})
+    print(json.dumps(with_order(body), separators=(",", ":")))
 PY
 )
 # --- receipt summary (end) ---

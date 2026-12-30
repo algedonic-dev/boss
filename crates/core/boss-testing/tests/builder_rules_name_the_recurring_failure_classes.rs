@@ -15,6 +15,17 @@
 //! relevant targeted pins locally"), which named the infra pins and
 //! missed the web unit tests and crate lib tests that read infra files
 //! (136d6b5b); one statement, not two beside each other.
+//!
+//! REFRESHED 2026-12-30 (backlog e74b9161, approved by David) from 275
+//! blocking findings, each put in one class by hand; the counts are on
+//! the item. The two largest, work interrupted between two writes and a
+//! second reader of the same fact, were not on the list. Classes 1, 2,
+//! 4, 5 and 7 keep their numbers, because comments cite them (`rule
+//! 21.2`): 5 was the lost update, which two writers at once still
+//! covers, and 7 still asks that an error name what landed. The item
+//! allows at most eight classes and the refresh first had nine (review
+//! 8fee10a2 F1), so class 4 asks of every other reader, an older build
+//! among them.
 
 use boss_testing::repo_root;
 
@@ -22,17 +33,18 @@ const BUILDER: &str = "infra/platform/documents/builder-rules.md";
 const REVIEWER: &str = "infra/platform/documents/reviewer-rules.md";
 
 /// The class names, in rule 21's order. Each is the line's lead, so a
-/// reworded test question keeps the pin green and a dropped class fails
-/// it by name.
+/// reworded test question keeps the pin green and a dropped or added
+/// class fails it by name. Eight is the most the item allows: a new class
+/// takes the place of one, or joins it.
 const CLASSES: [&str; 8] = [
     "UNBOUNDED RECORDS",
-    "A DENIED OR EMPTY READ IS NOT A FACT",
-    "LOCAL BELIEF IS NOT THE RECORD",
-    "WIRE COMPATIBILITY DURING ROLLOUT",
-    "LOST UPDATE",
-    "IDENTITY OF WHAT YOU SIGNAL OR WRITE",
-    "PARTIAL FAILURE NAMES WHAT IT LEFT",
-    "THE PRE-FLIGHT DOES NOT RUN EVERY TEST THAT READS YOUR CHANGE",
+    "A DENIED, PARTIAL OR EMPTY READ IS NOT A FACT",
+    "EVIDENCE THE CALLER CAN WRITE",
+    "ANOTHER READER, OLDER OR BESIDE",
+    "INTERRUPTED, OR TWO AT ONCE",
+    "THE DECISION AND THE ODD INPUT",
+    "WHAT A PERSON READS IS TRUE",
+    "IT PASSES WITH THE REST",
 ];
 
 fn read(path: &str) -> String {
@@ -55,18 +67,29 @@ fn rule_21(text: &str) -> String {
 #[test]
 fn rule_21_names_every_recurring_failure_class_with_its_test_question() {
     let rule = rule_21(&read(BUILDER));
-    for (n, class) in CLASSES.iter().enumerate() {
-        let lead = format!("{}. {class}: ", n + 1);
-        let line = rule
-            .lines()
-            .find(|l| l.trim_start().starts_with(&lead))
-            .unwrap_or_else(|| {
-                panic!("rule 21 of {BUILDER} must carry `{lead}` as one line: {rule}")
-            });
+    let entries: Vec<&str> = rule
+        .lines()
+        .skip(1)
+        .map(str::trim_start)
+        .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    let leads: Vec<&str> = entries
+        .iter()
+        .map(|l| l.split(" (").next().unwrap_or(l))
+        .collect();
+    let expected: Vec<String> = CLASSES
+        .iter()
+        .enumerate()
+        .map(|(n, class)| format!("{}. {class}", n + 1))
+        .collect();
+    assert_eq!(
+        leads, expected,
+        "rule 21 of {BUILDER} lists these classes, in this order, and no other"
+    );
+    for line in entries {
         assert!(
             line.contains('?'),
-            "class {} of rule 21 asks its test question: {line}",
-            n + 1
+            "each class of rule 21 asks its test question: {line}"
         );
     }
 }

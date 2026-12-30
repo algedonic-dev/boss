@@ -79,7 +79,7 @@
   const when = (iso: string | null): string => (iso ? `${iso.slice(0, 10)} ${iso.slice(11, 16)}Z` : '—');
 </script>
 
-<div class="ag-root">
+<div class="theme-exec ag-root">
   <PageHeader
     eyebrow="IT · Registry · who runs work besides people"
     title="Agents"
@@ -249,7 +249,6 @@
 </div>
 
 <style>
-  .ag-root { padding: 0 32px 32px; }
   .ag-quiet { color: var(--static); font-size: 13px; }
   .ag-fail {
     color: var(--warn); border: 1px solid var(--warn);

@@ -6,10 +6,9 @@ use boss_events::outbox::MAX_STAGED_EVENT_BYTES;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{WorkflowSpec, WorkflowStatus};
-use crate::station_frames::DEFAULT_ADMISSION_WORKFLOW;
 use crate::station_returns::{MAX_NAMES, ReturnContract, valid_name};
 use crate::station_tree::tree_rows;
-use crate::stations::{StationSpec, StationTrustBoundary};
+use crate::stations::{StationSpec, StationTrustBoundary, active_admission_workflow};
 
 // Each child can cover its current contract and stage a disjoint replacement
 // before that replacement is published (review 63d32cf8).
@@ -208,21 +207,24 @@ impl StationRouteSet {
             .map_err(|error| error.to_string())?;
 
         // What the parent itself can return, read only for a set that
-        // returns it. A station that declares no protocol admits with the
-        // default one (`plan_admission`), so that is its contract here.
-        let parent_kind = parent
-            .admits_with
-            .as_deref()
-            .unwrap_or(DEFAULT_ADMISSION_WORKFLOW);
-        let parent_contract = if self.rules.iter().any(|rule| rule.to == "return") {
-            active_contract(
+        // returns it.
+        let parent_kind = parent.admission_kind();
+        let parent_contract = match parent_kind {
+            _ if !self.rules.iter().any(|rule| rule.to == "return") => None,
+            Some(kind) => active_contract(
                 &format!("routing parent `{}`", self.parent),
-                parent_kind,
+                kind,
                 workflows,
-            )?
-        } else {
-            None
+            )?,
+            None => {
+                return Err(format!(
+                    "routing parent `{}` admits with no protocol, so it has no outcome to return: \
+                     it declares none, and the default one is for a standing station",
+                    self.parent
+                ));
+            }
         };
+        let parent_kind = parent_kind.unwrap_or_default();
 
         let mut outcomes_by_source = BTreeMap::<&str, BTreeSet<&str>>::new();
         for rule in &self.rules {
@@ -296,27 +298,48 @@ impl StationRouteSet {
         // Require current coverage while allowing explicit routes for a
         // forthcoming contract. The parent must be able to prepare those
         // routes before the child's changed contract can be published.
-        for (&id, row) in active.iter().filter(|(id, _)| is_child(id)) {
-            let Some(kind) = row.admits_with.as_deref() else {
-                continue;
-            };
-            if let Some(contract) =
-                active_contract(&format!("routing child `{id}`"), kind, workflows)?
-            {
-                for outcome in &contract.outcomes {
-                    let covered = outcomes_by_source
-                        .get(id)
-                        .is_some_and(|routes| routes.contains(outcome.outcome.as_str()));
-                    if !covered {
-                        return Err(format!(
-                            "routing parent `{}` does not route outcome `{}` from child `{id}`",
-                            self.parent, outcome.outcome
-                        ));
-                    }
-                }
-            }
+        for (_, row) in active.iter().filter(|(id, _)| is_child(id)) {
+            self.judge_child(row, workflows)?;
         }
         Ok(())
+    }
+
+    /// THE ONE JUDGMENT of what a child returns against its parent's rows:
+    /// why `child` returns an outcome no row here names. A route set asks
+    /// it of every child it covers, and a station publication asks the
+    /// live set about the child it adds, moves or gives another protocol
+    /// (backlog 0287007a). `workflows` holds the active version of the
+    /// protocol the child admits with.
+    pub(crate) fn judge_child(
+        &self,
+        child: &StationSpec,
+        workflows: &[WorkflowSpec],
+    ) -> Result<(), String> {
+        // A child that admits with no protocol returns nothing, nor does
+        // one on the default until that is live (`plan_admission`).
+        let (Some(id), Some(kind)) = (child.id.as_deref(), child.admission_kind()) else {
+            return Ok(());
+        };
+        if child.admits_with.is_none() && active_admission_workflow(kind, workflows).is_none() {
+            return Ok(());
+        }
+        let contract = active_contract(&format!("routing child `{id}`"), kind, workflows)?;
+        let routed = |outcome: &str| {
+            self.rules
+                .iter()
+                .any(|rule| rule.from == id && rule.outcome == outcome)
+        };
+        match contract
+            .iter()
+            .flat_map(|contract| &contract.outcomes)
+            .find(|own| !routed(&own.outcome))
+        {
+            None => Ok(()),
+            Some(own) => Err(format!(
+                "routing parent `{}` does not route outcome `{}` from child `{id}`",
+                self.parent, own.outcome
+            )),
+        }
     }
 }
 
@@ -328,7 +351,7 @@ mod tests {
     use super::{ReturnRoute, StationRouteSet};
     use crate::registry::{WorkflowSpec, WorkflowStatus};
     use crate::station_queue::StationPredicate;
-    use crate::stations::{StationKind, StationSpec};
+    use crate::stations::{StationKind, StationMode, StationSpec};
 
     const PARENT: &str = "d9de09e9-0181-4f8c-8770-09467766fba3";
     const SOURCE: &str = "ecf509be-6f48-443a-ba7a-67d1fe1249df";
@@ -346,6 +369,7 @@ mod tests {
         );
         spec.id = Some(id.into());
         spec.parent = parent.map(str::to_owned);
+        spec.mode = Some(StationMode::Standing);
         spec.status = WorkflowStatus::Active;
         spec
     }
@@ -542,7 +566,80 @@ mod tests {
         let error = routes.validate(&stations, &workflows).unwrap_err();
         assert!(error.contains("`failed`"), "{error}");
         routes.rules[1].returns_as = Some("returned".into());
+        // The other child declares no protocol either.
+        routes.rules.push(super::StationRoute {
+            from: TARGET.into(),
+            outcome: "returned".into(),
+            to: SOURCE.into(),
+            returns_as: None,
+        });
         assert_eq!(routes.validate(&stations, &workflows), Ok(()));
+    }
+
+    /// Backlog 96101597: a child that declares no protocol admits with the
+    /// default one, so its parent routes the live default's outcomes as it
+    /// does those of a protocol the child names. While no default is live
+    /// that child returns nothing, and a set owes it no route.
+    #[test]
+    fn a_child_without_its_own_protocol_is_routed_for_the_live_defaults_outcomes() {
+        let mut routes = routes();
+        let mut default = protocol();
+        default.kind = crate::station_frames::DEFAULT_ADMISSION_WORKFLOW.into();
+        default.metadata["returns"]["outcomes"] =
+            json!([{"outcome": "admitted"}, {"outcome": "returned"}]);
+        for asleep in [WorkflowStatus::Draft, WorkflowStatus::Retired] {
+            let mut default = default.clone();
+            default.status = asleep;
+            let workflows = [protocol(), parent_protocol(), default];
+            assert_eq!(routes.validate(&stations(), &workflows), Ok(()));
+        }
+
+        let workflows = [protocol(), parent_protocol(), default];
+        for missing in ["admitted", "returned"] {
+            let error = routes.validate(&stations(), &workflows).unwrap_err();
+            assert!(
+                error.contains(PARENT)
+                    && error.contains(TARGET)
+                    && error.contains(&format!("`{missing}`")),
+                "{error}"
+            );
+            routes.rules.push(super::StationRoute {
+                from: TARGET.into(),
+                outcome: missing.into(),
+                to: SOURCE.into(),
+                returns_as: None,
+            });
+        }
+        assert_eq!(routes.validate(&stations(), &workflows), Ok(()));
+    }
+
+    /// Backlog 6f709551 F3: a row that is not standing takes no default
+    /// frame, so it returns nothing: its parent owes it no route, and as a
+    /// parent it has no outcome to return.
+    #[test]
+    fn a_station_that_is_not_standing_is_judged_without_the_live_default() {
+        let mut default = parent_protocol();
+        default.kind = crate::station_frames::DEFAULT_ADMISSION_WORKFLOW.into();
+        let workflows = [protocol(), parent_protocol(), default];
+        for mode in [Some(StationMode::AdHoc), None] {
+            let bare = |stations: &mut [StationSpec], id: &str| {
+                let row = stations
+                    .iter_mut()
+                    .find(|row| row.id.as_deref() == Some(id))
+                    .unwrap();
+                row.mode = mode;
+                row.admits_with = None;
+            };
+            let mut stations = stations();
+            bare(&mut stations, TARGET);
+            assert_eq!(routes().validate(&stations, &workflows), Ok(()), "{mode:?}");
+            bare(&mut stations, PARENT);
+            let error = routes().validate(&stations, &workflows).unwrap_err();
+            assert!(
+                error.contains(PARENT) && error.contains("admits with no protocol"),
+                "{mode:?}: {error}"
+            );
+        }
     }
 
     #[test]

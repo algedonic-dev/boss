@@ -65,7 +65,10 @@ fn a_proven_car_fires_the_obligation_with_a_route_for_backlog_items() {
     let args = &hits[0].invocations[0].args;
     assert_eq!(hits[0].invocations[0].handler, "jobs.complete_linked_step");
     assert_eq!(arg_of(args, "link"), "backlog_item");
-    assert_eq!(arg_of(args, "steps"), "investigate,design-review,build");
+    assert_eq!(
+        arg_of(args, "steps"),
+        "investigate,design-review,build,rebuild"
+    );
 
     // The route names the kind it may route, the routing step, and the
     // completion vocabulary that step requires at done — `disposition`

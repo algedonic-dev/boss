@@ -27,7 +27,7 @@
 
 use std::sync::Mutex;
 
-use boss_policy::port::{PolicyRepository, ReconcileStats};
+use boss_policy::port::{JudgedWrite, PolicyRepository, ReconcileStats, RestsOn};
 use boss_policy::postgres::PgPolicy;
 use boss_policy::{Action, InMemoryPolicy, PolicyError, PolicyRule, Resource, Scope, UserOverride};
 
@@ -482,6 +482,123 @@ async fn retiring_an_override_lapses_it<R: PolicyRepository>(repo: &R, adapter: 
     );
 }
 
+/// A packet writes once (design 71f1113a D4). A second ask is answered
+/// with what the first one left, judges nothing, and writes nothing even
+/// where the row has moved back since; a refused ask leaves no record, so
+/// the packet may still write.
+async fn a_packet_writes_once<R: PolicyRepository>(repo: &R, adapter: &str) {
+    let rule = PolicyRule::new("month-closer", Resource::ledger(), Action::Read, Scope::All);
+    let refuse = |_: Option<&PolicyRule>| Err("refused by the suite".to_string());
+    let err = repo
+        .write_for_packet("p-1", "emp-1", &[], JudgedWrite::Rule(&rule, &refuse))
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, PolicyError::Refused(_)), "{adapter}: {err:?}");
+    assert_eq!(
+        repo.written_for_packet("p-1").await.unwrap(),
+        None,
+        "{adapter}"
+    );
+
+    let allow = |row: Option<&PolicyRule>| {
+        assert_eq!(row, None);
+        Ok(())
+    };
+    let first = repo
+        .write_for_packet("p-1", "emp-1", &[], JudgedWrite::Rule(&rule, &allow))
+        .await
+        .unwrap();
+    assert_eq!(first.changed_by, "emp-1", "{adapter}");
+    assert_eq!(first.before, serde_json::Value::Null, "{adapter}");
+    assert_eq!(first.after, serde_json::json!(rule), "{adapter}");
+
+    repo.deactivate_rule(&rule.id, "emp-2").await.unwrap();
+    let again = repo
+        .write_for_packet("p-1", "emp-3", &[], JudgedWrite::Rule(&rule, &refuse))
+        .await
+        .unwrap();
+    assert_eq!(again, first, "{adapter}");
+    assert_eq!(
+        repo.written_for_packet("p-1").await.unwrap(),
+        Some(first),
+        "{adapter}"
+    );
+    let live = repo.rule_for(&rule.id).await.unwrap().expect("the row");
+    assert!(!live.active, "{adapter}: a spent packet writes nothing");
+}
+
+/// A signed change rests on rows it does not write (design 71f1113a, review
+/// 50496262). One that differs, or stands where none was signed, is a
+/// Conflict and nothing is written; an override that has ended stands no
+/// longer.
+async fn a_packet_waits_for_the_rows_it_rests_on<R: PolicyRepository>(repo: &R, adapter: &str) {
+    let rule = PolicyRule::new("month-closer", Resource::ledger(), Action::Read, Scope::All);
+    let wide = PolicyRule::new("month-closer", Resource::job(), Action::Read, Scope::Team);
+    let own = UserOverride {
+        id: "ov-every".into(),
+        user_id: "emp-1".into(),
+        resource: Resource::job(),
+        action: Action::Read,
+        scope: Scope::All,
+        reason: "covering a leave".into(),
+        expires_at: None,
+    };
+    let on_rule = |row: Option<&PolicyRule>| RestsOn::Rule {
+        id: wide.id.clone(),
+        row: row.cloned(),
+    };
+    let on_person = |row: Option<&UserOverride>| RestsOn::EveryKind {
+        user_id: own.user_id.clone(),
+        action: Action::Read,
+        row: row.cloned(),
+    };
+    repo.upsert_rule(&wide, "t").await.unwrap();
+    repo.upsert_user_override(&own, "t").await.unwrap();
+    let allow = |_: Option<&PolicyRule>| Ok(());
+    let mut other = wide.clone();
+    other.scope = Scope::All;
+    for (stale, named) in [
+        (vec![on_rule(None)], wide.id.as_str()),
+        (vec![on_rule(Some(&other))], wide.id.as_str()),
+        (
+            vec![on_rule(Some(&wide)), on_person(None)],
+            "emp-1 holds on every kind",
+        ),
+    ] {
+        let err = repo
+            .write_for_packet("p-2", "emp-1", &stale, JudgedWrite::Rule(&rule, &allow))
+            .await
+            .expect_err("the words are stale");
+        assert!(
+            matches!(&err, PolicyError::Conflict(why) if why.contains(named)),
+            "{adapter}: {err:?}"
+        );
+        assert_eq!(repo.rule_for(&rule.id).await.unwrap(), None, "{adapter}");
+        assert_eq!(
+            repo.written_for_packet("p-2").await.unwrap(),
+            None,
+            "{adapter}"
+        );
+    }
+    repo.write_for_packet(
+        "p-2",
+        "emp-1",
+        &[on_rule(Some(&wide)), on_person(Some(&own))],
+        JudgedWrite::Rule(&rule, &allow),
+    )
+    .await
+    .unwrap();
+    repo.deactivate_user_override(&own.id, "t").await.unwrap();
+    repo.write_for_packet(
+        "p-3",
+        "emp-1",
+        &[on_person(None)],
+        JudgedWrite::Rule(&rule, &allow),
+    )
+    .await
+    .unwrap();
+}
+
 boss_testing::adapters_agree! {
     adapters {
         in_memory => (InMemoryPolicy::new(), ()),
@@ -500,5 +617,7 @@ boss_testing::adapters_agree! {
         an_override_id_owned_by_another_key_is_a_conflict,
         a_refused_override_write_sees_its_row_and_writes_nothing,
         retiring_an_override_lapses_it,
+        a_packet_writes_once,
+        a_packet_waits_for_the_rows_it_rests_on,
     }
 }

@@ -16,7 +16,7 @@
 // naming the roles and the reason: no tap is taken for it.
 
 import { expect, test, type Page, type Route } from './_test';
-import { servePeopleRows } from './_smokeMocks';
+import { serveCompletionCheck, servePeopleRows } from './_smokeMocks';
 
 const JOB_ID = 'job-apr-1';
 
@@ -80,6 +80,7 @@ async function presenceGatedApproval(page: Page, setup: Setup): Promise<Seen> {
   const issued: string[] = [];
 
   await page.route('**/api/**', (r) => json(r, []));
+  await serveCompletionCheck(page);
   await page.route(/\/api\/people$/, (r) => json(r, [EMP]));
   await servePeopleRows(page, [EMP]);
   await page.route(/\/api\/session$/, (r) =>

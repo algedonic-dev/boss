@@ -81,6 +81,31 @@ fn the_old_predicate_is_a_finding_and_the_relays_is_not() {
     }
 }
 
+/// Rust that ships: a `.rs` file under a `src` folder OF THE TREE. The
+/// shared check lane keeps its checkout in a folder named src, and judged
+/// by the absolute path every test file there read as a shipped one
+/// (backlog 635b1d50).
+fn ships(root: &Path, path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "rs")
+        && path
+            .strip_prefix(root)
+            .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == "src"))
+}
+
+#[test]
+fn a_checkout_kept_in_a_folder_named_src_changes_nothing() {
+    for root in ["/check-target/src", "/workspace/source"].map(Path::new) {
+        assert!(ships(
+            root,
+            &root.join("crates/core/boss-events/src/outbox.rs")
+        ));
+        assert!(!ships(
+            root,
+            &root.join("crates/core/boss-events/tests/outbox_pg.rs")
+        ));
+    }
+}
+
 #[test]
 fn every_outbox_reader_counts_a_dead_letter_apart_from_pending() {
     let root = repo_root();
@@ -90,14 +115,7 @@ fn every_outbox_reader_counts_a_dead_letter_apart_from_pending() {
         &|p| p.extension().is_some_and(|e| e == "sh"),
         &mut files,
     );
-    walk(
-        &root.join("crates"),
-        &|p| {
-            p.extension().is_some_and(|e| e == "rs")
-                && p.components().any(|c| c.as_os_str() == "src")
-        },
-        &mut files,
-    );
+    walk(&root.join("crates"), &|p| ships(&root, p), &mut files);
     assert!(
         files.len() > 100,
         "the walk found {} files — it is not reading the tree",

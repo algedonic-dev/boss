@@ -526,13 +526,16 @@ pub(crate) async fn launch_at(
         .snapshot
         .clone()
         .context("selected cluster backend has no exact source snapshot")?;
-    let last = Path::new("/workspace/artifacts/last-message.txt");
-    let mut argv = plan
-        .harness
-        .argv_for(&settings.model, &settings.effort, &plan.sandbox, last);
+    let last = launch_job::LAST_MESSAGE;
+    let mut argv = plan.harness.argv_for(
+        &settings.model,
+        &settings.effort,
+        &plan.sandbox,
+        Path::new(last),
+    );
     argv[0] = binding.binary.clone();
     let prompt = format!(
-        "{prompt}\n== THE CREDENTIAL-FREE LAUNCHER ==\nThis run executes in a private cluster Job. You hold no system-of-record or forge credential and must not invoke --started, report, gate, approval or release. The trusted launcher records observations under its own signature. Read the ENTIRE START, then emit one first assistant message beginning BOSS_START_ACK followed by a JSON object with schema=1, run={run:?}, start_read=true, snapshot_sha256={:?}, and prompt_sha256 equal to the SHA256 of the exact file /workspace/prompt.txt. A thread id alone does not acknowledge START. Your source is /workspace/tree, last message is /workspace/artifacts/last-message.txt. Every runtime/activation hold remains.\n",
+        "{prompt}\n== THE CREDENTIAL-FREE LAUNCHER ==\nThis run executes in a private cluster Job. You hold no system-of-record or forge credential and must not invoke --started, report, gate, approval or release. The trusted launcher records observations under its own signature. Read the ENTIRE START, then emit one first assistant message beginning BOSS_START_ACK followed by a JSON object with schema=1, run={run:?}, start_read=true, snapshot_sha256={:?}, and prompt_sha256 equal to the SHA256 of the exact file /workspace/prompt.txt. A thread id alone does not acknowledge START. Your source is /workspace/tree, last message is {last}. Every runtime/activation hold remains.\n",
         snapshot.sha256
     );
     let prepared = Prepared {
@@ -646,9 +649,13 @@ pub(crate) async fn launch_at(
         None,
     )
     .await?;
-    let intent = json!({"schema":1,"backend":"cluster","status":"starting","harness":binding.harness,"generation":binding.generation,
-        "actor":prepared.actor,"launched_by":observer,"declared_model":settings.model,"observed_model":null,"snapshot":prepared.snapshot,
-        "prompt_sha256":launch_controller::hash(&prepared.prompt),"bound_seconds":prepared.bound.as_secs(),"dir":request.dir});
+    let mut intent = launch_controller::launch_intent(
+        &prepared,
+        binding,
+        &settings.model,
+        &launch_controller::hash(&prepared.prompt),
+    );
+    intent["dir"] = json!(request.dir);
     api(
         reqwest::Method::PATCH,
         format!("/api/jobs/{run}/metadata"),
@@ -1223,7 +1230,10 @@ impl KubeTransport {
             }
             Effect::ListPods(uid) => {
                 name_safe(&uid)?;
-                args.extend(["get".into(),format!("--raw=/api/v1/namespaces/boss-dev/pods?labelSelector=batch.kubernetes.io%2Fcontroller-uid%3D{uid}&limit=2")]);
+                args.extend([
+                    "get".into(),
+                    format!("--raw={}", launch_job::pods_path(&uid)),
+                ]);
             }
             Effect::Exec {
                 pod,

@@ -36,14 +36,9 @@
 
 use boss_jobs::agent_spec::known_models;
 use boss_jobs::agents::{AgentInput, validate_agent};
-use std::path::PathBuf;
-
-fn cli_dir() -> PathBuf {
-    boss_testing::repo_root().join("infra/dev/cli")
-}
 
 fn declared() -> Vec<AgentInput> {
-    let path = cli_dir().join("agents.json");
+    let path = boss_testing::repo_root().join("infra/dev/cli/agents.json");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{} is readable: {e}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|e| {
@@ -123,7 +118,7 @@ fn each_cli_agent_passes_the_batch_doors_checks_and_names_a_priced_model() {
 
 #[test]
 fn each_cli_config_pins_the_model_its_agent_row_is_priced_as() {
-    let codex_path = cli_dir().join("codex-config.toml");
+    let codex_path = boss_testing::repo_root().join("infra/dev/cli/codex-config.toml");
     let codex: toml::Value = toml::from_str(
         &std::fs::read_to_string(&codex_path)
             .unwrap_or_else(|e| panic!("{} is readable: {e}", codex_path.display())),
@@ -139,7 +134,7 @@ fn each_cli_config_pins_the_model_its_agent_row_is_priced_as() {
         "codex-config.toml runs one model and agent-codex is priced as another"
     );
 
-    let gemini_path = cli_dir().join("gemini-settings.json");
+    let gemini_path = boss_testing::repo_root().join("infra/dev/cli/gemini-settings.json");
     let gemini: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&gemini_path)
             .unwrap_or_else(|e| panic!("{} is readable: {e}", gemini_path.display())),

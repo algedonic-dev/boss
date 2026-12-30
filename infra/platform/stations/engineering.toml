@@ -174,20 +174,38 @@
 # root. A claim by Codex or Claude A standing OUTSIDE Engineering would be
 # refused: every run claims at build today (agent-run.toml `at`), and item
 # 38775675, which changes that, must settle it first. Nothing else changed.
+#
+# Version 14 (backlog 4d416279 slice (b2), design ac03ddee; bumped from
+# the LIVE newest, v13, read 2026-12-25): `admits_with`, Engineering's own
+# admission protocol, make-a-change. Nothing hands a packet to this station
+# yet, so nothing is admitted by it. Nothing else changed.
+#
+# Version 15 (backlog c5bb354b; bumped from the LIVE newest, v14):
+# host:w-4 10 -> 11.5. The gates take 9 of it for w-4's second bay
+# (gates.toml version 16), and the builders' float there falls from 5 to
+# 2.5, ONE worker claim: with two gates the box's 30.5Gi holds one
+# worker's 5Gi and not two. Engineering's workers are then five, four on
+# w-1 and one on w-4. Nothing else changed.
+#
+# Version 16 (backlog dbc1c114): Claude A and Codex draw their own accounts
+# from the root, as Claude B already does. Reserving the whole account here
+# prevents its capacity from being lowered independently through the pool
+# registry. The account rows still set the limits and name each claimant.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "engineering"
-version = 13
+version = 16
 status = "active"
 title = "Engineering — makes the change"
 kind = "group"
+admits_with = "make-a-change"
 discipline = ["priority", "age"]
 id = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 parent = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 mode = "standing"
 placement = { x = 120, y = 120, w = 600, h = 420 }
-allocation = { "host:w-1" = 23, "host:w-2" = 3, "host:w-4" = 10, "robots:opus" = 0, "robots:sol" = 0, "account:openai:codex" = 8, "account:anthropic:claude-a" = 6 }
+allocation = { "host:w-1" = 23, "host:w-2" = 3, "host:w-4" = "11.5", "robots:opus" = 0, "robots:sol" = 0, "account:openai:codex" = 0, "account:anthropic:claude-a" = 0 }
 borrow_limit = { "host:w-1" = 0, "host:w-2" = 0, "host:w-4" = 0 }
 line = "engineering"
 

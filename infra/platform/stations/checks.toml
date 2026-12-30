@@ -7,7 +7,8 @@
 # WHAT THE ROW DECIDES, and the only place it is decided (rule 33fbff95):
 # `boss check` (crates/orchestrators/boss-cli/src/check.rs) reads this
 # row's ACTIVE version off the record (GET /api/stations/checks/versions)
-# and takes its ONE host allocation as the lane: `host:<node>` names the
+# and takes its ONE host allocation as the lane (the one it budgets, where
+# it holds two: version 3 below): `host:<node>` names the
 # node the Job is required onto, and its amount is the pod's whole CPU
 # request and limit (the check container takes that amount less the
 # database sidecar's). No host or core count is typed in the verb or the
@@ -67,11 +68,115 @@
 # 8887ce5e): one crate's check takes at most 374 MiB of data and WAL, and
 # its memory volumes are sized to fill inside that 1 GiB
 # (infra/check-lane/check-lane.yaml). Nothing else changed.
+#
+# Version 3 (design 7940f128 Q1, David 2026-12-24, amending b1559f5f Q1:
+# "the fastest host whose memory no gate reclaims ... keep one seat until
+# car 2 measures demand"; bumped from the LIVE newest, v2, read
+# 2026-12-24 about 10:20Z on GET /api/stations/checks/versions): the lane moves
+# to host:w-1 = 5. It keeps w-2's 3 reserved for this one version, with no
+# budget there and so no seat; see THE CUTOVER.
+#   - WHY w-1. At equal cores it compiled 2.25x and tested 2.7x as fast as
+#     w-2 (runs f33c0c54 and c2f9e92b): the last full check on w-2 took
+#     1631 s. w-3 is the data node, never a build node (estate.toml).
+#   - WHY ITS MEMORY IS SAFE THERE. A gate reclaims a check's memory only
+#     by preempting it when the host cannot place the gate beside it
+#     (boss-check stays -10, below the gates). The 5 come out of the
+#     builders' float on w-1 (engineering 23 less the gates' 13 was 10,
+#     FOUR worker claims at 2.5; it is now 5, TWO), and the check's 9 GiB
+#     replaces those two workers' 10. So everything the rows admit to w-1
+#     at once, the dev pod among it, is 30.98 of 31.95 vCPU and 60.57 of
+#     62.22Gi (it was 61.57 with four workers and no check), and no gate
+#     the rows admit needs the check's room
+#     (the_check_lane_stands_on_w_1_where_no_gate_needs_its_memory, over
+#     infra/estate/build-host-load.toml). On w-4 on 2026-12-13 the rows
+#     admitted more than the host held, and that is why gate-77503c4a
+#     preempted a check there.
+#   - WHY 5, NOT 3. Engineering's float beside the gates must be a whole
+#     number of worker claims (the_engineering_allocations_are_the_
+#     manifests_numbers): 3 would leave 7. 5 leaves the same two claims
+#     that 3 would, and gives the check container 4 cores, so it runs
+#     cargo with -j 4, not -j 2 (check.rs: the row less the sidecar's 1).
+#   - THE COST, said plainly: engineering floats four worker claims, not
+#     six (two on w-1, two on w-4), until builders stop compiling in
+#     workers (car 2 of 0ce148fc) and the per-run volumes retire (car 5).
+#     Any build host costs the same: the check's 9 GiB is two workers'
+#     memory on w-1 and on w-4 alike.
+#   - Ephemeral storage on w-1's nodefs: 3 gates at 160Gi and the dev
+#     pod's 154Gi are 634 of about 790 allocatable (gate-runner.yaml), and
+#     the check's 60.06 makes 694.
+#   - THE CUTOVER (review 3c9c026b F1). Publishing this row takes no core
+#     back from a worker already running, so up to four admitted before it
+#     may still stand on w-1, and a third gate would then preempt the first
+#     check. `boss check` reads the claim ledger and the worker pods before
+#     each create and answers "not yet" until they are back within the rows
+#     (crates/orchestrators/boss-cli/src/check_host.rs). While the check
+#     runs, the published worker controller keeps it so for a client of any
+#     age (infra/dev/dev-build.py, reviews e6938d44 F3 and 4627c18d F4): no
+#     worker joins w-1 beside a worker pod whose claim has ended. The dev
+#     pod takes both programs apart from these rows (up to about 80 min
+#     after them, read 2026-12-16), so nobody has to order the two: a new
+#     `boss check` starts nothing until the newest worker on the record was
+#     admitted by that controller, and a `boss` built before the guard must
+#     not launch from this row at all. It refuses a row naming two hosts,
+#     and this one names
+#     two: that is why w-2's 3 stays here. From this one on, the lane is the
+#     host the row BUDGETS. Once no older `boss` is left, the next version
+#     drops w-2, and engineering gives its 3 back to the root with it.
+# host_budgets moves with the lane, unchanged. This version needs no change to
+# Engineering's row. Nothing else changed.
+#
+# Version 4 (backlog 01ad895b; David 2026-12-25, about 23:45Z, asked to give
+# the two w-1 slots back to builders until the shared lane is ready to use:
+# "Sure"; bumped from the LIVE newest, v3): the lane goes back to host:w-2 =
+# 3, version 2's shape, and holds nothing of w-1. No builder uses it yet, and
+# v3 cost two of w-1's four worker claims for it: builders fell from five at
+# once to three while the gates had bays free. This pauses design 7940f128
+# Q1 and does not undo it. The change that sends builders to the lane (car 2
+# of 0ce148fc) moves it to w-1 again, and with it the two w-1 tests that left
+# a_build_host_holds_what_its_rows_admit.rs here.
+#   - WHAT IS THE SAME AS UNDER v2: w-2 is slower (the last full check there
+#     took 1631 s), and no gate stands there to take the check's room.
+#   - WHAT IS NOT: since 2026-12-25 the nightly crawl and the recovery sheet
+#     may stand on w-2 or w-3 and no build host. They rank above a check, so
+#     where w-3 has no room for one it can end a check on w-2, which then
+#     answers that it was not judged.
+# Engineering's row needs no change: it still holds w-2's 3 for this one.
+#
+# Version 5 (backlog 0ce148fc, its car 2; design 7940f128 Q1, David
+# 2026-12-24; bumped from the LIVE newest, v4, read 2026-12-26 on GET
+# /api/stations/checks/versions): the lane goes back to host:w-1 = 5, version
+# 3's shape, because this car tells builders to ask it (builder-rules.md rule
+# 2, `boss check --ask`). That is what version 4 waited for. Version 3's text
+# above says why w-1, why its memory is safe there and why 5.
+#   - THE COST AGAIN: two of w-1's four worker claims, for as long as this
+#     row stands. A builder still needs its worker for the pre-flight, so the
+#     claims come back only when the pre-flight moves to the lane too and the
+#     per-run volumes retire (later cars of 0ce148fc).
+#   - w-2's 3 STAY RESERVED, WITH NO BUDGET AND SO NO SEAT, on purpose. A
+#     `boss` built before check_host.rs launches with no look at the workers
+#     on the lane's host. It refuses a row naming two hosts and accepts one
+#     naming one, so dropping w-2 would let it launch on w-1 (review
+#     92e4fbba, item 275c78d1). Nobody else loses by it: w-2 is no build
+#     node, and Engineering holds those 3 only for this lane. The version that
+#     drops w-2 comes once no such `boss` is left, and Engineering gives its 3
+#     back to the root with it.
+#   - WHEN IT IS LIVE: the platform seed publishes it when the car's train
+#     converges, minutes after the merge. The rules travel by another road, the
+#     checkout a builder is briefed from, so they tell the builder to read this
+#     row first and to ask only once it budgets w-1.
+# Engineering's row needs no change. Nothing else changed.
+#
+# Version 6 (backlog a4c04c2b, David 2026-12-27): release the 5 vCPU on
+# w-1. The three w-1 checks read on 2026-12-27 ended at fetch, so builders
+# still need their workers. A change returning the reservation to w-1
+# must cite a real builder's judged boss check --ask result.
+# Keep v4's allocation and budget on w-2. Engineering's row is unchanged,
+# and its float on w-1 returns to 10 vCPU, four 2.5 vCPU worker claims.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "checks"
-version = 2
+version = 6
 status = "active"
 title = "Checks — a builder's crates tested in the shared lane"
 kind = "group"
