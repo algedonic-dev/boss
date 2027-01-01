@@ -645,6 +645,14 @@ a:hover { color: var(--fog); }
   padding: var(--s7) max(var(--s5), calc((100% - var(--exec-measure)) / 2))
     var(--s8);
 }
+/* On a phone the shell's own 16px gutter is the page's. Every page the app
+   shell draws takes this space, and none sets a top padding of its own but
+   those named, each with why, in tests/fixtures/page-space.ts
+   (page-padding.test.ts). Seventeen once stood against the bar (feedback
+   bb56c862, backlog 81b33aec). */
+@media (max-width: 720px) {
+  .theme-exec { padding: var(--s5) 0; }
+}
 
 /* The page header is Enamel's title (backlog 6f471ff6, car 1): the round-2
    board's composed page runs band -> label -> uppercase title + subtitle,

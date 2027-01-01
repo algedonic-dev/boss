@@ -47,6 +47,22 @@ class DeclarationTests(unittest.TestCase):
         # emptyDir /tmp and the 3b1b901a bootstrap, which sets no mode.
         self.holds(self.fixture("defaulted-dev-job-shared-tmp.json"))
 
+    def test_a_worker_being_deleted_is_still_declared(self):
+        # Backlog 691d0ba4: Job dev-build-9f9974b683ad4583 was read seconds
+        # after its retirement, 2026-12-28, and reported as undeclared.
+        reader = load("declaration", HERE / "dev-declaration.py")
+        for name in ("defaulted-dev-job.json", "defaulted-dev-job-shared-tmp.json"):
+            job = self.fixture(name)
+            job["metadata"].update(deletionTimestamp="2026-12-28T00:11:16Z", deletionGracePeriodSeconds=0,
+                                   finalizers=["foregroundDeletion"])
+            before = copy.deepcopy(job)
+            self.holds(job)
+            self.assertEqual(job, before, "the reader changes nothing it is handed")
+            self.assertFalse(reader.FACTORY.native_job_matches(job), "the doors that run still refuse it")
+            self.assertEqual(reader.FACTORY.worker_error(job), "worker Job is retiring")
+            job["metadata"]["finalizers"].append("example.invalid/held")
+            self.assertFalse(reader.recognized(job))
+
     def test_neither_form_is_declared_under_the_other_forms_bootstrap(self):
         # Review 7fe93840 on car 909a8593: the private-TMP fixture carried
         # the 3b1b901a bootstrap and was recognised.

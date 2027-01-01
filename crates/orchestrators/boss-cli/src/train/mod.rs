@@ -73,6 +73,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use boss_jobs::car;
 use boss_jobs::delivery::DeliveryPolicyRow;
+use boss_jobs::lent_rank::LentRanks;
 use chrono::{DateTime, Utc};
 use reqwest::Method;
 use serde_json::{Map, Value, json};
@@ -84,9 +85,12 @@ use crate::host_readiness;
 // `// ----` banners this file carried while it was one 16,271-line
 // module (consolidation H1, 2026-09-18). Every item keeps its path:
 // `crate::train::X` resolves through the re-exports below.
+#[cfg(test)]
+mod alarm_priority_tests;
 mod boarding;
 mod carried_verdict;
 mod cars;
+mod check_line;
 mod conductor;
 #[cfg(test)]
 pub(crate) use conductor::{qualification_launch, qualification_relaunch};
@@ -418,18 +422,22 @@ fn log(msg: impl std::fmt::Display) {
 fn sh_in(cwd: Option<&Path>, check: bool, args: &[&str]) -> Result<Output> {
     // git carries the forge credential on the command itself
     // (git_auth); every other program runs bare.
-    let mut cmd = if args[0] == "git" {
-        crate::git_auth::command()
+    let ran = if args[0] == "git" {
+        let mut git = crate::git_auth::command();
+        git.args(&args[1..]);
+        if let Some(dir) = cwd {
+            git.current_dir(dir);
+        }
+        git.output()
     } else {
-        Command::new(args[0])
+        let mut cmd = Command::new(args[0]);
+        cmd.args(&args[1..]);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.output()
     };
-    cmd.args(&args[1..]);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let out = cmd
-        .output()
-        .with_context(|| format!("spawning {}", args.join(" ")))?;
+    let out = ran.with_context(|| format!("spawning {}", args.join(" ")))?;
     if check && !out.status.success() {
         bail!(
             "{}: rc={}\n{}",

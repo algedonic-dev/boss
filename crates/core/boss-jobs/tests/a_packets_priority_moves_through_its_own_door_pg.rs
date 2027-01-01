@@ -6,8 +6,9 @@
 //!
 //! What both must do: set the column and append the record in one
 //! write, `from` read off the row at write time and `by` off the stamp;
-//! keep every other metadata key; write nothing for the priority the
-//! row already has; refuse a finished row; refuse to append to a stored
+//! keep every other metadata key; for the priority the row already has,
+//! record a reaffirmation when its band lapses and write nothing when it
+//! does not; refuse a finished row; refuse to append to a stored
 //! value that is not a list rather than overwrite it.
 
 use boss_core::{
@@ -57,13 +58,35 @@ async fn priority_contract(jobs: &dyn JobsRepository) {
     assert_eq!(list[0]["by"], stamp().actor().to_string());
     assert_eq!(list[0]["why"], "blocked");
 
-    // The priority it already has: nothing written.
+    // The priority it already has, in a band whose priorities lapse: a
+    // reaffirmation, recorded on the same list (design fe4a08fc D5).
     let same = jobs
-        .set_priority_at(&job.id, Priority::Urgent, "again", &stamp())
+        .set_priority_at(&job.id, Priority::Urgent, "still blocked", &stamp())
+        .await
+        .unwrap();
+    assert!(same.changed, "the row was written");
+    assert_eq!(same.from, Priority::Urgent);
+    let stored = jobs.get_job(&job.id).await.unwrap().unwrap();
+    assert_eq!(stored, same.job, "the answer is the row");
+    assert_eq!(stored.priority, Priority::Urgent);
+    let after = stored.metadata["priority_changes"].as_array().unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0], list[0], "the first record stands");
+    assert_eq!(
+        (&after[1]["from"], &after[1]["to"]),
+        (&json!(800), &json!(800))
+    );
+    assert_eq!(after[1]["why"], "still blocked");
+
+    // The priority it already has, in a band that does not lapse: there
+    // is no clock to restart, and nothing is written.
+    let plain = open(jobs, json!({})).await;
+    let same = jobs
+        .set_priority_at(&plain.id, Priority::Standard, "again", &stamp())
         .await
         .unwrap();
     assert!(!same.changed);
-    assert_eq!(jobs.get_job(&job.id).await.unwrap().unwrap(), stored);
+    assert_eq!(jobs.get_job(&plain.id).await.unwrap().unwrap(), plain);
 
     // A finished packet: refused, nothing written.
     let mut closed = stored.clone();
@@ -293,6 +316,7 @@ async fn bundle_parent_contract(jobs: &dyn JobsRepository) {
             "operator raised it",
             None,
             Some(&parent.id),
+            None,
             &stamp(),
         )
         .await
@@ -324,6 +348,7 @@ async fn bundle_parent_contract(jobs: &dyn JobsRepository) {
             "hold",
             None,
             Some(&parent.id),
+            None,
             &stamp(),
         )
         .await
@@ -339,6 +364,7 @@ async fn bundle_parent_contract(jobs: &dyn JobsRepository) {
             "back to work",
             None,
             Some(&parent.id),
+            None,
             &stamp(),
         )
         .await
@@ -358,6 +384,7 @@ async fn bundle_parent_contract(jobs: &dyn JobsRepository) {
                 "w",
                 None,
                 authorised,
+                None,
                 &stamp(),
             )
             .await;
@@ -442,6 +469,7 @@ async fn bundle_parent_contract(jobs: &dyn JobsRepository) {
                 "raise",
                 None,
                 Some(&parent.id),
+                None,
                 &member_stamp,
             ),
             jobs.set_priority_at(&parent.id, Priority::Emergency, "parent", &parent_stamp)

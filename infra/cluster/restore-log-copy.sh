@@ -41,6 +41,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 RELEASE="$REPO_ROOT/target/release"
+# shellcheck source=infra/lib/audit-log-check.sh
+. "$REPO_ROOT/infra/lib/audit-log-check.sh"
 
 TARBALL="${1:?usage: restore-log-copy.sh <tarball> --db <name> [--install-credentials]}"
 shift
@@ -130,8 +132,9 @@ sudo -u postgres "$RELEASE/boss-rebuild-all" --database-url "$DB_URL" \
     || fail "rebuild did not complete"
 
 echo "==> chain integrity check (destination)"
-sudo -u postgres "$RELEASE/boss-audit-integrity-check" --database-url "$DB_URL" \
-    || fail "destination chain is broken — the copy is not faithful; do NOT cut over"
+refusal=$(audit_log_check_refusal destination "the copy is not faithful; do NOT cut over" \
+    sudo -u postgres "$RELEASE/boss-audit-integrity-check" --database-url "$DB_URL") \
+    || fail "$refusal"
 
 # --- credentials ------------------------------------------------------
 if $INSTALL_CREDS; then

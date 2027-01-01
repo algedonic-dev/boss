@@ -49,6 +49,16 @@
 //! names no full volume ([`database_full`]); either, or neither read, is
 //! NOT JUDGED.
 //!
+//! A HOST THE BUILDERS STILL OVERDRAW IS NOT YET THE LANE'S (review
+//! 3c9c026b F1). A new row can give the lane cores that running workers
+//! took under the row before it, so before each create the verb reads the
+//! claim ledger and the worker pods on that host ([`crate::check_host`]).
+//! While a check runs, the published worker controller asks the same of that
+//! host before it adds a worker, and no check starts until the record shows
+//! a controller that does (reviews e6938d44 F3 and 4627c18d F4). The verb
+//! reads the host again once its Job stands, and withdraws that Job when the
+//! answer changed meanwhile (review 33e54743 F6).
+//!
 //! WHAT IT WRITES. One Kubernetes Job, created with the dev session's
 //! own namespace Role (`kubectl create`, as `boss gate` does), and, when
 //! `BOSS_AGENT_RUN` names the caller's run, ONE metadata key on that run
@@ -64,20 +74,26 @@
 //! (backlog 06ae925a; gate ea46dcda went red on it). One ended so is an
 //! unknown: never a pass, and never "nothing was created".
 //!
+//! `--ask` DOES NONE OF THIS (item 7bfa8db1). It files a request on the
+//! caller's run, and the conductor creates the Job ([`crate::check_ask`]).
+//! With `--pre-flight` it asks for the builder's pre-flight, `infra/gate.sh
+//! --lint`, in place of the tests. Only a request may: the lane has one
+//! seat, and a pre-flight holds it the longest.
+//!
 //! CAR 1 IS COLD: the receipt says `seed: "none"`. The warm seed, a claim
 //! on the lane's host written only from a main sha, is the next car.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use boss_jobs::check_request::{JOB_PREFIX, valid_branch, valid_crate};
+use boss_jobs::check_request::{Check, JOB_PREFIX, valid_branch, valid_crate};
 use boss_jobs::stations::StationHostBudget;
 use serde_json::{Value, json};
 
 use crate::train::Kubectl;
 
 /// The Job, as `boss check` renders it.
-const TEMPLATE: &str = include_str!("../../../../infra/check-lane/check-lane.yaml");
+pub(crate) const TEMPLATE: &str = include_str!("../../../../infra/check-lane/check-lane.yaml");
 /// What the Job's `fetch` stage runs, the one that holds the forge
 /// credential, inlined into [`TEMPLATE`].
 const FETCHER: &str = include_str!("../../../../infra/check-lane/fetch.sh");
@@ -89,18 +105,18 @@ const GATE_TEMPLATE: &str = include_str!("../../../../infra/gate-runner/gate-run
 pub(crate) const STATION: &str = "checks";
 /// Where the Job runs: the namespace the gate Jobs and the dev session's
 /// Role share (infra/cluster/manifests/boss-dev.yaml).
-const NAMESPACE: &str = "boss-dev";
+pub(crate) const NAMESPACE: &str = "boss-dev";
 /// The line run.sh prints its receipt on.
 const RECEIPT_PREFIX: &str = "check-lane: receipt ";
 /// The run metadata key the latest receipt is recorded under.
 pub(crate) const RECEIPT_KEY: &str = "check_receipt";
 /// The label every check Job carries, as [`TEMPLATE`] declares it.
-const JOB_APP: &str = "app=check-lane";
+pub(crate) const JOB_APP: &str = "app=check-lane";
 /// The Job annotation naming the run its receipt is recorded on.
-const RUN_ANNOTATION: &str = "boss.dev/agent-run";
+pub(crate) const RUN_ANNOTATION: &str = "boss.dev/agent-run";
 /// The Job annotation naming the branch, whole: its label is ground down
 /// to what a label may carry ([`crate::gate::name_hint`]).
-const BRANCH_ANNOTATION: &str = "boss.dev/check-branch";
+pub(crate) const BRANCH_ANNOTATION: &str = "boss.dev/check-branch";
 /// How often a launched check's Job is read while it runs.
 const POLL: Duration = Duration::from_secs(10);
 /// How long the Job may stay unreadable before the wait gives it up: the
@@ -113,12 +129,18 @@ const LOG_TOLERANCE: Duration = Duration::from_secs(60);
 /// often it is said again.
 const IDLE_FIRST: Duration = Duration::from_secs(60);
 const IDLE_AGAIN: Duration = Duration::from_secs(300);
+/// The most jobs a pre-flight builds with. Its container has 8 GiB under the
+/// `checks` row (version 5) and four cores. Clippy four wide held compilers
+/// of about 3.3, 2.6 and 2.1 GiB at once, which is all of it (run 31908d27,
+/// read off builders' own pre-flights). gate.sh narrows the pin build
+/// further by itself, to what the container's memory holds.
+const PRE_FLIGHT_JOBS: u64 = 2;
 /// The longest receipt line taken onto a run. run.sh's is under 1 KiB;
 /// the line is candidate-writable, and a run's metadata is bounded.
 const RECEIPT_MAX: usize = 8 * 1024;
 /// The exit when nothing was judged: the lane is taken, the cluster could
 /// not be read, or the check left no receipt. Never a red.
-const NOT_JUDGED_EXIT: i32 = 75;
+pub(crate) const NOT_JUDGED_EXIT: i32 = 75;
 
 /// Nothing here says the tests passed or failed ([`NOT_JUDGED_EXIT`]).
 #[derive(Debug)]
@@ -132,7 +154,7 @@ impl std::fmt::Display for NotJudged {
 
 impl std::error::Error for NotJudged {}
 
-fn not_judged(why: String) -> anyhow::Error {
+pub(crate) fn not_judged(why: String) -> anyhow::Error {
     anyhow::Error::from(NotJudged(why))
 }
 
@@ -150,14 +172,28 @@ pub enum Cmd {
     ///
     /// Exits 0 only when the tests passed, 75 when nothing was judged
     /// (another check holds the lane, the cluster could not be read, or
-    /// the check left no receipt), and 1 otherwise.
+    /// the check left no receipt), and 1 otherwise. With --ask, exit 1 is
+    /// a failed check and nothing else is.
     Check {
         /// The pushed branch to check (the forge's refs/heads/<branch>).
         #[arg(required_unless_present = "job")]
         branch: Option<String>,
         /// A crate to test; repeat for several (`cargo test -p` each).
-        #[arg(short = 'p', long = "package", required_unless_present = "job")]
+        #[arg(short = 'p', long = "package", required_unless_present_any = ["job", "ask"])]
         packages: Vec<String>,
+        /// Ask the conductor for the check, on the run BOSS_AGENT_RUN names,
+        /// and wait for its result. This creates no Job and needs no key to
+        /// the cluster. It tests the crates the branch changes. Run again,
+        /// it takes the same wait up.
+        #[arg(long, requires = "branch", conflicts_with_all = ["packages", "render", "job"])]
+        ask: bool,
+        /// With --ask, ask for the builder's pre-flight, `infra/gate.sh
+        /// --lint`, in place of the tests. It takes any branch, one that
+        /// changes no crate too. It is not the car's gate.
+        // The conflicts are stated here too: clap drops the `requires` once
+        // `ask` is ruled out by a `-p` beside it, and the tests were run.
+        #[arg(long, requires = "ask", conflicts_with_all = ["packages", "render", "job"])]
+        pre_flight: bool,
         /// Print the Job this check would create, and create nothing.
         #[arg(long)]
         render: bool,
@@ -168,17 +204,59 @@ pub enum Cmd {
     },
 }
 
-pub async fn dispatch(cmd: Cmd) -> Result<()> {
+/// The one thing an invocation does.
+#[derive(Debug, PartialEq, Eq)]
+enum Act {
+    /// Wait for a Job already launched.
+    Attach(String),
+    /// Ask the conductor for one ([`crate::check_ask`]). Nothing here is
+    /// launched.
+    Ask { branch: String, check: Check },
+    /// Launch one, or print it.
+    Launch {
+        branch: String,
+        packages: Vec<String>,
+        render: bool,
+    },
+}
+
+/// PURE: which of them `cmd` is.
+fn act(cmd: Cmd) -> Result<Act> {
     let Cmd::Check {
         branch,
         packages,
+        ask,
+        pre_flight,
         render,
         job,
     } = cmd;
-    let outcome = match (job, branch) {
-        (Some(job), _) => attach(&job).await,
-        (None, Some(branch)) => run(&branch, &packages, render).await,
+    match (job, branch) {
+        (Some(job), _) => Ok(Act::Attach(job)),
+        (None, Some(branch)) if ask => Ok(Act::Ask {
+            branch,
+            check: match pre_flight {
+                true => Check::PreFlight,
+                false => Check::Tests,
+            },
+        }),
+        (None, Some(branch)) => Ok(Act::Launch {
+            branch,
+            packages,
+            render,
+        }),
         (None, None) => Err(anyhow!("name the pushed branch to check, or --job <name>")),
+    }
+}
+
+pub async fn dispatch(cmd: Cmd) -> Result<()> {
+    let outcome = match act(cmd)? {
+        Act::Attach(job) => attach(&job).await,
+        Act::Ask { branch, check } => crate::check_ask::run(&branch, check).await,
+        Act::Launch {
+            branch,
+            packages,
+            render,
+        } => run(&branch, &packages, render).await,
     };
     if let Err(error) = &outcome
         && error.is::<NotJudged>()
@@ -193,9 +271,12 @@ pub async fn dispatch(cmd: Cmd) -> Result<()> {
 /// and the whole pod's resource reservation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lane {
+    /// The `checks` row version it was read off: what
+    /// [`crate::check_host`] holds the claim ledger's own row to.
+    pub(crate) version: i64,
     pub(crate) node: String,
     pub(crate) millis: u64,
-    budget: Option<StationHostBudget>,
+    pub(crate) budget: Option<StationHostBudget>,
 }
 
 /// PURE: a CPU quantity as millicores — `5`, `"2.5"`, `250m`, `"4750m"`.
@@ -226,6 +307,8 @@ pub(crate) fn cpu_millis(raw: &str) -> Option<u64> {
 /// allocation with a positive amount, or a refusal naming what the row
 /// holds: two hosts would be a choice this verb does not make, and an
 /// empty or zero allocation is a lane with no cores, never a default.
+/// Where the row reserves more than one host it makes that choice itself,
+/// by budgeting one: a host it reserves with no budget seats nothing.
 pub(crate) fn lane_from(versions: &Value) -> Result<Lane> {
     let row = crate::gate::active_station_row(versions).ok_or_else(|| {
         anyhow!(
@@ -241,9 +324,23 @@ pub(crate) fn lane_from(versions: &Value) -> Result<Lane> {
         .iter()
         .filter(|(pool, _)| pool.starts_with("host:"))
         .collect();
-    let [(pool, amount)] = hosts.as_slice() else {
+    let budgets = row.get("host_budgets").and_then(Value::as_object);
+    // A row may still RESERVE a host its lane has left (checks v3 keeps
+    // w-2's 3, and v5 does again): the lane is the host it budgets.
+    let budgeted: Vec<_> = hosts
+        .iter()
+        .filter(|(pool, _)| budgets.is_some_and(|b| b.contains_key(pool.as_str())))
+        .copied()
+        .collect();
+    let named = if hosts.len() > 1 && !budgeted.is_empty() {
+        &budgeted
+    } else {
+        &hosts
+    };
+    let [(pool, amount)] = named.as_slice() else {
         bail!(
-            "the active `{STATION}` row allocates {} host pool(s) ({}); the lane is exactly one",
+            "the active `{STATION}` row allocates {} host pool(s) ({}) and does not budget exactly \
+             one of them; the lane is exactly one",
             hosts.len(),
             hosts
                 .iter()
@@ -292,6 +389,7 @@ pub(crate) fn lane_from(versions: &Value) -> Result<Lane> {
         _ => bail!("{}", budget_error()),
     };
     Ok(Lane {
+        version,
         node,
         millis,
         budget,
@@ -380,7 +478,7 @@ pub(crate) struct Scripts<'a> {
     pub(crate) check: &'a str,
 }
 
-const SCRIPTS: Scripts<'static> = Scripts {
+pub(crate) const SCRIPTS: Scripts<'static> = Scripts {
     fetch: FETCHER,
     check: RUNNER,
 };
@@ -389,6 +487,8 @@ const SCRIPTS: Scripts<'static> = Scripts {
 #[derive(Debug, Clone)]
 pub(crate) struct Ask<'a> {
     pub(crate) branch: &'a str,
+    pub(crate) check: Check,
+    /// The crates to test; none for a pre-flight, which reads its own scope.
     pub(crate) crates: &'a [String],
     /// The run the receipt is recorded on ([`caller_run`]).
     pub(crate) run: Option<&'a str>,
@@ -421,7 +521,7 @@ fn is_job_name(job: &str) -> bool {
     })
 }
 
-fn annotation<'a>(job: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn annotation<'a>(job: &'a Value, key: &str) -> Option<&'a str> {
     job.pointer("/metadata/annotations")?
         .get(key)?
         .as_str()
@@ -505,8 +605,12 @@ pub(crate) fn render(
             ask.branch
         );
     }
-    if ask.crates.is_empty() {
-        bail!("name at least one crate with -p");
+    match (ask.check, ask.crates.is_empty()) {
+        (Check::Tests, true) => bail!("name at least one crate with -p"),
+        (Check::PreFlight, false) => {
+            bail!("a pre-flight reads its own scope off the tree, and takes no crate")
+        }
+        _ => {}
     }
     if let Some(bad) = ask.crates.iter().find(|c| !valid_crate(c)) {
         bail!("{bad:?} is not a crate name");
@@ -524,11 +628,16 @@ pub(crate) fn render(
                 lane.node
             )
         })?;
-    let jobs = (check / 1000).max(1);
+    let cores = (check / 1000).max(1);
+    let jobs = match ask.check {
+        Check::Tests => cores,
+        Check::PreFlight => cores.min(PRE_FLIGHT_JOBS),
+    };
     let value = |token: &str| -> Option<String> {
         Some(match token {
             "$CHECK_NAME_HINT" => crate::gate::name_hint(ask.branch),
             "$CHECK_BRANCH" => ask.branch.to_string(),
+            "$CHECK_KIND" => ask.check.name().to_string(),
             "$CHECK_CRATES" => ask.crates.join(" "),
             "$CHECK_RUN" => ask.run.unwrap_or_default().to_string(),
             "$CHECK_NODE" => lane.node.clone(),
@@ -563,6 +672,23 @@ pub(crate) fn render(
         }),
         None => Ok(out),
     }
+}
+
+/// PURE: `manifest` with the instance's edit level, as its door answered it,
+/// in the check container's environment. The lint
+/// a-car-stays-under-the-edit-level judges it, and has no token in a pod to
+/// ask the door with, so a gate's launcher hands it over the same way
+/// ([`crate::gate::EDIT_LEVEL_ENV`]). An answer that is not the door's own
+/// is refused: without it gate.sh refuses the whole pre-flight.
+pub(crate) fn hand_edit_level(manifest: &str, answer: Option<&Value>) -> Result<String> {
+    let level = crate::gate::handable_edit_level(answer)
+        .context("the instance's edit level, which a pre-flight is judged under, was not read")?;
+    let mut job: Value = yaml_serde::from_str(manifest).context("reading the check Job YAML")?;
+    job.pointer_mut("/spec/template/spec/containers/0/env")
+        .and_then(Value::as_array_mut)
+        .context("the check container has no environment")?
+        .push(json!({"name": crate::gate::EDIT_LEVEL_ENV, "value": level}));
+    yaml_serde::to_string(&job).context("writing the pre-flight's Job YAML")
 }
 
 /// The fetch stage runs alone. The restartable Postgres init runs beside
@@ -994,9 +1120,9 @@ fn pod_interruption(pod: &Value) -> Option<PodInterruption> {
 }
 
 #[derive(Debug)]
-struct InterruptedCheck {
+pub(crate) struct InterruptedCheck {
     run: Option<String>,
-    receipt: Value,
+    pub(crate) receipt: Value,
 }
 
 impl std::fmt::Display for InterruptedCheck {
@@ -1012,18 +1138,95 @@ impl std::fmt::Display for InterruptedCheck {
 }
 
 #[derive(Debug)]
-struct FinishedCheck {
-    complete: bool,
-    why: String,
+pub(crate) struct FinishedCheck {
+    pub(crate) complete: bool,
+    pub(crate) why: String,
     state: Value,
-    log: String,
+    pub(crate) log: String,
     interruptions: Vec<PodInterruption>,
+}
+
+/// The one Job a result may be read from, as the cluster listed it for a
+/// request. Every later read is by its name, which another Job can have by
+/// then; its UID is its own (review aed2a70c F1 on car 21a19cfa).
+pub(crate) struct Listed<'a> {
+    pub(crate) uid: &'a str,
+    pub(crate) run: &'a str,
+    pub(crate) branch: &'a str,
+}
+
+impl Listed<'_> {
+    /// Is `state`, read by the name `job`, this Job and for this request?
+    fn is_read(&self, job: &str, state: &Value) -> Result<()> {
+        let uid = state.pointer("/metadata/uid").and_then(Value::as_str);
+        let (run, branch) = (
+            annotation(state, RUN_ANNOTATION),
+            annotation(state, BRANCH_ANNOTATION),
+        );
+        if (uid, run, branch) == (Some(self.uid), Some(self.run), Some(self.branch)) {
+            return Ok(());
+        }
+        let said = |read: Option<&str>| read.unwrap_or("none").to_string();
+        Err(NotListed {
+            cause: "NOT ITS JOB",
+            why: format!(
+                "Job {job} was listed as uid {} for run {} and branch {}, and read as uid {} for \
+                 run {} and branch {}",
+                self.uid,
+                self.run,
+                self.branch,
+                said(uid),
+                said(run),
+                said(branch)
+            ),
+        }
+        .into())
+    }
+}
+
+/// What was read is not the [`Listed`] Job's to say, so it judges nothing.
+/// Typed, so a caller that records an answer can tell it from a read that
+/// failed and is tried again.
+#[derive(Debug)]
+pub(crate) struct NotListed {
+    pub(crate) cause: &'static str,
+    why: String,
+}
+
+impl std::fmt::Display for NotListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for NotListed {}
+
+/// PURE: did the server say it left something out of this list? What is not
+/// in such a list may still be there.
+pub(crate) fn cut_short(list: &Value) -> bool {
+    let more = |key: &str| match list.pointer(&format!("/metadata/{key}")) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(at)) => !at.is_empty(),
+        Some(left) => left.as_u64() != Some(0),
+    };
+    more("continue") || more("remainingItemCount")
 }
 
 /// Watch a check Job to its end and read the pod that owns its result.
 async fn follow(
     kubectl: &impl AsyncFn(&[&str]) -> Result<String>,
     job: &str,
+) -> Result<FinishedCheck> {
+    follow_listed(kubectl, job, None).await
+}
+
+/// [`follow`], and with `listed`, only of that Job: each read of the name is
+/// held to it before anything more is asked, and a log is read off a pod it
+/// owns or not at all.
+pub(crate) async fn follow_listed(
+    kubectl: &impl AsyncFn(&[&str]) -> Result<String>,
+    job: &str,
+    listed: Option<&Listed<'_>>,
 ) -> Result<FinishedCheck> {
     let began = tokio::time::Instant::now();
     let mut say_at = IDLE_FIRST;
@@ -1037,6 +1240,9 @@ async fn follow(
         .await?;
         let state: Value =
             serde_json::from_str(&raw).context("kubectl get job answered no JSON")?;
+        if let Some(listed) = listed {
+            listed.is_read(job, &state)?;
+        }
         if let Some((complete, why)) = job_ended(&state) {
             break (complete, why, state);
         }
@@ -1062,16 +1268,18 @@ async fn follow(
     };
     let selector = format!("job-name={job}");
     let of_job = ["get", "pods", "-l", &selector, "-o", "json"];
-    let pods = if complete {
+    let needs_no_pod = complete && listed.is_none();
+    let pods = if needs_no_pod {
         kubectl(&of_job).await
     } else {
         // A red is believed only once its pod's status has been read, so
-        // that read is ridden out like the log's. A pass needs none of it.
+        // that read is ridden out like the log's. A pass needs none of it,
+        // unless it is a listed Job's, whose pod must be shown to be its own.
         Ok(patiently(kubectl, &of_job, LOG_TOLERANCE, job).await?)
     };
     let pods = match pods.and_then(|raw| Ok(serde_json::from_str::<Value>(&raw)?)) {
         Ok(pods) => pods,
-        Err(error) if complete => {
+        Err(error) if needs_no_pod => {
             eprintln!("boss check: Job {job}'s terminal pods could not be read: {error:#}");
             Value::Null
         }
@@ -1081,6 +1289,13 @@ async fn follow(
             )));
         }
     };
+    // An answer with no list in it, or with part of one, is not a list with
+    // no such pod in it.
+    if listed.is_some() && (!pods["items"].is_array() || cut_short(&pods)) {
+        return Err(not_judged(format!(
+            "check Job {job}'s pods were answered with no whole list of them"
+        )));
+    }
     let uid = state.pointer("/metadata/uid").and_then(Value::as_str);
     let mut owned: Vec<&Value> = pods["items"]
         .as_array()
@@ -1116,9 +1331,18 @@ async fn follow(
         .filter_map(|pod| pod_interruption(pod))
         .take(8)
         .collect();
-    let log_source = pod
-        .and_then(|pod| pod.pointer("/metadata/name")?.as_str())
-        .map_or_else(|| format!("job/{job}"), |pod| format!("pod/{pod}"));
+    let its_pod = pod.and_then(|pod| pod.pointer("/metadata/name")?.as_str());
+    if listed.is_some() && its_pod.is_none() {
+        return Err(NotListed {
+            cause: "NO POD",
+            why: format!(
+                "Job {job} {}, and no pod that Job owns is there to say how",
+                ended(complete, &why)
+            ),
+        }
+        .into());
+    }
+    let log_source = its_pod.map_or_else(|| format!("job/{job}"), |pod| format!("pod/{pod}"));
     let mut latest = pod.filter(|_| !complete).and_then(pod_interruption);
     // A failed check whose pod names no cause: its database may have run
     // out of room, which no status says ([`database_full`]). Its log is
@@ -1192,7 +1416,7 @@ fn ended(complete: bool, why: &str) -> String {
 }
 
 /// One bounded read of the lane's namespace.
-async fn kubectl_out(client: &Kubectl, args: &[&str]) -> Result<String> {
+pub(crate) async fn kubectl_out(client: &Kubectl, args: &[&str]) -> Result<String> {
     let out = client.read(NAMESPACE, args).await?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
@@ -1227,9 +1451,18 @@ fn refused_outright(stderr: &str) -> bool {
 
 /// `kubectl create -f -`. Only a refusal ([`refused_outright`]) says
 /// nothing was made; any other failure, a client ended at its bound among
-/// them, leaves it unknown, and says where to look. A name already there is
-/// this launch's own ([`new_job_name`]): the Job was made.
-async fn create(client: &Kubectl, manifest: &str, job: &str) -> Result<()> {
+/// them, leaves it unknown, and says where to look. `false` is a name
+/// already there: this launch's own when the name is [`new_job_name`]'s,
+/// and for a name a request chose, a Job to read before it is believed.
+///
+/// It takes the host's settling ([`crate::check_host::Settled`]) by value:
+/// no check is created on a host nobody read.
+pub(crate) async fn create(
+    client: &Kubectl,
+    manifest: &str,
+    job: &str,
+    _host: crate::check_host::Settled,
+) -> Result<bool> {
     let unknown = |said: &str| {
         not_judged(format!(
             "kubectl create failed, so whether Job {job} exists is unknown: {said}. If it does, \
@@ -1243,17 +1476,36 @@ async fn create(client: &Kubectl, manifest: &str, job: &str) -> Result<()> {
         .await
         .map_err(|e| unknown(&format!("{e:#}")))?;
     let said = String::from_utf8_lossy(&out.stderr);
-    if out.status.success() || said.contains("(AlreadyExists)") {
-        return Ok(());
+    if out.status.success() {
+        return Ok(true);
+    }
+    if said.contains("(AlreadyExists)") {
+        return Ok(false);
     }
     if refused_outright(&said) {
-        bail!(
-            "the cluster refused the check Job, so nothing was created: {}",
-            said.trim()
-        );
+        return Err(CreateRefused(said.trim().to_string()).into());
     }
     Err(unknown(said.trim()))
 }
+
+/// The API server judged a create and said no, so nothing was made: the
+/// one failed create that is an answer, where every other leaves it
+/// unknown. Typed, so a caller that records an answer once can tell it
+/// from an unknown outcome (review 3a36bbc6 F1 on car 21a19cfa).
+#[derive(Debug)]
+pub(crate) struct CreateRefused(String);
+
+impl std::fmt::Display for CreateRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the cluster refused the check Job, so nothing was created: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CreateRefused {}
 
 async fn run(branch: &str, packages: &[String], render_only: bool) -> Result<()> {
     let caller = caller_run(std::env::var("BOSS_AGENT_RUN").ok())?;
@@ -1267,6 +1519,7 @@ async fn run(branch: &str, packages: &[String], render_only: bool) -> Result<()>
     let images = gate_image()?;
     let ask = Ask {
         branch,
+        check: Check::Tests,
         crates: packages,
         run: caller.as_deref(),
     };
@@ -1278,7 +1531,9 @@ async fn run(branch: &str, packages: &[String], render_only: bool) -> Result<()>
     let client = Kubectl::default();
     lane_free(&lane_jobs(&client).await?)?;
     let job = new_job_name();
-    create(&client, &named(&manifest, &job)?, &job).await?;
+    // The host is read, the Job created, and the host read again.
+    let look = async || crate::check_host::settled(&http, &client, &lane).await;
+    crate::check_host::launched(&client, &named(&manifest, &job)?, &job, look).await?;
     eprintln!(
         "boss check: Job {job} created in {NAMESPACE} for {branch} ({}), on {} with {}m; \
          waiting for its receipt (if this stops first: boss check --job {job})",
@@ -1388,8 +1643,72 @@ mod tests {
         ]})
     }
 
+    /// `boss <args>`, as clap reads it, and the one thing it does.
+    fn acts(args: &[&str]) -> std::result::Result<Act, clap::error::ErrorKind> {
+        #[derive(clap::Parser)]
+        struct Boss {
+            #[command(subcommand)]
+            cmd: Cmd,
+        }
+        let args = [&["boss", "check"], args].concat();
+        let boss = <Boss as clap::Parser>::try_parse_from(args).map_err(|error| error.kind())?;
+        Ok(act(boss.cmd).expect("clap requires a branch or a Job"))
+    }
+
+    #[test]
+    fn asking_launches_nothing_and_takes_a_branch_alone() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+        let ask = |check| {
+            Ok(Act::Ask {
+                branch: "feat/x".into(),
+                check,
+            })
+        };
+        assert_eq!(acts(&["feat/x", "--ask"]), ask(Check::Tests));
+        let pre_flight = ["feat/x", "--ask", "--pre-flight"];
+        assert_eq!(acts(&pre_flight), ask(Check::PreFlight));
+        // Asked for by itself, or beside a launch, it is refused: a lone
+        // `--pre-flight` would otherwise read as a check that ran.
+        assert_eq!(
+            acts(&["feat/x", "--pre-flight"]),
+            Err(MissingRequiredArgument)
+        );
+        for with in [&["-p", "boss-cli"][..], &["--render"]] {
+            let launch = [&["feat/x", "--pre-flight"], with].concat();
+            assert_eq!(acts(&launch), Err(ArgumentConflict), "{launch:?}");
+            let both = [&pre_flight[..], with].concat();
+            assert_eq!(acts(&both), Err(ArgumentConflict), "{both:?}");
+        }
+        assert_eq!(acts(&["--ask"]), Err(MissingRequiredArgument));
+        for with in [&["-p", "boss-cli"][..], &["--render"]] {
+            let args = [&["feat/x", "--ask"], with].concat();
+            assert_eq!(acts(&args), Err(ArgumentConflict), "{args:?}");
+        }
+        let job = "check-lane-00000000000000000000000000000000";
+        assert_eq!(acts(&["--ask", "--job", job]), Err(ArgumentConflict));
+        // The plain check is as it was.
+        assert_eq!(acts(&["feat/x"]), Err(MissingRequiredArgument));
+        assert_eq!(acts(&["--job", job]), Ok(Act::Attach(job.into())));
+        let launch = |render| {
+            Ok(Act::Launch {
+                branch: "feat/x".into(),
+                packages: crates(&["boss-cli", "boss-jobs"]),
+                render,
+            })
+        };
+        let plain = ["feat/x", "-p", "boss-cli", "-p", "boss-jobs"];
+        assert_eq!(acts(&plain), launch(false));
+        assert_eq!(acts(&[&plain[..], &["--render"]].concat()), launch(true));
+    }
+
+    /// A host the create's own tests need not read.
+    fn assumed() -> crate::check_host::Settled {
+        crate::check_host::Settled::assumed()
+    }
+
     fn lane() -> Lane {
         Lane {
+            version: 1,
             node: "w-4".into(),
             millis: 5000,
             budget: None,
@@ -1414,6 +1733,7 @@ mod tests {
         let budgeted = lane_from(&served).expect("a budgeted lane");
         let ask = Ask {
             branch: "feat/x",
+            check: Check::Tests,
             crates: &crates(&["boss-cli"]),
             run: None,
         };
@@ -1450,6 +1770,7 @@ mod tests {
             &SCRIPTS,
             &Ask {
                 branch: "feat/x",
+                check: Check::Tests,
                 crates: &crates(&["boss-cli"]),
                 run: None,
             },
@@ -1530,6 +1851,7 @@ mod tests {
         served["data"][1]["version"] = json!(3);
         let crates = crates(&["boss-cli"]);
         let ask = Ask {
+            check: Check::Tests,
             branch: "feat/x",
             crates: &crates,
             run: None,
@@ -1569,6 +1891,7 @@ mod tests {
         assert_eq!(
             lane,
             Lane {
+                version: 1,
                 node: "w-4".into(),
                 millis: 5000,
                 budget: None,
@@ -1604,6 +1927,29 @@ mod tests {
         assert!(lane_from(&versions(json!({"host:w-4": "lots"}))).is_err());
     }
 
+    /// checks v3 and v5 seat the lane on w-1 and keep w-2 reserved, so the
+    /// `boss` built before it, which wants one host,
+    /// refuses the row rather than launch with no look at the old workers
+    /// (review 3c9c026b F1). The lane is the host the row budgets.
+    #[test]
+    fn a_row_reserving_two_hosts_seats_its_lane_on_the_one_it_budgets() {
+        let budget = json!({"memory_mib": 9216, "ephemeral_storage_mib": 61504});
+        let mut served = versions(json!({"host:w-1": "5", "host:w-2": "3"}));
+        served["data"][1]["version"] = json!(3);
+        for none in [json!({}), json!({"host:w-1": budget, "host:w-2": budget})] {
+            served["data"][1]["host_budgets"] = none.clone();
+            let two = lane_from(&served).unwrap_err().to_string();
+            assert!(two.contains("2 host pool(s)"), "{none}: {two}");
+        }
+        served["data"][1]["host_budgets"] = json!({"host:w-1": budget});
+        let lane = lane_from(&served).expect("one budgeted host");
+        assert_eq!((lane.node.as_str(), lane.millis), ("w-1", 5000));
+        assert_eq!(lane.version, 3);
+        // A budget for a host the row does not hold seats nothing.
+        served["data"][1]["host_budgets"] = json!({"host:w-4": budget});
+        assert!(lane_from(&served).is_err());
+    }
+
     /// The row the tree publishes is one the verb accepts: the lane's
     /// host and cores come from checks.toml and nowhere else.
     #[test]
@@ -1627,6 +1973,7 @@ mod tests {
             &SCRIPTS,
             &Ask {
                 branch: "main",
+                check: Check::Tests,
                 crates: &crates(&["boss-jobs"]),
                 run: None,
             },
@@ -1695,6 +2042,7 @@ mod tests {
             &SCRIPTS,
             &Ask {
                 branch: "feat/x",
+                check: Check::Tests,
                 crates: &crates(&["boss-cli"]),
                 run: None,
             },
@@ -1724,6 +2072,7 @@ mod tests {
             &SCRIPTS,
             &Ask {
                 branch: "feat/x",
+                check: Check::Tests,
                 crates: &crates(&["a"]),
                 run: None,
             },
@@ -1750,6 +2099,7 @@ mod tests {
             "cargo jobs"
         );
         let starved = Lane {
+            version: 1,
             node: "w-4".into(),
             millis: sidecar,
             budget: None,
@@ -1760,6 +2110,7 @@ mod tests {
                 &SCRIPTS,
                 &Ask {
                     branch: "feat/x",
+                    check: Check::Tests,
                     crates: &crates(&["a"]),
                     run: None,
                 },
@@ -1800,6 +2151,7 @@ mod tests {
     fn the_rendered_job_keeps_the_gates_posture_on_the_rows_host() {
         let ask = Ask {
             branch: "feat/boss-check-lane-on-w-4",
+            check: Check::Tests,
             crates: &crates(&["boss-cli", "boss-jobs"]),
             run: None,
         };
@@ -1860,6 +2212,7 @@ mod tests {
     fn an_unknown_placeholder_or_a_misplaced_script_is_refused() {
         let ask = Ask {
             branch: "feat/x",
+            check: Check::Tests,
             crates: &crates(&["a"]),
             run: None,
         };
@@ -1880,6 +2233,7 @@ mod tests {
                 &SCRIPTS,
                 &Ask {
                     branch: "a b",
+                    check: Check::Tests,
                     crates: &crates(&["a"]),
                     run: None,
                 },
@@ -1893,6 +2247,7 @@ mod tests {
                 TEMPLATE,
                 &SCRIPTS,
                 &Ask {
+                    check: Check::Tests,
                     branch: "feat/x",
                     crates: &[],
                     run: None,
@@ -1908,6 +2263,7 @@ mod tests {
                 &SCRIPTS,
                 &Ask {
                     branch: "feat/x",
+                    check: Check::Tests,
                     crates: &crates(&["a;b"]),
                     run: None,
                 },
@@ -2092,6 +2448,7 @@ mod tests {
     fn a_request_names_a_job_of_this_lane_that_outlives_it() {
         use boss_jobs::check_request::{GOOD_FOR, Request};
         let request = Request {
+            check: Check::Tests,
             schema: 1,
             id: uuid::Uuid::new_v4(),
             asked_by: "agent-codex".into(),
@@ -2104,6 +2461,7 @@ mod tests {
         let run = request.run.to_string();
         let ask = Ask {
             branch: &request.branch,
+            check: Check::Tests,
             crates: &crates(&["boss-jobs"]),
             run: Some(&run),
         };
@@ -2123,10 +2481,12 @@ mod tests {
     fn rendered(node: &str) -> Value {
         let ask = Ask {
             branch: "feat/x",
+            check: Check::Tests,
             crates: &crates(&["boss-cli"]),
             run: None,
         };
         let lane = Lane {
+            version: 1,
             node: node.into(),
             millis: 5000,
             budget: None,
@@ -2295,9 +2655,26 @@ mod tests {
 
         /// Run the trusted stage; it exits 0 on a refusal too.
         fn fetch(&self, branch: &str) -> Value {
+            self.fetch_for(branch, "tests")
+        }
+
+        /// The same, for the check `kind`.
+        fn fetch_for(&self, branch: &str, kind: &str) -> Value {
+            let (handed, said) = self.fetch_said(branch, kind, &[]);
+            assert!(!said.contains(TOKEN), "the log holds the credential");
+            handed
+        }
+
+        /// The same, and what it printed, with `env` as well. A `git` in
+        /// bin/ stands in for the real one.
+        fn fetch_said(&self, branch: &str, kind: &str, env: &[(&str, &str)]) -> (Value, String) {
+            let path = std::env::var("PATH").expect("a PATH");
             let out = bare("bash", &self.dir)
                 .args(["-c", FETCHER])
+                .env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
+                .envs(env.iter().copied())
                 .env("CHECK_BRANCH", branch)
+                .env("CHECK_KIND", kind)
                 .env("CHECK_WORK", self.dir.join("work"))
                 .env("CHECK_FORGE_TOKEN", self.dir.join("token"))
                 .env("CHECK_FORGE_REPOSITORY", self.dir.join("forge"))
@@ -2305,9 +2682,23 @@ mod tests {
                 .expect("bash runs");
             let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{said}");
-            assert!(!said.contains(TOKEN), "the log holds the credential");
             let handed = std::fs::read(self.dir.join("work/source.json")).expect("a handover");
-            serde_json::from_slice(&handed).expect("the handover is JSON")
+            let handed = serde_json::from_slice(&handed).expect("the handover is JSON");
+            (handed, said.into_owned())
+        }
+
+        /// A `git` for the fetch stage that runs `lines`, shell, where git
+        /// is asked for `step`, and is the real git for everything else.
+        fn git_at(&self, step: &str, lines: &str) {
+            boss_testing::write_exec(
+                &self.dir.join("bin/git"),
+                &format!(
+                    "#!/bin/bash\nPATH=${{PATH#*:}}\n\
+                     for a in \"$@\"; do\n\
+                     if [ \"$a\" = {step} ]; then\n{lines}\nfi\n\
+                     done\nexec git \"$@\"\n"
+                ),
+            );
         }
 
         /// Run the branch's stage over what fetch left, with a `cargo` that
@@ -2334,26 +2725,63 @@ mod tests {
                     saw.display()
                 ),
             );
+            self.runs(branch, "tests", "boss-cli boss-jobs", &saw)
+        }
+
+        /// The branch's stage for the check `kind`, whose program is there.
+        fn runs(
+            &self,
+            branch: &str,
+            kind: &str,
+            crates: &str,
+            saw: &std::path::Path,
+        ) -> (Option<i32>, String, String) {
             let db = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
             let path = std::env::var("PATH").expect("a PATH");
             let out = bare("bash", &self.dir)
                 .args(["-c", RUNNER])
                 .env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
                 .env("CHECK_BRANCH", branch)
-                .env("CHECK_CRATES", "boss-cli boss-jobs")
+                .env("CHECK_KIND", kind)
+                .env("CHECK_CRATES", crates)
                 .env("CHECK_WORK", self.dir.join("work"))
                 .env("CHECK_DISK_EVERY", "1")
+                .env("CHECK_CGROUP", self.dir.join("cgroup"))
                 .env(
                     "CHECK_DB_PORT",
                     db.local_addr().expect("bound").port().to_string(),
                 )
                 .output()
                 .expect("bash runs");
+            // Both streams, as the pod's log has them.
+            let log = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
             (
                 out.status.code(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
+                log.into_owned(),
                 std::fs::read_to_string(saw).unwrap_or_default(),
             )
+        }
+
+        /// A pre-flight of feat/x whose `infra/gate.sh` runs `gate`, shell
+        /// lines: its exit, its log and its receipt.
+        fn pre_flight(&self, gate: &str) -> (Option<i32>, String, Value) {
+            let work = self.dir.join("work/src/infra");
+            std::fs::create_dir_all(&work).expect("infra");
+            // mode-bits-ok: run.sh only ever runs it as `bash infra/gate.sh`
+            std::fs::write(work.join("gate.sh"), format!("{gate}\n")).expect("gate.sh");
+            let saw = self.dir.join("saw");
+            let (exit, log, _) = self.runs("feat/x", "pre-flight", "", &saw);
+            let receipt = parse_receipt(&log).expect("reads").expect("a receipt");
+            (exit, log, receipt)
+        }
+
+        /// What the kernel's memory files say to the next check.
+        fn memory(&self, files: &[(&str, &str)]) {
+            let dir = self.dir.join("cgroup");
+            std::fs::create_dir_all(&dir).expect("cgroup");
+            for (name, text) in files {
+                std::fs::write(dir.join(name), text).expect("a memory file");
+            }
         }
 
         /// Every file on the shared volume that holds the credential.
@@ -2393,6 +2821,497 @@ mod tests {
         let head = git(&["rev-parse", "HEAD"]);
         git(&["checkout", "-q", "main"]);
         (format!("file://{}", dir.display()), head, base)
+    }
+
+    /// The two lines gate.sh ends a pre-flight that passed on.
+    const CLEAN: &str = "pre-flight: clean; the gate still runs clippy on dependent crates and the other tree-wide pins.";
+    const CLEAN_END: &str =
+        "pre-flight: the build and the test suites are still unproven \u{2014} this is NOT a gate.";
+    /// And one that failed, once every check has run.
+    const RED: &str = "pre-flight: 2 check(s) failed: fmt clippy";
+    const RED_END: &str = "pre-flight: fix these before spending a gate on them.";
+
+    /// The text of infra/gate.sh, read as the test runs: rustc in the image
+    /// has no gate.sh to compile in.
+    fn gate_sh() -> String {
+        let gate = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../infra/gate.sh");
+        std::fs::read_to_string(gate).expect("gate.sh")
+    }
+
+    /// Every way the `--lint` branch of gate.sh stops, in gate.sh's own
+    /// lines: the setup steps that give up, each `{ echo ...; exit 1; }`,
+    /// and what it prints before each `exit` of its own, with that exit.
+    fn lint_endings() -> (Vec<String>, Vec<(String, i32)>) {
+        let gate = gate_sh();
+        let mut blocks = gate.split("\nif [ \"$LINT\" -eq 1 ]; then\n").skip(1);
+        let lint = blocks.next().expect("gate.sh has a --lint branch");
+        assert!(blocks.next().is_none(), "gate.sh has two --lint branches");
+        let lint = lint.split("\nfi\n").next().expect("the branch closes");
+        let lines: Vec<&str> = lint
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let (mut gives_up, mut whole) = (vec![], vec![]);
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(code) = line.strip_prefix("exit ") {
+                let from = lines[..at]
+                    .iter()
+                    .rposition(|l| !l.starts_with("echo \"pre-flight: "))
+                    .map_or(0, |other| other + 1);
+                let code = code.parse().expect("a number");
+                whole.push((lines[from..at].join("\n"), code));
+            } else if line.contains("exit ") {
+                let (_, gives) = line.split_once(" || ").expect("a step that gives up");
+                assert!(
+                    gives.starts_with("{ echo \"gate: ") && gives.ends_with(" >&2; exit 1; }"),
+                    "gate.sh --lint stops in a way no case here runs: {line}"
+                );
+                gives_up.push(gives.to_string());
+            }
+        }
+        (gives_up, whole)
+    }
+
+    /// The pre-flight as the Job carries it: told to both stages, naming no
+    /// crate, and two jobs wide where the tests would have run four.
+    #[test]
+    fn a_pre_flight_job_says_so_and_builds_two_wide() {
+        let of = |check, crates: &[String], millis| {
+            let ask = Ask {
+                branch: "feat/x",
+                check,
+                crates,
+                run: None,
+            };
+            let lane = Lane { millis, ..lane() };
+            render(TEMPLATE, &SCRIPTS, &ask, &lane, &images()).map(|job| {
+                let job: Value = yaml_serde::from_str(&job).expect("a Job");
+                let said = |container: &str, name: &str| {
+                    let all = containers(&job);
+                    let (_, c) = all.iter().find(|(_, c)| c["name"] == container).unwrap();
+                    let env = c["env"].as_array().unwrap();
+                    env.iter().find(|e| e["name"] == name).unwrap()["value"].clone()
+                };
+                assert_eq!(said("fetch", "CHECK_KIND"), json!(check.name()));
+                assert_eq!(said("check", "CHECK_KIND"), json!(check.name()));
+                (
+                    said("check", "CARGO_BUILD_JOBS"),
+                    said("check", "CHECK_CRATES"),
+                )
+            })
+        };
+        let one = crates(&["boss-cli"]);
+        assert_eq!(
+            of(Check::Tests, &one, 5000).unwrap(),
+            (json!("4"), json!("boss-cli"))
+        );
+        assert_eq!(
+            of(Check::PreFlight, &[], 5000).unwrap(),
+            (json!("2"), json!(""))
+        );
+        assert_eq!(of(Check::PreFlight, &[], 2000).unwrap().0, json!("1"));
+        // Each names crates exactly when it reads them.
+        assert!(of(Check::Tests, &[], 5000).is_err());
+        assert!(of(Check::PreFlight, &one, 5000).is_err());
+    }
+
+    /// A pre-flight is `infra/gate.sh --lint` and passes on two things: its
+    /// exit 0 and the two lines gate.sh ends a whole one on.
+    #[test]
+    fn a_pre_flight_passes_only_whole() {
+        let (url, head, _) = forge("check-preflight-forge");
+        let pod = Pod::new("check-preflight-pod", &url);
+        pod.fetch_for("feat/x", "pre-flight");
+        let whole = format!(
+            "echo \"args=$* target=$CARGO_TARGET_DIR db=$BOSS_TEST_POSTGRES_ADMIN_URL\"\n\
+             echo 'test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured'\n\
+             echo '{CLEAN}'; echo '{CLEAN_END}'"
+        );
+        let (exit, log, receipt) = pod.pre_flight(&whole);
+        assert_eq!(exit, Some(0), "{log}");
+        assert!(log.contains("args=--lint target="), "{log}");
+        assert_eq!(receipt["check"], "pre-flight");
+        assert_eq!(receipt["status"], "passed");
+        assert_eq!(receipt["said"], CLEAN);
+        assert_eq!(receipt["head"], json!(head));
+        assert_eq!(receipt["crates"], json!([]));
+        assert!(receipt["phases"]["pre-flight"].is_u64(), "{receipt}");
+        assert!(settle("check-lane-7", true, "", &log).unwrap().passed);
+
+        // The branch's own verdict, naming what failed.
+        let red = format!("echo '{RED}' >&2; echo '{RED_END}' >&2; exit 1");
+        let (exit, log, receipt) = pod.pre_flight(&red);
+        assert_eq!((exit, &receipt["status"]), (Some(1), &json!("failed")));
+        assert_eq!(receipt["said"], RED);
+        assert!(!settle("check-lane-7", false, "", &log).unwrap().passed);
+
+        assert!(receipt.get("failed_tests").is_none(), "{receipt}");
+
+        std::fs::remove_file(pod.dir.join("work/src/infra/gate.sh")).unwrap();
+        let (exit, log, _) = pod.runs("feat/x", "pre-flight", "", &pod.dir.join("saw"));
+        assert_eq!(exit, Some(78), "{log}");
+    }
+
+    /// A red check names the tests that failed, once each and ten at most,
+    /// in either check; one that passed names none, whatever it printed.
+    #[test]
+    fn a_red_check_names_the_tests_that_failed() {
+        let (url, _, _) = forge("check-names-forge");
+        let pod = Pod::new("check-names-pod", &url);
+        let receipt = |log: &str| parse_receipt(log).expect("one receipt").expect("a receipt");
+        let two = "echo 'test a::fine ... ok'\n\
+                   echo 'test a::broke ... FAILED'\n\
+                   echo 'test a::panics - should panic ... FAILED'\n\
+                   echo 'test a::broke ... FAILED'\n\
+                   echo '    test a::quoted ... FAILED'";
+        let named = json!(["a::broke", "a::panics - should panic"]);
+
+        pod.fetch_for("feat/x", "tests");
+        let (exit, log, _) = pod.check_while("feat/x", 101, two);
+        assert_eq!(exit, Some(101), "{log}");
+        assert_eq!(receipt(&log)["failed_tests"], named, "{log}");
+        let (exit, log, _) = pod.check_while("feat/x", 0, two);
+        assert_eq!(exit, Some(0), "{log}");
+        assert!(receipt(&log).get("failed_tests").is_none(), "{log}");
+        let many = "for n in $(seq 1 12); do echo \"test a::t$n ... FAILED\"; done";
+        let (_, log, _) = pod.check_while("feat/x", 101, many);
+        let names = receipt(&log)["failed_tests"].clone();
+        let names = names.as_array().expect("names");
+        assert_eq!((names.len(), &names[9]), (10, &json!("a::t10")), "{log}");
+
+        pod.fetch_for("feat/x", "pre-flight");
+        let red = format!("{two}; echo '{RED}' >&2; echo '{RED_END}' >&2; exit 1");
+        let (exit, log, receipt) = pod.pre_flight(&red);
+        assert_eq!(exit, Some(1), "{log}");
+        assert_eq!(receipt["failed_tests"], named, "{log}");
+    }
+
+    /// The names of the failed tests never cost the verdict: a receipt they
+    /// would make longer than [`RECEIPT_MAX`] goes out without them.
+    #[test]
+    fn a_receipt_its_names_would_overfill_goes_out_without_them() {
+        assert!(RUNNER.contains(&format!("\nRECEIPT_MAX={RECEIPT_MAX}\n")));
+        let (url, _, _) = forge("check-fit-forge");
+        let pod = Pod::new("check-fit-pod", &url);
+        pod.fetch_for("feat/x", "tests");
+        let printed = pod.dir.join("printed");
+        // Ten names that add `extra` bytes to the receipt, in the control
+        // character JSON writes as six.
+        let red = |extra: usize| -> (usize, Vec<String>, Value) {
+            let names: Vec<String> = (0..10)
+                .map(|n| {
+                    let plain = if n == 0 { extra % 60 } else { 0 };
+                    format!("n{n}{}{}", "\u{1}".repeat(extra / 60), "a".repeat(plain))
+                })
+                .collect();
+            let said: String = names
+                .iter()
+                .map(|name| format!("test {name} ... FAILED\n"))
+                .collect();
+            std::fs::write(&printed, said).expect("what cargo prints");
+            let work = format!("cat '{}'", printed.display());
+            let (exit, log, _) = pod.check_while("feat/x", 101, &work);
+            assert_eq!(exit, Some(101), "{log}");
+            let settled = settle("check-lane-7", false, "", &log).expect("a verdict");
+            assert!(!settled.passed, "{log}");
+            let mut receipt = parse_receipt(&log).expect("read").expect("a receipt");
+            let named = receipt.get("failed_tests").cloned();
+            receipt["failed_tests"] = json!(names);
+            let whole = receipt.to_string().len();
+            assert_eq!(
+                named.is_some(),
+                whole <= RECEIPT_MAX,
+                "{whole} bytes: {log}"
+            );
+            (whole, names, named.unwrap_or_default())
+        };
+        let (short, names, named) = red(0);
+        assert_eq!(named, json!(names));
+        // The byte itself, and far enough each side that a check which took
+        // a second longer lands where it is meant to.
+        for (past, fits) in [
+            (-16_isize, Some(true)),
+            (0, None),
+            (1, None),
+            (16, Some(false)),
+        ] {
+            let extra = (RECEIPT_MAX - short)
+                .checked_add_signed(past)
+                .expect("room");
+            let (whole, _, named) = red(extra);
+            assert!(
+                whole.abs_diff(short + extra) < 8,
+                "{whole} for {short} + {extra}"
+            );
+            if let Some(fits) = fits {
+                assert_eq!(!named.is_null(), fits, "{whole} bytes");
+            }
+        }
+    }
+
+    /// Naming ten tests takes the memory of ten names, however many failed.
+    #[test]
+    fn a_long_log_of_failures_is_not_held_in_memory() {
+        let dir = boss_testing::scratch_dir("check-many-failures");
+        let start = RUNNER
+            .find("\nfailed_names() {\n")
+            .expect("the reader of names");
+        let reader = &RUNNER[start..];
+        let reader = &reader[..reader.find("\n}\n").expect("it closes") + 3];
+        let far = "x".repeat(230);
+        let log: String = (0..100_000)
+            .map(|n| format!("test t{n}::{far} ... FAILED\n"))
+            .collect();
+        std::fs::write(dir.join("test.log"), log).expect("the log");
+        // 10 MiB of data for each program; the names alone are 23.
+        let out = bare("bash", &dir)
+            .args([
+                "-c",
+                &format!("set -o pipefail; ulimit -d 10240; LOG=test.log{reader}failed_names"),
+            ])
+            .output()
+            .expect("bash runs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        let named = String::from_utf8_lossy(&out.stdout);
+        let named: Vec<&str> = named.lines().collect();
+        assert_eq!(named.len(), 10, "{said}");
+        assert!(
+            named[9].starts_with("t9::x") && named[9].len() == 200,
+            "{named:?}"
+        );
+    }
+
+    /// Each whole ending of gate.sh is believed as gate.sh prints it, and
+    /// only its own: a check inside the run may have printed another's (the
+    /// pins run gate.sh against trees of their own).
+    #[test]
+    fn a_pre_flight_is_judged_on_its_own_ending() {
+        let (url, _, _) = forge("check-ending-forge");
+        let pod = Pod::new("check-ending-pod", &url);
+        pod.fetch_for("feat/x", "pre-flight");
+        let (_, whole) = lint_endings();
+        let exits: Vec<i32> = whole.iter().map(|(_, exit)| *exit).collect();
+        assert_eq!(exits, [1, 1, 0], "an early red, a late red and a clean");
+        for (earlier, _) in &whole {
+            for (ending, exit) in &whole {
+                let gate = format!(
+                    "FAILED=(build)\n{earlier}\nFAILED=(fmt clippy)\n{ending}\nexit {exit}"
+                );
+                let (got, log, receipt) = pod.pre_flight(&gate);
+                assert_eq!(got, Some(*exit), "{gate}: {log}");
+                let (status, said) = match exit {
+                    0 => ("passed", CLEAN),
+                    _ => ("failed", RED),
+                };
+                assert_eq!(receipt["status"], status, "{gate}: {receipt}");
+                assert_eq!(receipt["said"], said, "{gate}: {receipt}");
+            }
+        }
+    }
+
+    /// Review c138cc60 F1: a red summary from inside the run, then a setup
+    /// step that gave up with the same exit 1, was recorded as the branch's
+    /// red. Whatever was printed on the way, a run that did not end on its
+    /// own verdict judged nothing.
+    #[test]
+    fn a_pre_flight_that_stopped_short_judged_nothing() {
+        let (url, _, _) = forge("check-short-forge");
+        let pod = Pod::new("check-short-pod", &url);
+        pod.fetch_for("feat/x", "pre-flight");
+        let refused = |gate: &str, says: &str| {
+            let (exit, log, receipt) = pod.pre_flight(gate);
+            assert_eq!(exit, Some(78), "{gate}: {log}");
+            assert_eq!(receipt["status"], "refused", "{gate}: {receipt}");
+            assert_eq!(receipt["check"], "pre-flight");
+            assert_eq!(receipt["said"], Value::Null, "{gate}: {receipt}");
+            let why = receipt["reason"].as_str().unwrap();
+            assert!(why.contains(says), "{gate}: {why}");
+        };
+        let (gives_up, whole) = lint_endings();
+        assert!(gives_up.len() >= 6, "{gives_up:?}");
+        // gate.sh's own exit 1 that is no verdict, alone and after each.
+        for step in &gives_up {
+            let said = step.split('"').nth(1).expect("its words");
+            refused(step, said);
+            for (earlier, _) in &whole {
+                refused(&format!("FAILED=(fmt)\n{earlier}\n{step}"), said);
+            }
+        }
+        // Its refusals, exit 2, each in words gate.sh holds.
+        let gate = gate_sh();
+        for says in [
+            "GB free, need ",
+            "gate: could not read free space for every volume this run writes",
+            "gate: the disk floor is not a whole number",
+            "gate: could not make a file to keep a lint's stderr",
+            "gate: unread integration packaging",
+            "gate: the tree holds untracked files the lints cannot see.",
+            "gate: cannot tell which files are untracked",
+            "gate.sh: infra/lint/lib/git-answer.sh could not be read",
+            "gate.sh: refusing \u{2014} this script checks the tree it lives in",
+        ] {
+            assert!(gate.contains(says), "gate.sh no longer says: {says}");
+            let line = match says {
+                "GB free, need " => {
+                    "gate: 3GB free, need 12GB. Refusing to continue before 'clippy'."
+                }
+                says => says,
+            };
+            for (earlier, _) in &whole {
+                let gate = format!("FAILED=(fmt)\n{earlier}\necho \"{line}\" >&2; exit 2");
+                refused(&gate, line);
+            }
+        }
+        let red = format!("echo '{RED}'; echo '{RED_END}'");
+        let clean = format!("echo '{CLEAN}'; echo '{CLEAN_END}'");
+        for (gate, says) in [
+            // A verdict's lines with an exit that is not its own: a refusal,
+            // a kill, a timeout, or the other verdict's.
+            (format!("{red}; exit 2"), "exited 2 without"),
+            (format!("{red}; exit 0"), "exited 0 without"),
+            (format!("{red}; exit 124"), "exited 124 without"),
+            (format!("{red}; kill -9 $$"), "exited 137 without"),
+            (format!("{red}; kill -15 $$"), "exited 143 without"),
+            (format!("{clean}; exit 1"), "exited 1 without"),
+            (format!("{clean}; exit 2"), "exited 2 without"),
+            (format!("{clean}; kill -9 $$"), "exited 137 without"),
+            // bash gave up on the script itself.
+            (
+                format!("{red}; set -u; echo \"$unset_name\""),
+                "infra/gate.sh: line 1: unset_name",
+            ),
+            // The output stopped before the verdict's last line was whole.
+            (format!("echo '{RED}'; exit 1"), "exited 1 without"),
+            (
+                format!("echo '{RED}'; printf 'pre-flight: fix these bef'; exit 1"),
+                "exited 1 without",
+            ),
+            (
+                format!(
+                    "echo '{RED}'; echo 'pre-flight: stopped after fmt and the lint roster \u{2014} clippy, the'; exit 1"
+                ),
+                "exited 1 without",
+            ),
+            (format!("echo '{CLEAN}'"), "exited 0 without"),
+            // The verdict's lines apart, the wrong way round, or not last.
+            (
+                format!("echo '{CLEAN}'; echo; echo '{CLEAN_END}'"),
+                "exited 0 without",
+            ),
+            (
+                format!("echo '{CLEAN_END}'; echo '{CLEAN}'"),
+                "exited 0 without",
+            ),
+            (format!("{red}; echo more; exit 1"), "exited 1 without"),
+            (format!("{clean}; echo more"), "exited 0 without"),
+            // One verdict's first line on the other's last, or no failure.
+            (
+                format!("echo '{RED}'; echo '{CLEAN_END}'; exit 1"),
+                "exited 1 without",
+            ),
+            (
+                format!("echo '{CLEAN}'; echo '{RED_END}'"),
+                "exited 0 without",
+            ),
+            (
+                format!("echo 'pre-flight: 0 check(s) failed: fmt'; echo '{RED_END}'; exit 1"),
+                "exited 1 without",
+            ),
+            (
+                format!("echo 'pre-flight: 2 check(s) failed: '; echo '{RED_END}'; exit 1"),
+                "exited 1 without",
+            ),
+            // A `--quick` run's endings, and no ending at all.
+            (
+                format!("echo 'pre-flight: clean except 1 lint(s)'; echo '{CLEAN_END}'"),
+                "exited 0 without",
+            ),
+            (
+                format!("echo 'pre-flight: clean \u{2014} no build ran'; echo '{CLEAN_END}'"),
+                "exited 0 without",
+            ),
+            ("exit 0".to_string(), "exited 0 without"),
+            ("exit 1".to_string(), "exited 1 without"),
+        ] {
+            refused(&gate, says);
+        }
+        // Bytes that are no text do not hide the reason.
+        refused(
+            &format!("{red}; printf 'a\\0b\\n'; echo 'gate: cannot derive'; exit 1"),
+            "gate: cannot derive",
+        );
+        // The last words lost on the way to the log, as a full volume loses
+        // them: what is left ends on the earlier red.
+        boss_testing::write_exec(
+            &pod.dir.join("bin/tee"),
+            "#!/bin/sh\nhead -n 2 > \"$1\"\ncat > /dev/null\nexit 1\n",
+        );
+        refused(
+            &format!("{red}; echo 'gate: cannot resolve integration pin membership'; exit 1"),
+            "tee exited 1",
+        );
+    }
+
+    /// A check nobody named is not taken for the one there was.
+    #[test]
+    fn a_kind_the_lane_does_not_know_runs_nothing() {
+        let (url, _, _) = forge("check-kind-forge");
+        let pod = Pod::new("check-kind-pod", &url);
+        let handed = pod.fetch_for("feat/x", "clippy");
+        assert!(
+            handed["reason"].as_str().unwrap().contains("clippy"),
+            "{handed}"
+        );
+        pod.fetch("feat/x");
+        let saw = pod.dir.join("saw");
+        for kind in ["clippy", ""] {
+            let (exit, log, saw) = pod.runs("feat/x", kind, "boss-cli", &saw);
+            assert_eq!((exit, &*saw), (Some(78), ""), "{kind:?}: {log}");
+        }
+        let (exit, log, _) = pod.runs("feat/x", "tests", "", &saw);
+        assert_eq!(exit, Some(78), "tests of no crate: {log}");
+    }
+
+    /// The most memory the check held, read off the kernel, and why not when
+    /// it could not be: never a number nobody read.
+    #[test]
+    fn the_receipt_says_its_peak_memory_or_that_it_was_not_read() {
+        let (url, _, _) = forge("check-memory-forge");
+        let pod = Pod::new("check-memory-pod", &url);
+        pod.fetch_for("feat/x", "pre-flight");
+        let gate = format!("sleep 2; echo '{CLEAN}'; echo '{CLEAN_END}'");
+        let (_, log, receipt) = pod.pre_flight(&gate);
+        assert_eq!(receipt["memory_peak_mib"], Value::Null, "{receipt}");
+        assert_eq!(receipt["memory_anon_peak_mib"], Value::Null);
+        assert!(log.contains("peak memory was not read"), "{log}");
+
+        pod.memory(&[
+            ("memory.peak", "8589934592\n"),
+            (
+                "memory.stat",
+                "anon 5368709120\nfile 7\nanon_thp 9999999999999\n",
+            ),
+        ]);
+        let (_, log, receipt) = pod.pre_flight(&gate);
+        assert_eq!(receipt["memory_peak_mib"], 8192, "{receipt}");
+        assert_eq!(receipt["memory_anon_peak_mib"], 5120, "{receipt}");
+        assert!(!log.contains("peak memory was not read"), "{log}");
+
+        for bad in ["max\n", "", "-1\n", "12 34\n", "99999999999999999999999\n"] {
+            pod.memory(&[("memory.peak", bad), ("memory.stat", bad)]);
+            let (exit, _, receipt) = pod.pre_flight(&gate);
+            assert_eq!(exit, Some(0));
+            assert_eq!(receipt["memory_peak_mib"], Value::Null, "{bad:?}");
+            assert_eq!(receipt["memory_anon_peak_mib"], Value::Null, "{bad:?}");
+        }
+        // The tests' receipt says it too.
+        pod.memory(&[("memory.peak", "1048576\n")]);
+        let (_, log, _) = pod.check("feat/x", 0);
+        let receipt = parse_receipt(&log).unwrap().unwrap();
+        assert_eq!(receipt["memory_peak_mib"], 1);
+        assert_eq!(receipt["check"], "tests");
     }
 
     /// Review 5857fe89 F2, run rather than read: the trusted stage leaves
@@ -2465,13 +3384,224 @@ mod tests {
         assert!(log.contains("check-lane: work volume "), "{log}");
     }
 
+    /// Builders push `check/<run>`, and the lane keeps the branch as
+    /// origin/check: git, asked for both, refused every real check
+    /// (backlog 87986fe5).
+    #[test]
+    fn a_branch_under_check_is_fetched() {
+        let (url, head, base) = forge("check-prefix-forge");
+        let dir = std::path::Path::new(url.trim_start_matches("file://"));
+        let made = bare("git", dir)
+            .args(["update-ref", "refs/heads/check/8f078e50", &head])
+            .status();
+        assert!(made.expect("git runs").success());
+        for kind in ["tests", "pre-flight"] {
+            let handed = Pod::new(&format!("check-prefix-pod-{kind}"), &url)
+                .fetch_for("check/8f078e50", kind);
+            assert_eq!(handed["reason"], "", "{handed}");
+            assert_eq!(
+                (&handed["head"], &handed["base"]),
+                (&json!(head), &json!(base))
+            );
+        }
+    }
+
+    /// Nothing git prints leaves the fetch stage (review 860c4f48 F1). It
+    /// used to go out with the credential masked, and the mask was a second
+    /// read of a file that rotates: git's words with the first value in them
+    /// passed it. Here git prints the value it was given, on both streams,
+    /// at each step the stage asks it for, and the file is then as it was,
+    /// rotated, gone, or not to be read.
+    #[test]
+    fn nothing_git_prints_leaves_the_fetch_stage() {
+        let (url, head, base) = forge("check-words-forge");
+        let asked = "could not fetch refs/heads/main and refs/heads/feat/x from the forge";
+        let steps = [
+            ("init", "could not initialise"),
+            ("remote", "could not initialise"),
+            ("fetch", asked),
+            ("rev-parse", "refs/heads/feat/x but it is not a commit"),
+            ("merge-base", "shares no history with main"),
+            ("checkout", "could not check out"),
+        ];
+        let files = [
+            ("unchanged", ":"),
+            ("rotated", "echo not-a-real-token-rotated > \"$t\""),
+            ("missing", "rm -f \"$t\""),
+            ("unreadable", "chmod 0 \"$t\""),
+            ("a directory", "rm -f \"$t\" && mkdir \"$t\""),
+        ];
+        let mut wrong = vec![];
+        for (step, says) in steps {
+            for (n, (file, change)) in files.into_iter().enumerate() {
+                // Refused, and then let through with the same words.
+                for exit in [Some(3), None] {
+                    let how = if exit.is_some() { "refused" } else { "warned" };
+                    let pod = Pod::new(&format!("check-words-pod-{step}-{n}-{how}"), &url);
+                    let then = exit.map_or(String::new(), |code| format!("exit {code}"));
+                    pod.git_at(
+                        step,
+                        &format!(
+                            "t='{}'\n\
+                             said=\"fatal: unable to access 'http://u:$(cat \"$t\")@forge/': odd\"\n\
+                             echo \"$said\"; echo \"$said\" >&2\n{change}\n{then}",
+                            pod.dir.join("token").display()
+                        ),
+                    );
+                    let case = format!("{step} {how}, the file {file}");
+                    let (handed, said) = pod.fetch_said("feat/x", "tests", &[]);
+                    let (code, log, _) = pod.check("feat/x", 0);
+                    for (out, text) in [
+                        ("the fetch log", &said),
+                        ("the handover", &handed.to_string()),
+                        ("the check's log and receipt", &log),
+                        ("the volume", &pod.leaks().join(" ")),
+                    ] {
+                        let held = text.contains(TOKEN) || text.contains("unable to access");
+                        if held || (out == "the volume" && !text.is_empty()) {
+                            wrong.push(format!("{case}: {out} has git's words"));
+                        }
+                    }
+                    let reason = handed["reason"].as_str().expect("a reason");
+                    // Words where a sha belongs are no sha, whatever git's exit.
+                    let shaless = ["rev-parse", "merge-base"].contains(&step);
+                    if exit.is_some() || shaless {
+                        let exited = format!("exited {}", exit.unwrap_or(0));
+                        let told = reason.contains(says) && reason.contains(&exited);
+                        if !told || handed["stage"] != "fetch" || code != Some(78) {
+                            wrong.push(format!("{case}: the refusal says {handed}"));
+                        }
+                    } else if (&handed["head"], &handed["base"]) != (&json!(head), &json!(base)) {
+                        wrong.push(format!("{case}: not fetched: {handed}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A shell and a git can each be told by the environment to write down
+    /// what they do, and both would write the credential.
+    #[test]
+    fn the_fetch_stage_leaves_no_trace() {
+        let (url, _, _) = forge("check-trace-forge");
+        let pod = Pod::new("check-trace-pod", &url);
+        pod.git_at("fetch", &format!("echo 'fatal: {TOKEN}' >&2"));
+        let file = pod.dir.join("work/trace");
+        let file = file.to_str().expect("a path");
+        let traces = [
+            ("SHELLOPTS", "xtrace"),
+            ("GIT_TRACE", file),
+            ("GIT_TRACE2_EVENT", file),
+            ("GIT_TRACE_CURL", file),
+            ("GIT_TRACE_REDACT", "0"),
+        ];
+        let (handed, said) = pod.fetch_said("feat/x", "tests", &traces);
+        assert_eq!(handed["reason"], "", "{handed}");
+        assert!(!said.contains(TOKEN), "the shell's trace holds it");
+        assert!(!std::path::Path::new(file).exists(), "git wrote a trace");
+        assert_eq!(pod.leaks(), Vec::<String>::new());
+    }
+
+    /// The refusal still says why, in words of the lane's own: git's are
+    /// read to choose one, and the shapes they come in are git's and curl's.
+    #[test]
+    fn a_refused_fetch_says_which_known_reason_it_was() {
+        let (url, head, _) = forge("check-why-forge");
+        let dir = std::path::Path::new(url.trim_start_matches("file://"));
+        let made = bare("git", dir)
+            .args(["update-ref", "refs/heads/check/8f078e50", &head])
+            .status();
+        assert!(made.expect("git runs").success());
+        let dark = boss_testing::dark_port();
+        let closed = format!("{}/o/r.git", dark.base);
+        // The real git, with `lines` run first at its fetch.
+        let old = "for w in \"$@\"; do shift; [ \"$w\" = --refmap= ] || set -- \"$@\" \"$w\"; done";
+        let says = |words: &str| format!("echo \"{words}\" >&2; exit 128");
+        let mut cases = vec![
+            // Backlog 87986fe5, made again: the fetch as it was then.
+            (url.as_str(), old.to_string(), "two ref names collide"),
+            (
+                closed.as_str(),
+                ":".to_string(),
+                "the forge was not reached",
+            ),
+            (
+                "file:///no-such/r.git",
+                ":".to_string(),
+                "no such repository",
+            ),
+        ];
+        for (words, why) in [
+            (
+                "error: fetching ref refs/remotes/origin/check/x failed: refname conflict",
+                "two ref names collide",
+            ),
+            (
+                "error: some local refs could not be updated; try running\n 'git remote prune origin' to remove any old, conflicting branches",
+                "two ref names collide",
+            ),
+            (
+                "fatal: couldn't find remote ref refs/heads/x",
+                "the forge has no such ref",
+            ),
+            (
+                "fatal: Authentication failed for 'http://f/'",
+                "the credential was refused",
+            ),
+            (
+                "fatal: could not read Username for 'http://f': No such device",
+                "the credential was refused",
+            ),
+            (
+                "fatal: unable to access 'http://f/': The requested URL returned error: 403",
+                "the credential was refused",
+            ),
+            (
+                "fatal: unable to access 'http://f/': Could not resolve host: f",
+                "the forge was not reached",
+            ),
+            (
+                "fatal: unable to access 'http://f/': Failed to connect to f port 1: Connection timed out",
+                "it timed out",
+            ),
+            (
+                "fatal: write error: No space left on device",
+                "the volume is full",
+            ),
+            ("fatal: something new", "unclassified"),
+            ("", "unclassified"),
+        ] {
+            cases.push((url.as_str(), says(words), why));
+        }
+        for (n, (forge, lines, why)) in cases.iter().enumerate() {
+            let pod = Pod::new(&format!("check-why-pod-{n}"), forge);
+            pod.git_at("fetch", lines);
+            let handed = pod.fetch("check/8f078e50");
+            let reason = handed["reason"].as_str().expect("a reason");
+            let (asked, answer) = reason.split_once(": git exited ").expect(reason);
+            assert_eq!(
+                asked,
+                "could not fetch refs/heads/main and refs/heads/check/8f078e50 from the forge"
+            );
+            let (exit, said) = answer.split_once(": ").expect(reason);
+            assert_ne!(exit.parse(), Ok(0), "{reason}");
+            assert_eq!(said, *why, "case {n}");
+        }
+    }
+
     /// A fetch that could not be made is the receipt's refusal, naming the
     /// fetch stage, and none of the branch's code runs.
     #[test]
     fn a_refused_fetch_is_the_receipts_refusal() {
         let (url, _, _) = forge("check-refused-forge");
         for (n, (declared, branch, stage, says)) in [
-            (url.as_str(), "feat/none", "fetch", "could not fetch"),
+            (
+                url.as_str(),
+                "feat/none",
+                "fetch",
+                "from the forge: git exited 128: the forge has no such ref",
+            ),
             ("", "feat/x", "forge", "is empty"),
             (
                 "http://u:p@forge.invalid/r.git",
@@ -2543,6 +3673,8 @@ mod tests {
         );
         let handed = pod.fetch("feat/x");
         assert_eq!(handed["stage"], "fetch", "{handed}");
+        let reason = handed["reason"].as_str().expect("a reason");
+        assert!(reason.ends_with(": the credential was refused"), "{reason}");
         let offer = offered.try_recv().expect("the forge was offered one");
         let said = base64::engine::general_purpose::STANDARD.decode(offer);
         assert_eq!(
@@ -2559,6 +3691,7 @@ mod tests {
         let run = "2e9ddee9-16b8-46fd-89c8-16fe1225cbc5";
         let ask = Ask {
             branch: "feat/x",
+            check: Check::Tests,
             crates: &crates(&["a"]),
             run: Some(run),
         };
@@ -2726,7 +3859,7 @@ mod tests {
             panic!("the stand-in never started");
         });
         let manifest = "x".repeat(1024 * 1024);
-        let error = create(&client, &manifest, "check-lane-7")
+        let error = create(&client, &manifest, "check-lane-7", assumed())
             .await
             .expect_err("a hung create is no create");
         assert!(error.is::<NotJudged>(), "{error:#}");
@@ -2772,16 +3905,25 @@ mod tests {
                 "echo 'Error from server ({reason}): jobs.batch' >&2; exit 1"
             ))
         };
-        let made = create(&answering("echo job.batch/check-lane-7"), &manifest, "j").await;
+        let made = create(
+            &answering("echo job.batch/check-lane-7"),
+            &manifest,
+            "j",
+            assumed(),
+        )
+        .await;
         made.expect("created");
         assert_eq!(std::fs::read_to_string(&sent).expect("sent"), manifest);
-        let taken = create(&refusal("AlreadyExists"), &manifest, "j").await;
+        let taken = create(&refusal("AlreadyExists"), &manifest, "j", assumed()).await;
         taken.expect("the name is this launch's own, so the Job is too");
-        let refused = create(&refusal("Forbidden"), &manifest, "j").await;
+        let refused = create(&refusal("Forbidden"), &manifest, "j", assumed()).await;
         let refused = refused.expect_err("refused");
         assert!(!refused.is::<NotJudged>(), "{refused:#}");
-        let unsure = create(&refusal("Timeout"), &manifest, "j").await;
-        assert!(unsure.expect_err("unknown").is::<NotJudged>());
+        assert!(refused.is::<CreateRefused>(), "{refused:#}");
+        assert!(format!("{refused:#}").contains("nothing was created: Error from server"));
+        let unsure = create(&refusal("Timeout"), &manifest, "j", assumed()).await;
+        let unsure = unsure.expect_err("unknown");
+        assert!(unsure.is::<NotJudged>() && !unsure.is::<CreateRefused>());
     }
 
     /// A kubectl that hangs is never a verdict: the lane is not read as

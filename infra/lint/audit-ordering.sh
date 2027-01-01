@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# consist: skip — psql against a live database; a tree cannot answer it, and it has its own systemd timer
+# consist: skip — psql against a live database; a tree cannot answer it; the install smoke test runs it (.forgejo/workflows/install-smoke.yml)
 #
 # Causal / temporal ordering sweep over the audit-log-derived
 # projections. Per docs/design/correctness-protocol.md, the audit log

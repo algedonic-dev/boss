@@ -657,6 +657,7 @@ fn path_weight(path: &str) -> u8 {
         || p.contains("/seeds/")
         || p.ends_with("workflows.toml")
         || p.starts_with("infra/platform/workflows/")
+        // registry path, not a read: it sorts a changed path by where it is.
         || p.starts_with("infra/dispatcher/rules/")
         || p.ends_with("rules.toml")
         || p.ends_with("-registry.sql")

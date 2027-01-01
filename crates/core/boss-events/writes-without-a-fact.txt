@@ -48,6 +48,7 @@ not-a-fact file crates/core/boss-calendar/src/rebuild.rs -- projection rebuilder
 not-a-fact file crates/core/boss-classes/src/rebuild.rs -- projection rebuilder: replays class.declared, class.updated and class.retired from audit_log onto the migration-seeded classes rows
 not-a-fact file crates/core/boss-content/src/files/rebuild.rs -- projection rebuilder: replays content.file.* events from audit_log into file_refs
 not-a-fact file crates/core/boss-content/src/rebuild.rs -- projection rebuilder: replays content.bulletin.* events from audit_log into bulletins and dismissals
+not-a-fact file crates/core/boss-events/src/log_counts.rs -- projection rebuilder: audit_log_hours and audit_log_counted are a count of audit_log's own rows (backlog aad6c5db)
 not-a-fact file crates/core/boss-jobs/src/agent_runs/rebuild.rs -- projection rebuilder: replays agents.run.recorded from audit_log into agent_runs
 not-a-fact fn crates/core/boss-jobs/src/credentials/rebuild.rs::rebuild_credentials -- projection rebuilder: restores credential declarations, original phase receipts and Installed timestamps from complete audit_log history; emitting a new fact would duplicate the original event
 not-a-fact file crates/core/boss-jobs/src/rebuild.rs -- projection rebuilder: replays jobs.* events from audit_log into jobs and steps
@@ -111,6 +112,9 @@ not-a-fact fn crates/core/boss-dispatcher/src/rules/firings.rs::PgFirings::recor
 not-a-fact fn crates/core/boss-dispatcher/src/rules/firings.rs::PgFirings::maybe_prune -- bookkeeping retention: prunes the dispatcher's firing ledger
 not-a-fact fn crates/core/boss-dispatcher/src/rules/log_tail.rs::LogTail::ensure_cursor -- bookkeeping: the dispatcher's read cursor into audit_log
 not-a-fact fn crates/core/boss-dispatcher/src/rules/log_tail.rs::LogTail::advance -- bookkeeping: advances the dispatcher's read cursor into audit_log
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::owe -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::lose -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
+not-a-fact fn crates/core/boss-dispatcher/src/rules/owed_firings.rs::PgOwedFirings::settle -- bookkeeping: the scheduled-rule runner's list of clock days still to be judged
 not-a-fact fn crates/core/boss-dispatcher/src/rules/schedule_runner.rs::ScheduleRunner::save_cursor -- bookkeeping: the scheduled-rule runner's clock cursor
 not-a-fact fn crates/core/boss-ml/src/postgres.rs::PgMlRepo::create_prediction -- telemetry: a model's inference output is a reading, not work; the work it prompts is recorded where it is done
 not-a-fact fn crates/core/boss-ml/src/postgres.rs::PgMlRepo::upsert_model -- boot reference data: the model catalogue is re-derived from the binary at every service start (bootstrap.rs)
@@ -156,10 +160,13 @@ gap fn crates/core/boss-dispatcher/src/rules/seed.rs::insert_active -- the boot 
 gap fn crates/core/boss-jobs/src/delivery/postgres.rs::PgDeliveryPolicy::publish_declared -- a delivery policy is published, retiring the prior version, with no event
 gap fn crates/core/boss-jobs/src/sensors/postgres.rs::PgSensors::publish -- a sensor registry row is published with no event
 # The privilege model: policy_rule_audit is a sibling table, not the log.
-gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::upsert_rule_judged -- a policy rule is created or changed with no event (only a policy_rule_audit row)
-gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::deactivate_rule_judged -- a policy rule is deactivated with no event (only a policy_rule_audit row); judged since car 3 of design 1c4e42e1, the same write under its new name
-gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::upsert_user_override_judged -- a user policy override is created or changed with no event (only a policy_rule_audit row)
-gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::deactivate_user_override_judged -- a user policy override is deactivated with no event (only a policy_rule_audit row)
+# Each write is one transaction helper, driven by its own door and by
+# PgPolicy::write_for_packet, the write a signed change-a-privilege packet
+# allows (backlog 844aa03d): the same four gaps, not a fifth.
+gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::upsert_rule_in -- a policy rule is created or changed with no event (only a policy_rule_audit row)
+gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::deactivate_rule_in -- a policy rule is deactivated with no event (only a policy_rule_audit row); judged since car 3 of design 1c4e42e1, the same write under its new name
+gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::upsert_user_override_in -- a user policy override is created or changed with no event (only a policy_rule_audit row)
+gap fn crates/core/boss-policy-client/src/postgres.rs::PgPolicy::deactivate_user_override_in -- a user policy override is deactivated with no event (only a policy_rule_audit row)
 # Domain writes with no fact:
 gap fn crates/core/boss-jobs/src/scheduling/postgres.rs::PgScheduling::materialize_shift_patterns -- availability materialized from shift patterns stages no event, so a rebuild from the log cannot reproduce it
 gap fn crates/core/boss-views/src/postgres.rs::PgViewsRepo::create -- an operator's saved View is created with no event

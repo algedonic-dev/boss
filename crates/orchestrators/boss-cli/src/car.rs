@@ -873,8 +873,9 @@ pub(crate) async fn into_gate(
 
 /// A CAR AT THE TESTING STATION IS TESTED THERE (backlog 4d416279): the
 /// launch stamps the frame's `test` step with its gate-run and head
-/// ([`testing_frame::launch`]), and the verdict completes the frame, not
-/// the car's own `gate` step. `None` when the branch has no car at the
+/// ([`testing_frame::launch`]), and the verdict completes the frame. The
+/// car's own `gate` step it leaves alone, unless the car is marked for
+/// Engineering's line, whose green finishes that step too. `None` when the branch has no car at the
 /// station, which is every car until Engineering's routes are published.
 /// One whose intake is unfinished is an error and never `None`: the caller
 /// would go on to the car's own gate.
@@ -889,10 +890,7 @@ async fn into_testing_frame(
     let at_testing: Vec<&Value> = cars
         .iter()
         .filter(|c| c.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
-        .filter(|c| {
-            testing_frame::open_test_step(c).is_some()
-                || testing_frame::waits_on_intake(c).is_some()
-        })
+        .filter(|c| testing_frame::open_test_step(c).is_some() || testing_frame::waits(c).is_some())
         .collect();
     let found = match at_testing.as_slice() {
         [] => return Ok(None),
@@ -932,18 +930,30 @@ async fn into_testing_frame(
 /// PURE: the refusal `boss gate` gives before it files or submits a
 /// gate-run, when a car on `branch` stands at the Testing station with its
 /// intake unfinished (design 79a93644: the intake ends before a gate
-/// starts). The move above refuses the same car, but only after the
+/// starts), or is marked for Engineering's line and is not there yet. The move above refuses the same car, but only after the
 /// gate-run is submitted, and there an error is a warning.
 pub(crate) fn intake_refusal(cars: &[Value], branch: &str) -> Option<String> {
     cars.iter()
         .filter(|c| c.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
-        .find_map(testing_frame::waits_on_intake)
+        .find_map(testing_frame::waits)
         .map(|why| {
             format!(
-                "boss gate: REFUSED — {why}. Complete the frame's open admission step and gate \
+                "boss gate: REFUSED — {why}. Complete the open step this names and gate \
                  {branch} again if it is admitted"
             )
         })
+}
+
+/// PURE: the refusal `boss gate` gives before it files or submits a
+/// gate-run that states no park intent, when the car on `branch` waits to
+/// be tested at the Testing station (review cacf4b3c F1): the green would
+/// be refused there after a whole gate ([`testing_frame::owes_park_intent`]).
+/// `None` for a branch with no such car, which is gated bare as before.
+pub(crate) fn bare_test_refusal(cars: &[Value], branch: &str) -> Option<String> {
+    cars.iter()
+        .filter(|c| c.pointer("/metadata/branch").and_then(Value::as_str) == Some(branch))
+        .find_map(testing_frame::owes_park_intent)
+        .map(|why| format!("boss gate: REFUSED before a gate slot was taken — {why}"))
 }
 
 /// THE SAME LAUNCH, BY THE CONDUCTOR, OF A GATE LOST THERE: `car` waits at
@@ -1676,6 +1686,74 @@ mod tests {
         }
     }
 
+    /// A CAR MARKED FOR ENGINEERING'S LINE IS NOT GATED ON ITS OWN STEP
+    /// (backlog 4d416279). Its frame stands and its intake has not begun,
+    /// or it has not been handed over: refused at the verb, and a launch
+    /// that got past it writes nothing on the car's ready `gate`.
+    #[tokio::test]
+    async fn a_car_marked_for_the_line_is_not_gated_on_its_own_step() {
+        let car = |line: &str, mark: Option<&str>| {
+            json!({"id": "car", "kind": "ship-a-change", "status": "open",
+            "metadata": {"branch": "feat/marked", "station_line": mark},
+            "steps": [
+                {"id": "b", "spec_slug": "build", "status": "completed", "sort_order": 1},
+                {"id": "g", "spec_slug": "gate", "status": "ready", "sort_order": 2},
+                {"id": "l", "spec_slug": "line", "status": line, "sort_order": 3},
+            ]})
+        };
+        for line in ["pending", "ready", "active"] {
+            let marked = car(line, Some("true"));
+            assert!(intake_refusal(std::slice::from_ref(&marked), "feat/marked").is_some());
+            let door = OneCar(marked.clone().into(), Default::default());
+            let now = chrono::Utc::now();
+            let moved = into_gate(
+                &door,
+                "feat/marked",
+                "run",
+                "c90876d3",
+                "t",
+                None,
+                None,
+                now,
+            );
+            let why = moved.await.expect_err("nothing is launched").to_string();
+            assert!(why.contains("Engineering's line"), "{why}");
+            assert!(door.1.lock().unwrap().is_empty(), "{line}: nothing written");
+        }
+        assert_eq!(intake_refusal(&[car("pending", None)], "feat/marked"), None);
+    }
+
+    /// A CAR AT ITS `test` STEP IS NOT GATED BARE (review cacf4b3c F1):
+    /// marked for the line or not, its green would be refused for the
+    /// intent it did not bring. Every other branch is gated bare as before.
+    #[test]
+    fn a_car_waiting_to_be_tested_is_not_gated_without_park_intent() {
+        let car = |kind: &str, test: &str, mark: Option<&str>| {
+            json!({"id": "car", "kind": kind, "status": "open",
+            "metadata": {"branch": "feat/tested", "station_line": mark},
+            "steps": [
+                {"id": "g", "spec_slug": "gate", "status": "ready", "sort_order": 2},
+                {"id": "l", "spec_slug": "line", "status": "active", "sort_order": 3},
+                {"id": "t", "spec_slug": "test", "status": test, "sort_order": 9,
+                 "metadata": {"fulfilled_by": "gate-run"}},
+            ]})
+        };
+        for mark in [Some("true"), None] {
+            for test in ["ready", "active"] {
+                let waiting = [car("ship-a-change", test, mark)];
+                let why = bare_test_refusal(&waiting, "feat/tested").expect("refused");
+                assert!(why.contains("--park-file"), "{why}");
+                assert_eq!(intake_refusal(&waiting, "feat/tested"), None);
+                assert_eq!(bare_test_refusal(&waiting, "feat/other"), None);
+            }
+            let tested = [car("ship-a-change", "completed", mark)];
+            assert_eq!(bare_test_refusal(&tested, "feat/tested"), None);
+        }
+        let no_car = [car("backlog-item", "ready", None)];
+        assert_eq!(bare_test_refusal(&no_car, "feat/tested"), None);
+        assert_eq!(bare_test_refusal(&[], "feat/tested"), None);
+    }
+
     /// The refusal is given before the launch writes anything: ahead of
     /// the reused packet's stamp and of the submission.
     #[test]
@@ -1684,6 +1762,9 @@ mod tests {
         let at = |text: &str| src.find(text).unwrap_or_else(|| panic!("{text}"));
         let refused = at("crate::car::intake_refusal(&open_cars, branch)");
         assert!(at("let open_cars = all_open_cars(&http).await?;") < refused);
+        let bare = at("unstated_test_refusal(&park, &open_cars, branch)");
+        assert!(refused < bare && bare < at("Some(launching_patch(at))"));
+        assert!(bare < at("reservation::capability(&http).await?"));
         assert!(refused < at("Some(launching_patch(at))"));
         assert!(refused < at("let receipt = reservation::submit(&http, &intent"));
     }

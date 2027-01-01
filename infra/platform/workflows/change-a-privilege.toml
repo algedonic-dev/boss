@@ -1,0 +1,137 @@
+# ---------------------------------------------------------------------------
+# change-a-privilege — one privilege change, asked for with a reason,
+# signed by a person who did not ask for it, then written once (design
+# 71f1113a, David 2026-11-30, both questions as proposed; backlog
+# dfe749f9, car 1 of its plan).
+#
+# WHY IT EXISTS. The policy service has five write doors and nothing
+# between them and a hand-built call: no reason, no reviewer. An ordinary
+# privilege change goes through this packet instead. The other writers
+# keep their own roads (D5): core's shipped defaults change by a reviewed
+# car, a tenant's grants by `boss tenant publish`, break-glass restores a
+# shipped row, native-owner-writer retires one as a step of its protocol.
+#
+# HOW IT WENT LIVE. It stood in `staged/`, which the seed does not read,
+# until the policy service could write what was signed (backlog 844aa03d).
+# The car that moved it here made it live: a kind with no live row is
+# admitted on the converge. An edit of it now goes live only by a
+# publish-a-protocol packet the platform owner signs, because it has a
+# presence step.
+#
+# ONE CHANGE PER PACKET (D2): one rule or one user override. `before` and
+# `after` each hold one row; admission refuses a list of them, and
+# boss_policy_client::privilege_change refuses anything else that is not
+# one change. Several related changes are several packets.
+#
+# WHO MAY PROPOSE is a named grant: Create on `job:change-a-privilege`.
+# Core ships no rule for it. Create on `job`, every kind, covers it, and
+# platform-admin (which the registered agents carry) and break-glass hold
+# that today. Proposing grants nothing.
+#
+# WHO SIGNS (Q1, D8). `authorise` takes a platform-admin's passkey stamp,
+# widening or narrowing alike. `human_only` keeps an agent out: its stamp
+# needs a passkey, and a stamp that is not an active employee's carries no
+# completion. `signer_is_not_filer` keeps the filer out
+# (boss_jobs::filer_never_signs), judged on `opened_by`, which admission
+# stamps.
+#
+# WHAT IS SIGNED IS THE STEP. Every key below is copied onto `authorise`
+# when the packet is filed, and the stamp binds step_shape_hash(title,
+# metadata). The packet's own metadata is not signed and may be edited
+# later, so the writer reads the change off the signed step alone.
+#
+# THE WORDS COME FROM THE ROWS. `boss policy change` writes `headline`,
+# `effect` and `context_md` from the before and after rows. A packet filed
+# by hand could say something else; both rows are drawn under the words,
+# `boss policy check <packet>` recomputes them, and the writer must refuse
+# a step whose words its rows do not make (privilege_change::from_signed).
+# ---------------------------------------------------------------------------
+
+[[workflow]]
+kind = "change-a-privilege"
+label = "Change a privilege"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "One change to who may do what: one policy rule created, edited or retired, or one user override created or deleted, with a required reason (design 71f1113a). `boss policy change` files it, reading the row as it stands and working out whether the change widens or narrows access. Filing takes Create on job:change-a-privilege and grants nothing. A platform-admin person who did not file it signs `authorise` with a passkey; an agent may file and never sign. `apply` then waits for the write, which is judged on what the signer may grant, and records the policy service's own answer. `declined` is a change the signer did not approve; `refused` is one the policy service would not write."
+metadata = { owner = "00b04483-90c6-46b9-b911-8e19d2a0b410", owner_role = "platform-admin", department = "it" }
+metadata_schema = { type = "object", required = ["op", "target", "effect", "reason", "before", "after", "headline", "context_md"], properties = { op = { type = "string", enum = ["rule-create", "rule-edit", "rule-retire", "override-create", "override-delete"], description = "The one change asked for." }, target = { type = "string", description = "The one row: a rule's id, or user:resource:action for an override." }, effect = { type = "string", enum = ["widens", "narrows", "widens-and-narrows", "changes-nothing-today"], description = "Which way it moves access, computed from the before and after rows." }, reason = { type = "string", description = "Why, in the filer's words." }, before = { type = "object", description = "The row as it stood when the packet was filed, null when there was none; for a rule, who holds the role; for an override, the person's role and that role's rule; for who may open one kind of packet, what stands on `job`, every kind, too." }, after = { type = "object", description = "The one row the change leaves: {rule}, inactive for a retirement, or {override}, null for a deletion." }, headline = { type = "string", description = "Who gains or loses what, in one sentence." }, context_md = { type = "string", description = "What the signer reads, made from the rows." } } }
+
+[[workflow.step]]
+title = "filed"
+kind = "trigger"
+ready_when = "true"
+title_template = "Asked: {metadata.headline}"
+metadata_defaults = { trigger_kind = "operator", trigger_name = "someone-asks-for-a-privilege-change" }
+
+[[workflow.step]]
+title = "authorise"
+kind = "sign-off"
+ready_when = "steps.filed.done"
+assurance_required = "presence"
+sign_offs_required = ["platform-admin"]
+title_template = "Allow this change? {metadata.headline}"
+authority_role = "platform-admin"
+metadata_defaults = { human_only = true, signer_is_not_filer = true, human_presentation = { ask = "Decide whether this change to who may do what is made", why_person = "It changes what someone or something is allowed to do. An agent may ask for that and never grant it, and whoever asked may not be the one who allows it.", action = "Read who gains or loses what, today and after, and the reason, then approve or reject", after = "Approval allows this one change to this one row and nothing else. It is not made at the moment you sign: the packet stands at its next step until the policy service has written it.", evidence = "current-step" }, op = "{metadata.op}", target = "{metadata.target}", effect = "{metadata.effect}", reason = "{metadata.reason}", before = "{metadata.before}", after = "{metadata.after}", headline = "{metadata.headline}", context_md = "{metadata.context_md}", procedure = "YOUR PASSKEY SIGNS THIS STEP'S CONTENT, and you type nothing. `context_md` says in plain words who gains or loses what, what they may do today and what they may do after. `before` and `after` are the rows those words were made from, and the rows are what would be written: if the words and the rows disagree, reject. `reason` is the filer's own text and nothing checked it. Whoever filed this packet cannot sign it. Reject to close it declined; nothing is written." }
+fields = [
+  { name = "op", field_type = "rule-create|rule-edit|rule-retire|override-create|override-delete", required = true, filled_by = "filer" },
+  { name = "target", field_type = "non-empty-string", required = true, filled_by = "filer" },
+  { name = "effect", field_type = "widens|narrows|widens-and-narrows|changes-nothing-today", required = true, filled_by = "filer" },
+  { name = "reason", field_type = "non-empty-string", required = true, filled_by = "filer" },
+  { name = "before", field_type = "object", required = true, filled_by = "filer" },
+  { name = "after", field_type = "object", required = true, filled_by = "filer" },
+  { name = "headline", field_type = "non-empty-string", required = true, filled_by = "filer" },
+  { name = "context_md", field_type = "non-empty-string", required = true, filled_by = "filer" },
+  { name = "decision", field_type = "approved|rejected", required = true },
+]
+
+# AN APPROVED CHANGE IS NOT A MADE CHANGE. This step is the difference: it
+# opens on the approval and stays open until the policy service's answer
+# is on it. `written_by` reserves that answer for one rule, and
+# `written_by_alone` keeps a person out of it too: `applied` typed by hand
+# would say a privilege changed when nothing was written. Every field is
+# required, so a bare completion is refused. A person who wants the packet
+# gone closes the packet. The rule is
+# infra/dispatcher/rules/apply-a-signed-privilege-change.toml.
+[[workflow.step]]
+title = "apply"
+kind = "task"
+ready_when = "steps.authorise.done AND steps.authorise.metadata.decision = \"approved\""
+title_template = "To be written by the policy service: {metadata.headline}"
+authority_role = "platform-admin"
+metadata_defaults = { written_by = "rule:apply-a-signed-privilege-change", written_by_alone = true, waits_for = "APPROVED, NOT YET CONFIRMED. This waits for the dispatcher's rule apply-a-signed-privilege-change to ask the policy service for the signed change. The step stays open when the policy service gave no answer, and is asked again. While this step is open, the change may already have been made: the policy service writes it first and its answer is recorded here after. Only the recorded answer, applied or refused, says which.", procedure = "AN AUTOMATON STEP: do not complete it by hand, because that writes no policy and would say it did. The dispatcher's rule reads the change off the signed `authorise` step, never off the packet's own metadata, and refuses it when the words there are not the words its rows make, when the live row is no longer `before`, or when the signature does not cover the step as it stands. The write is judged on what the signer may grant, never on the dispatcher's own authority. The step then records the policy service's answer: its status and body, the row as it stood inside the write, and the id of the policy_rule_audit row, or `none` when it refused." }
+fields = [
+  { name = "disposition", field_type = "applied|refused", required = true },
+  { name = "door_status", field_type = "integer", required = true },
+  { name = "door_body", field_type = "string", required = true },
+  { name = "before_read", field_type = "object", required = true },
+  { name = "audit_row", field_type = "non-empty-string", required = true },
+  { name = "after_written", field_type = "object", required = false },
+]
+
+[[workflow.step]]
+title = "applied"
+kind = "outcome"
+ready_when = "steps.apply.done AND steps.apply.metadata.disposition = \"applied\""
+title_template = "Made: {metadata.headline}"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "applied" }
+
+[[workflow.step]]
+title = "refused"
+kind = "outcome"
+ready_when = "steps.apply.done AND steps.apply.metadata.disposition = \"refused\""
+title_template = "Not made: the policy service refused it"
+metadata_defaults = { outcome_kind = "failed" }
+terminal = { outcome = "refused" }
+
+# Led by `steps.authorise.done`, so it is false on a fresh packet; NOT (…)
+# so an absent decision reads as not approved (the passkey-promotion
+# `declined` shape).
+[[workflow.step]]
+title = "declined"
+kind = "outcome"
+ready_when = "steps.authorise.done AND NOT (steps.authorise.metadata.decision = \"approved\")"
+title_template = "Not made: the signer did not approve"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "declined" }

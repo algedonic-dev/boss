@@ -724,6 +724,8 @@ fn rule_show_and_classify_run_as_reads_and_rule_publish_stays_a_write() {
         vec!["rule", "show", "seat-limit-wordings"],
         vec!["rule", "drift", "seat-limit-wordings.toml"],
         vec!["rule", "classify-seat-limit", "claude", "1", "turn.out"],
+        // The seat list a boot and each loop start with (37e71bb1).
+        vec!["factory", "seats"],
     ] {
         let (rc, out) = f.run(&read, &[]);
         assert_eq!(rc, 0, "a rule read runs behind main ({read:?}): {out}");
@@ -747,6 +749,7 @@ fn rule_show_and_classify_run_as_reads_and_rule_publish_stays_a_write() {
     for write in [
         vec!["rule", "publish", "seat-limit-wordings", "row.toml"],
         vec!["rule", "revert", "seat-limit-wordings", "--to", "1"],
+        vec!["factory", "restart"],
     ] {
         let (rc, out) = f.run(&write, &[]);
         assert_eq!(

@@ -46,6 +46,11 @@ use tokio::sync::mpsc;
 /// `BOSS_SITE_VISITS_SENSOR` names another.
 pub const DEFAULT_SENSOR: &str = "www-visits";
 
+/// The header our own site check carries, so that it is not counted as a
+/// visit (item e3a18892). Anyone may send it, and all it can do is keep
+/// one's own view out of the count; it can never add one.
+pub const OWN_CHECK: &str = "x-boss-own-check";
+
 /// Views held between drains. Ten seconds of a busy site is tens of
 /// views; a thousand is a burst, and past it views are dropped and
 /// counted rather than queued into memory.

@@ -14,8 +14,8 @@
 //!    nowhere, because it judged the stations only for the inbound and
 //!    stationed families (backlog 15418f03; live 2026-10-20 and
 //!    2026-10-22, every landed-review dispatch an undeclared
-//!    marshalling -> shop-floor move): the ready regions are read with
-//!    [`place_alone_at_every_station`].
+//!    marshalling -> shop-floor move): [`place_alone`] asks the stations
+//!    of every family since backlog c7b94734.
 //! 2. A DISPATCH OFF A PACKET PINNED TO A RETIRED VERSION is judged
 //!    against the version it runs under. In-flight packets stay pinned to
 //!    the version they were admitted under; only active rows were walked,
@@ -43,9 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use boss_core::job::StepStatus;
 
 use crate::moves::{DispatchContext, RouteCount};
-use crate::regions::{
-    Instant, Placed, Stations, family_of, inbound_kinds, place_alone, place_alone_at_every_station,
-};
+use crate::regions::{Instant, Placed, Stations, family_of, inbound_kinds, place_alone};
 use crate::registry::{WorkflowSpec, WorkflowStatus};
 use crate::routes::{
     HANDOFFS_TOML, Route, RouteMap, Source, Walk, Walked, derive, hand_offs, markers_for,
@@ -83,20 +81,10 @@ pub fn walk_ready(
             // Only a state placed NOW: the walk also places a closed
             // packet one window later, to find its off-ramp. The region
             // a step is READY in is read as the live partition reads it,
-            // with the stations judged over every family (backlog
-            // 15418f03: a car at the landed-review station stands in
-            // marshalling); the walk itself keeps the frozen placement,
-            // so its protocol lines stay the derivation's.
-            let live = (at == now).then(|| {
-                place_alone_at_every_station(
-                    &(job.clone(), steps.to_vec()),
-                    family,
-                    stations,
-                    at,
-                    crate::regions::DEFAULT_WINDOW_HOURS,
-                )
-            });
-            if let Some(Placed::At(r)) = &live {
+            // which is the placement the walk itself takes.
+            if at == now
+                && let Placed::At(r) = &placed
+            {
                 let mut m = ready.borrow_mut();
                 for slug in steps
                     .iter()
@@ -343,6 +331,34 @@ mod tests {
             judge_step(&map, "receiving", crate::car::LANDED_REVIEW_SLUG, version),
             Some(false)
         );
+    }
+
+    /// A REVIEW OF AN OPS REQUEST'S PLAN IS DISPATCHED FROM MARSHALLING
+    /// (backlog 05228b0a). Its step opens on a bare `requires_review`.
+    #[test]
+    fn a_review_of_a_requests_plan_is_declared_from_marshalling() {
+        let (specs, stations) = tree();
+        let map = derive_from(&specs, &stations, None, now());
+        let context = DispatchContext::Registered {
+            run: "run".into(),
+            parent: "request".into(),
+            step_id: "review-step".into(),
+            source_kind: "ops-request".into(),
+            source_version: active_version(&specs, "ops-request"),
+            source_step: "review".into(),
+        };
+        let judge = |from: &str| {
+            map.judges_context(
+                Some(from),
+                Some("shop-floor"),
+                Some(crate::agent_budget::RUN_KIND),
+                None,
+                Some("packet"),
+                Some(&context),
+            )
+        };
+        assert_eq!(judge("marshalling"), Some(true));
+        assert_eq!(judge("dock"), Some(false));
     }
 
     /// A REVIEW DISPATCHED FROM THE GARAGE IS DECLARED (backlog

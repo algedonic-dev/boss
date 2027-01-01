@@ -211,6 +211,46 @@ async fn a_delivered_row_inside_the_age_survives() {
     assert!(pruned_facts(&db).await.is_empty());
 }
 
+/// TWO ROWS UNDER ONE NUMBER (backlog 8eb77136). A stop of the live database
+/// lost the audit rows of four delivered events and left their primary key
+/// damaged; the numbers were given out again. Only the row whose fact the
+/// log holds may go: the other is the last copy of its event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logged_row_goes_without_the_unlogged_row_of_the_same_number() {
+    let db = TestDb::new().await;
+    let ids = stage_and_deliver(&db, 2).await;
+    sqlx::query("ALTER TABLE event_outbox DROP CONSTRAINT event_outbox_pkey CASCADE")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The first now states a fact the log does not hold.
+    sqlx::query("UPDATE event_outbox SET payload = '{\"n\": 2}' WHERE id = $1")
+        .bind(ids[0])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE event_outbox SET id = $1 WHERE id = $2")
+        .bind(ids[0])
+        .bind(ids[1])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    age(&db, ids[0], 8).await;
+
+    let stats = prune_delivered_outbox(&db.pool, WEEK, 1000, 100_000)
+        .await
+        .expect("prune");
+
+    assert_eq!(stats.deleted, 1, "the logged row alone");
+    let left: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT payload FROM event_outbox WHERE id = $1")
+            .bind(ids[0])
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, [serde_json::json!({"n": 2})], "the only copy stays");
+}
+
 /// Review afdc2d5d, finding N1, machine-run by the reviewer as probe (c).
 /// Before ee2176c6, the relay skipped a second, DIFFERENT event under
 /// an audited id and stamped it delivered. While the

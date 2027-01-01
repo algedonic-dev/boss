@@ -56,6 +56,8 @@
 # BOSS_KIT_JUMP_USER names the hub user independently of BOSS_KIT_SSH_USER.
 # When unset it keeps the existing hub identity until the dedicated account
 # is provisioned. An empty value lets SSH choose the hub user.
+# Choose BOSS_KIT_JUMP_USER=boss-kit-jump to offer BOSS_KIT_SSH_KEY on
+# both legs, after both restricted entries have been placed.
 #
 # PREREQUISITES of the writing machine: the tunnel joined; an SSH key the
 # hub and the forge accept for your user; that user named in the forge's
@@ -139,11 +141,27 @@ JUMP="${BOSS_KIT_JUMP-$HUB}"
 AT="${BOSS_KIT_SSH_USER:+$BOSS_KIT_SSH_USER@}"
 JUMP_USER="${BOSS_KIT_JUMP_USER-${BOSS_KIT_SSH_USER:-}}"
 JUMP_AT="${JUMP_USER:+$JUMP_USER@}"
+identity="${BOSS_KIT_SSH_KEY:-}"
 
 SSH_OPTS=(-n)
-[ -z "$JUMP" ] || SSH_OPTS+=(-J "$JUMP_AT$JUMP")
-if [ -n "${BOSS_KIT_SSH_KEY:-}" ]; then
-    SSH_OPTS+=(-i "$BOSS_KIT_SSH_KEY" -o IdentitiesOnly=yes)
+# ssh expands percent tokens before passing ProxyCommand to a shell.
+# Quote each shell argument after escaping those tokens.
+proxy_arg() {
+    local value=${1//%/%%}
+    value=${value//\'/\'\\\'\'}
+    printf "'%s'" "$value"
+}
+if [ -n "$JUMP" ] && [ "$JUMP_USER" = boss-kit-jump ]; then
+    [ -n "$identity" ] || die "BOSS_KIT_SSH_KEY is required for the boss-kit-jump account"
+    # Both clients expand IdentityFile tokens. The proxy argument gets
+    # an additional escape for the outer client's ProxyCommand expansion.
+    identity=${identity//%/%%}
+    SSH_OPTS+=(-o "ProxyCommand=ssh -i $(proxy_arg "$identity") -o IdentitiesOnly=yes -W $(proxy_arg "$FORGE:22") -- $(proxy_arg "$JUMP_AT$JUMP")")
+elif [ -n "$JUMP" ]; then
+    SSH_OPTS+=(-J "$JUMP_AT$JUMP")
+fi
+if [ -n "$identity" ]; then
+    SSH_OPTS+=(-i "$identity" -o IdentitiesOnly=yes)
     kit() { ssh "${SSH_OPTS[@]}" "$AT$FORGE" "$@"; }
 else
     kit() { ssh "${SSH_OPTS[@]}" "$AT$FORGE" sudo -n "$READER" "$@"; }

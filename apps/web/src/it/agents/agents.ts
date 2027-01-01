@@ -113,6 +113,11 @@ export function seatsText(stations: ReadonlyArray<string>): string {
   return stations.length === 0 ? 'seated nowhere' : stations.join(' → ');
 }
 
+/// What an agent with no seat still does: `boss dispatch --next` asks its
+/// seats in order and then the company's own station, whoever asks.
+export const UNSEATED_TEXT =
+  'Seated nowhere, an agent serves no station of its own. It can still take work that stands at the company’s own station.';
+
 /// One field a write changed (`boss_core::publish::FieldChange`).
 export type FieldChange = Readonly<{ field: string; from: unknown; to: unknown }>;
 

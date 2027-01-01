@@ -263,6 +263,35 @@ export async function saveStep(
   return result;
 }
 
+/// Why the step's completion contract would refuse to complete it as it
+/// stands, or null when it would not (design a62c9eac D5, backlog
+/// 4aac7fa7): `GET …/steps/{id}/completion-check`, which writes nothing.
+/// Asked before a passkey is. The contract's own words come back whole,
+/// not cut to one line. An answer that is not a judgement (a check that
+/// could not be made, a body that is not the check's) is a refusal too:
+/// the completing door would give the same one after the tap.
+export async function completionRefusal(
+  jobId: string,
+  stepId: string,
+  opts?: WriteOpts,
+): Promise<string | null> {
+  const res = await writeStep(
+    `/api/jobs/${jobId}/steps/${stepId}/completion-check`,
+    { method: 'GET' },
+    opts,
+  );
+  if (res.kind === 'failed') {
+    return `Whether this step can complete could not be checked: ${res.error}`;
+  }
+  const said: unknown = await res.response.json().catch(() => null);
+  const refused =
+    said && typeof said === 'object' ? (said as Record<string, unknown>)['refused'] : undefined;
+  if (refused === null) return null;
+  return typeof refused === 'string'
+    ? refused
+    : 'Whether this step can complete could not be checked: the answer was not a judgement';
+}
+
 /// A step PUT body: every top-level field but `metadata`, which the type
 /// refuses so a surface cannot compile one that sends it.
 export type StepPutBody = Readonly<Record<string, unknown>> & { readonly metadata?: never };

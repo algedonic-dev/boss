@@ -1750,6 +1750,7 @@ mod tests {
             model: Some("opus-5-5".into()),
             model_class: Some("opus".into()),
             run_agents: None,
+            repair_reviewers: Default::default(),
         };
         assert_eq!(
             seat.refusal(

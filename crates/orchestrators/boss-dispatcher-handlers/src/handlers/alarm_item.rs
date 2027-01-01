@@ -50,6 +50,15 @@
 //! does an alarm that had been read RECOVERED: its condition ended, so
 //! this one is another. Any read that does not show the answer files.
 //!
+//! MOST OF A LONG SET IS THE SAME SET, for a watch that declares it
+//! (backlog 62304379). One hash of a 25-pin list over a moving queue never
+//! repeats: 97506cca and c3ce7c16 were filed on 2026-12-16 at 00:03Z and
+//! 02:04Z, each within the hour of the last one's close, with five and two
+//! pins moved. A watch that also records each member
+//! ([`HELD_MEMBERS`]) and declares [`REFILE_SAME_PERCENT`] is answered
+//! while at least that share of what is held NOW was named at the close.
+//! A short set that changes by one still files at once.
+//!
 //! WHAT IS STRICTER STAYS STRICTER. Three handlers dedup over EVERY
 //! status, one alarm per subject ever (`jobs.agent_step_overdue`,
 //! `jobs.flight_overdue`, `jobs.receipt_overdue`); three file per request, a subject that
@@ -92,6 +101,16 @@ pub const EVIDENCE_BYTES: usize = 1024;
 /// The fingerprint of what the alarm held when it was last written
 /// ([`held_set`]): fixed in size, however long the set is.
 pub const HELD_SET: &str = "held_set";
+/// A short fingerprint of each member of that set, at most
+/// [`MEMBERS_KEPT`], so a later set can be read against it.
+pub const HELD_MEMBERS: &str = "held_members";
+/// How many members an alarm records. A longer set records fewer than it
+/// holds, so it is answered less readily and never more.
+pub const MEMBERS_KEPT: usize = 200;
+/// The rule arg that says how much of what is held now a closed alarm
+/// must have named to answer for it, in whole percent. A row that
+/// declares none asks for the same set.
+pub const REFILE_SAME_PERCENT: &str = "refile_same_percent";
 /// The rule arg that bounds how long a closed alarm answers for its set,
 /// in whole hours. A row that declares none re-arms on every close.
 pub const REFILE_HOURS: &str = "refile_hours";
@@ -251,9 +270,82 @@ pub(crate) fn held_set(members: impl IntoIterator<Item = String>) -> String {
         .collect()
 }
 
+/// What an alarm holds now, asked of the last one closed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Held {
+    /// The whole set ([`held_set`]).
+    pub set: String,
+    /// Its members' fingerprints; empty for a watch that records none.
+    pub members: Vec<String>,
+    /// The rule's [`REFILE_SAME_PERCENT`].
+    pub same_percent: Option<u64>,
+}
+
+impl Held {
+    /// A set answered only by the very same set.
+    pub fn exactly(set: &str) -> Self {
+        Self {
+            set: set.to_string(),
+            members: Vec::new(),
+            same_percent: None,
+        }
+    }
+
+    /// A set answered by one that named most of it.
+    pub fn mostly(members: Vec<String>, same_percent: Option<u64>) -> Self {
+        let kept: std::collections::BTreeSet<String> = members
+            .iter()
+            .map(|m| held_set([m.clone()])[..8].to_string())
+            .collect();
+        Self {
+            set: held_set(members),
+            members: kept.into_iter().collect(),
+            same_percent,
+        }
+    }
+
+    /// The members an alarm records.
+    pub fn recorded(&self) -> &[String] {
+        &self.members[..self.members.len().min(MEMBERS_KEPT)]
+    }
+
+    /// PURE: did the closed alarm `row` name this set, or enough of it?
+    fn named_by(&self, row: &Value) -> bool {
+        let read = |key: &str| row.pointer(&format!("/metadata/{key}"));
+        if read(HELD_SET).and_then(Value::as_str) == Some(self.set.as_str()) {
+            return true;
+        }
+        let (Some(percent), Some(named)) = (
+            self.same_percent,
+            read(HELD_MEMBERS).and_then(Value::as_array),
+        ) else {
+            return false;
+        };
+        let still = self
+            .members
+            .iter()
+            .filter(|m| named.iter().any(|n| n.as_str() == Some(m.as_str())))
+            .count() as u64;
+        still > 0 && still * 100 >= percent * self.members.len() as u64
+    }
+}
+
+/// Parse the rule's [`REFILE_SAME_PERCENT`]. Absent asks for the same
+/// set; anything but a whole number from 1 to 100 is refused by name.
+pub(crate) fn refile_same_percent(args: &[(String, Arg)]) -> Result<Option<u64>, String> {
+    match arg(args, REFILE_SAME_PERCENT) {
+        None => Ok(None),
+        Some(Arg::Int(n)) if (1..=100).contains(n) => Ok(Some(n.unsigned_abs())),
+        Some(other) => Err(format!(
+            "`{REFILE_SAME_PERCENT}` must be a whole number from 1 to 100, got a {} ({other:?})",
+            other.kind()
+        )),
+    }
+}
+
 /// PURE: the closed alarm that answers for `held`: the one on `subject`
 /// closed last, when it closed less than `bound` from `now`, named this
-/// very set, and had not been read recovered. `rows` may hold open rows;
+/// set ([`Held::named_by`]), and had not been read recovered. `rows` may hold open rows;
 /// they are passed over. A closed row with no readable closing instant
 /// leaves the last one unknown, so nothing answers.
 ///
@@ -264,7 +356,7 @@ pub(crate) fn answered<'a>(
     rows: &'a [Value],
     key: &str,
     subject: &str,
-    held: &str,
+    held: &Held,
     now: DateTime<Utc>,
     bound: TimeDelta,
 ) -> Option<&'a Value> {
@@ -284,8 +376,7 @@ pub(crate) fn answered<'a>(
         }
     }
     let (at, row) = last?;
-    ((now - at).abs() < bound && said(row, HELD_SET) == Some(held) && !told_recovered(row))
-        .then_some(row)
+    ((now - at).abs() < bound && held.named_by(row) && !told_recovered(row)).then_some(row)
 }
 
 /// Has a closed alarm of this kind answered for `held` ([`answered`])?
@@ -297,7 +388,7 @@ pub(crate) async fn is_answered(
     jobs_base: &str,
     key: &str,
     subject: &str,
-    held: &str,
+    held: &Held,
     now: DateTime<Utc>,
     bound: Option<TimeDelta>,
     rule: &str,
@@ -315,7 +406,7 @@ pub(crate) async fn is_answered(
         Ok(rows) => answered(&rows, key, subject, held, now, bound)
             .inspect(|alarm| {
                 tracing::info!(rule, subject, alarm = %alarm["id"],
-                    "closed alarm named this same set inside its bound; not filed again");
+                    "closed alarm named this set, or enough of it, inside its bound; not filed again");
             })
             .is_some(),
         Err(error) => {
@@ -829,12 +920,52 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let day = TimeDelta::hours(24);
-        let ask = |rows: &[Value]| answered(rows, "alarm_key", "host-a", "s", now, day).is_some();
+        let ask = |rows: &[Value]| {
+            answered(rows, "alarm_key", "host-a", &Held::exactly("s"), now, day).is_some()
+        };
         let (old, new) = ("2026-11-17T16:00:00Z", "2026-11-17T17:00:00Z");
         assert!(ask(&[closed(new, "s"), closed(old, "other")]));
         assert!(!ask(&[closed(old, "s"), closed(new, "other")]));
         assert!(!ask(&[closed(new, "s"), closed("no instant", "s")]));
         assert!(!ask(&[]));
+    }
+
+    /// MOST OF A LONG SET IS THE SAME SET (backlog 62304379): c3ce7c16 was
+    /// filed 17 minutes after 97506cca closed, two pins of about 25 in and
+    /// two out. Three in four is what the row declares.
+    #[test]
+    fn a_closed_alarm_answers_for_a_set_it_mostly_named() {
+        let set =
+            |r: std::ops::Range<u32>| -> Vec<String> { r.map(|n| format!("pin-{n}")).collect() };
+        let named = |by: &Held, now: &Held| {
+            now.named_by(&json!({"metadata": {
+                HELD_SET: by.set, HELD_MEMBERS: by.recorded()}}))
+        };
+        let most = |r| Held::mostly(set(r), Some(75));
+        let closed = most(0..24);
+        assert!(named(&closed, &most(2..26)), "two in, two out");
+        assert!(named(&closed, &most(0..10)), "it only shrank");
+        assert!(named(&closed, &most(6..30)), "exactly three in four");
+        assert!(!named(&closed, &most(7..31)), "under three in four");
+        assert!(!named(&most(0..1), &most(1..2)), "one pin, and another");
+        assert!(!named(&most(0..1), &most(0..2)), "half of two");
+        // Without the arg, or against an alarm that recorded no members,
+        // only the very same set answers.
+        assert!(!named(&closed, &Held::mostly(set(2..26), None)));
+        assert!(named(&closed, &Held::mostly(set(0..24), None)));
+        assert!(!most(2..26).named_by(&json!({"metadata": {HELD_SET: closed.set}})));
+        // Nothing held is answered by nothing held, and by nothing else.
+        assert!(named(&most(0..0), &most(0..0)));
+        assert!(!named(&closed, &most(0..0)));
+        // A set past the bound records fewer than it holds.
+        assert_eq!(most(0..500).recorded().len(), MEMBERS_KEPT);
+
+        let args = |v: Arg| vec![(REFILE_SAME_PERCENT.to_string(), v)];
+        assert_eq!(refile_same_percent(&[]), Ok(None));
+        assert_eq!(refile_same_percent(&args(Arg::Int(75))), Ok(Some(75)));
+        for bad in [Arg::Int(0), Arg::Int(101), Arg::String("75".into())] {
+            assert!(refile_same_percent(&args(bad)).is_err());
+        }
     }
 
     #[test]
@@ -1154,7 +1285,7 @@ mod tests {
         assert_eq!(sent[1].1["priority"], 800);
         assert_eq!(
             sent[1].1["expected"],
-            json!({"priority": "scheduled", "metadata": {"priority_changes": [lowering]}})
+            json!({"priority": 100, "metadata": {"priority_changes": [lowering]}})
         );
 
         let quiet = super::super::listing_stub::serve(vec![]).await;

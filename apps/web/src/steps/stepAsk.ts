@@ -17,11 +17,12 @@
 // it unlocks ("Build the change"), read off the predicate that names
 // it. Add a value to the enum and a successor gated on it, and the
 // select, the button and the reason line all follow with no change
-// here. Pure so it is testable without a DOM; GenericSurface owns the
-// fetch and the form.
+// here. Testable without a DOM; a failed read keeps its reason, and
+// GenericSurface owns what it says about one.
 
 import type { StepField } from '../jobs/types';
 import { routeFor, type SpecStep } from '../jobs/fork';
+import { fetchNamed, type Remote } from '../data/remote';
 
 /// One value of an enum-shaped field and the step it opens, or null
 /// when no predicate in the graph reads that value (the Workflow's
@@ -51,6 +52,34 @@ export function askRoutes(
     route: steps && slug ? routeFor(steps, slug, field.name, value) : null,
   }));
 }
+
+/// The steps of the Workflow version the packet `jobId` is pinned to. A
+/// failure at either read, or an answer without the part it is asked for,
+/// is `failed`, never no steps: "not read" and "opens nothing" are drawn
+/// apart (backlog fdb90ae6).
+export async function readSpecSteps(jobId: string): Promise<Settled<ReadonlyArray<SpecStep>>> {
+  const path = await fetchNamed(`/api/jobs/${jobId}`, (url, raw) => {
+    const job = raw as { kind?: string; workflow_version?: number } | null;
+    if (!job?.kind) throw new Error(`${url}: the packet names no kind`);
+    const kind = encodeURIComponent(job.kind);
+    return typeof job.workflow_version === 'number'
+      ? `/api/workflows/${kind}/versions/${job.workflow_version}`
+      : `/api/workflows/${kind}`;
+  });
+  return path.kind === 'failed'
+    ? path
+    : fetchNamed(path.data, (url, raw) =>
+        listIn<SpecStep>(url, (raw as { steps?: unknown } | null)?.steps));
+}
+
+/// `raw` as the list a read answers, or a throw naming the read. An empty
+/// list is an answer; anything that is not a list is not (34b92512).
+export function listIn<T>(url: string, raw: unknown): ReadonlyArray<T> {
+  if (!Array.isArray(raw)) throw new Error(`${url}: the answer is not a list`);
+  return raw as T[];
+}
+
+type Settled<T> = Exclude<Remote<T>, { kind: 'loading' }>;
 
 /// Which spec step a materialised step is. `spec_slug` is on the wire
 /// and wins; older callers and fixtures without it fall back to the

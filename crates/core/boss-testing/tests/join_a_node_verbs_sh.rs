@@ -620,6 +620,50 @@ fn pod_scheduling_observation_names_a_newborn_pod_and_does_not_read_unknown() {
     assert_eq!(row["too_new"], json!([]), "{row}");
 }
 
+/// A pod can be placed, and a Job can end, while the sample is being read
+/// (backlog a95c79ec): the gate pod of request c19ca8c6 was placed five
+/// seconds in, read as a broken clock, and raised an urgent alarm. Up to
+/// the end of the reads is the sample's own window; past it is not.
+#[test]
+fn pod_scheduling_observation_takes_a_pod_placed_during_its_own_reads() {
+    let at = |path: &str, when: &str| {
+        let mut inventory = scheduling_inventory();
+        *inventory.pointer_mut(path).unwrap() = json!(when);
+        scheduling_read(&inventory, "1", "2026-11-23T12:00:05Z")
+    };
+    for (pod, listed) in [(1, "placed"), (0, "waiting")] {
+        let path = format!("/pods/items/{pod}/status/conditions/0/lastTransitionTime");
+        for when in ["2026-11-23T12:00:03Z", "2026-11-23T12:00:05Z"] {
+            let out = at(&path, when);
+            assert!(out.status.success(), "{listed} {when}: {}", text(&out));
+            let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(row[listed].as_array().unwrap().len(), 1, "{row}");
+            if listed == "waiting" {
+                assert_eq!(row["findings"], json!([]), "{row}");
+                assert_eq!(row["waiting"][0]["unscheduled_seconds"], 0, "{row}");
+            }
+        }
+        let out = at(&path, "2026-11-23T12:00:06Z");
+        assert_eq!(out.status.code(), Some(1), "{listed}: {}", text(&out));
+        // Before the pod was made, it is still a contradiction.
+        let out = at(&path, "2020-01-01T00:00:00Z");
+        assert_eq!(out.status.code(), Some(1), "{listed}: {}", text(&out));
+    }
+    // A Job that ends during the reads is history, and one that ended
+    // after them is a clock not to trust.
+    for (when, code) in [("2026-11-23T12:00:05Z", 0), ("2026-11-23T12:00:06Z", 1)] {
+        let mut inventory = scheduling_inventory();
+        inventory["jobs"]["items"][1]["status"] = json!({"conditions": [
+            {"type": "Complete", "status": "True", "lastTransitionTime": when}]});
+        let out = scheduling_read(&inventory, "1", "2026-11-23T12:00:05Z");
+        assert_eq!(out.status.code(), Some(code), "{when}: {}", text(&out));
+        if code == 0 {
+            let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(row["retained"].as_array().unwrap().len(), 1, "{row}");
+        }
+    }
+}
+
 /// Too new to judge is honest only while the pod is younger than every
 /// bound a wait is judged by: the builder's, and the caller's smallest,
 /// one minute. Past either, an unread pod could be an unread finding.

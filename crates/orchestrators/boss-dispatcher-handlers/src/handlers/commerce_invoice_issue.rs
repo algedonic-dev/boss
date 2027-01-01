@@ -56,14 +56,18 @@ impl Handler for CommerceInvoiceIssue {
         let step = StepEvent::from_payload(&ctx.event_payload)?;
         let account_id = step.subject_id.to_string();
 
+        // A BILL THAT CANNOT BE READ IS REFUSED ONCE (backlog b6593cf7). What
+        // follows is judged on the event and the rule alone, and both are the
+        // same on every redelivery, so asking eight times only puts off the
+        // word that this step has no invoice.
         let raw_lines = step
             .metadata
             .get("line_items")
-            .ok_or_else(|| HandlerError::Downstream("step metadata missing line_items".into()))?;
+            .ok_or_else(|| HandlerError::Permanent("step metadata missing line_items".into()))?;
         let lines: Vec<LineItemInput> = serde_json::from_value(raw_lines.clone())
-            .map_err(|e| HandlerError::Downstream(format!("decode line_items: {e}")))?;
+            .map_err(|e| HandlerError::Permanent(format!("decode line_items: {e}")))?;
         if lines.is_empty() {
-            return Err(HandlerError::Downstream(
+            return Err(HandlerError::Permanent(
                 "step metadata line_items is empty".into(),
             ));
         }
@@ -91,7 +95,7 @@ impl Handler for CommerceInvoiceIssue {
             _ => None,
         });
         if tax_rate_bps > 0 && tax_jurisdiction.is_none() {
-            return Err(HandlerError::Downstream(
+            return Err(HandlerError::Permanent(
                 "tax_rate_bps > 0 requires tax_jurisdiction".into(),
             ));
         }
@@ -113,7 +117,7 @@ impl Handler for CommerceInvoiceIssue {
             .unwrap_or_default();
 
         let issued_on = step.completed_on.ok_or_else(|| {
-            HandlerError::Downstream("step.done payload missing completed_on".into())
+            HandlerError::Permanent("step.done payload missing completed_on".into())
         })?;
         let due_on = issued_on + chrono::Duration::days(due_days);
         let invoice_id = format!("inv-step-{}", step.step_id);
@@ -247,8 +251,56 @@ fn batch_holds_the_invoice(body: &serde_json::Value, invoice_id: &str) -> Result
 mod tests {
     use super::{CommerceInvoiceIssue, batch_holds_the_invoice};
     use axum::{Router, http::StatusCode, routing::post};
+    use boss_dispatcher::rules::expr::Value;
     use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
     use serde_json::json;
+
+    /// A step or rule no retry can mend is refused for good, and named, with
+    /// nothing sent: the address here answers nobody.
+    #[tokio::test]
+    async fn a_bill_that_cannot_be_read_is_refused_once() {
+        let lines = |lines| json!({ "line_items": lines });
+        let line = lines(json!([{"amount_cents": 100}]));
+        let dated = json!("2026-09-30");
+        let tax = [("tax_rate_bps".to_string(), Value::Int(825))];
+        for (metadata, completed_on, args, names) in [
+            (json!({}), &dated, &tax[..0], "missing line_items"),
+            (lines(json!(null)), &dated, &tax[..0], "decode line_items"),
+            (
+                lines(json!("one line")),
+                &dated,
+                &tax[..0],
+                "decode line_items",
+            ),
+            (lines(json!([])), &dated, &tax[..0], "line_items is empty"),
+            (line.clone(), &json!(null), &tax[..0], "completed_on"),
+            (line, &dated, &tax[..], "tax_jurisdiction"),
+        ] {
+            let error = CommerceInvoiceIssue::new("http://127.0.0.1:1")
+                .invoke(
+                    args,
+                    &InvocationContext {
+                        rule_name: "issue-test-invoice".into(),
+                        triggering_event_id: "evt-1".into(),
+                        triggering_topic: "step.done.billing".into(),
+                        event_payload: json!({
+                            "job_id": "job-1",
+                            "step_id": "step-1",
+                            "kind": "billing",
+                            "subject_kind": "account",
+                            "subject_id": "acct-1",
+                            "completed_on": completed_on,
+                            "metadata": metadata,
+                        }),
+                        event_timestamp: None,
+                    },
+                )
+                .await
+                .expect_err("no invoice can be made of this");
+            assert!(error.is_permanent(), "{names}: {error}");
+            assert!(error.to_string().contains(names), "{names}: {error}");
+        }
+    }
 
     async fn issue_with_reply(status: StatusCode) -> HandlerError {
         let app = Router::new().route(

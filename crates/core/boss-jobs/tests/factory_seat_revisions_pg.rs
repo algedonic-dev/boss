@@ -8,6 +8,7 @@ use boss_jobs::events::FACTORY_SEAT_DRAFT_SAVED;
 use boss_jobs::factory_seats::{
     PgFactorySeatRevisions, RevisionReadError, SeatDraftError, SeatRevisionError,
 };
+use boss_jobs::{JobsRepository, PgJobs};
 use boss_testing::TestDb;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -283,6 +284,256 @@ fn stamp() -> EventStamp {
     EventStamp::new("jobs", author())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_draft_read_hashes_the_saved_document() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    let mut input = revision(1, "fixture-b");
+    input["seats"][0]["cli"] = json!({"codex": null});
+    input["seats"][0]["pull"] = json!({"manual": null});
+    let draft = store
+        .save_draft(&input.to_string(), &stamp())
+        .await
+        .unwrap();
+
+    assert_eq!(draft.document, revision(1, "fixture-b"));
+    let saved = store
+        .read_draft(NonZeroU64::MIN, &draft.digest)
+        .await
+        .unwrap();
+    assert_eq!(saved, draft);
+    assert_eq!(
+        store
+            .save_draft(&draft.document.to_string(), &stamp())
+            .await
+            .unwrap(),
+        draft
+    );
+    assert!(matches!(
+        store.read_draft(NonZeroU64::MIN, &"0".repeat(64)).await,
+        Err(SeatDraftError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .read_draft(NonZeroU64::new(2).unwrap(), &draft.digest)
+            .await,
+        Err(SeatDraftError::NotFound)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publication_holds_the_first_revision_and_changed_bindings() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    let first = revision(1, "fixture-b");
+    for field in [
+        "launch_namespace",
+        "authorized_controllers",
+        "credential_boundary",
+    ] {
+        let mut outside_schema = first.clone();
+        outside_schema["seats"][0][field] = json!("protected-fixture");
+        assert!(matches!(
+            store
+                .save_draft(&outside_schema.to_string(), &stamp())
+                .await,
+            Err(SeatDraftError::Invalid(_))
+        ));
+    }
+    assert!(draft_facts(&db.pool).await.is_empty());
+    let draft = store
+        .save_draft(&first.to_string(), &stamp())
+        .await
+        .unwrap();
+
+    let denied = store
+        .publish_draft(NonZeroU64::MIN, &draft.digest, None, &stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, SeatDraftError::ApprovalRequired { .. }));
+    assert!(
+        denied
+            .to_string()
+            .contains("platform owner's separate recorded approval")
+    );
+    assert!(
+        store
+            .read(NonZeroU64::MIN, &PgAgents::new(db.pool.clone()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    place_revision(&db.pool, 1, first).await.unwrap();
+    let mut rebound = revision(2, "fixture-b");
+    rebound["seats"][0]["agent"] = json!("agent-seat-fixture-b");
+    rebound["seats"][1]["agent"] = json!("agent-seat-fixture-a");
+    let draft = store
+        .save_draft(&rebound.to_string(), &stamp())
+        .await
+        .unwrap();
+    let denied = store
+        .publish_draft(NonZeroU64::new(2).unwrap(), &draft.digest, None, &stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, SeatDraftError::ApprovalRequired { .. }));
+    assert!(denied.to_string().contains("executor binding"));
+    assert_eq!(published_facts(&db.pool).await.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_checks_digest_and_version_then_records_one_revision_and_fact() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    place_revision(&db.pool, 1, revision(1, "fixture-b"))
+        .await
+        .unwrap();
+    let skipped = store
+        .save_draft(&revision(3, "fixture-b").to_string(), &stamp())
+        .await
+        .unwrap();
+    let n3 = NonZeroU64::new(3).unwrap();
+    assert!(matches!(
+        store
+            .publish_draft(n3, &skipped.digest, None, &stamp())
+            .await,
+        Err(SeatDraftError::OutOfSequence { newest: 1, .. })
+    ));
+    let mut updated = revision(2, "fixture-renamed");
+    updated["seats"].as_array_mut().unwrap().reverse();
+    let draft = store
+        .save_draft(&updated.to_string(), &stamp())
+        .await
+        .unwrap();
+    let n2 = NonZeroU64::new(2).unwrap();
+    assert!(matches!(
+        store
+            .publish_draft(n2, &skipped.digest, None, &stamp())
+            .await,
+        Err(SeatDraftError::NotFound)
+    ));
+    assert_eq!(published_facts(&db.pool).await.len(), 0);
+
+    let stamp = stamp();
+    let (a, b) = tokio::join!(
+        store.publish_draft(n2, &draft.digest, None, &stamp),
+        store.publish_draft(n2, &draft.digest, None, &stamp)
+    );
+    let (winner, loser) = if a.is_ok() { (a, b) } else { (b, a) };
+    assert_eq!(winner.unwrap(), draft);
+    assert!(matches!(
+        loser,
+        Err(SeatDraftError::OutOfSequence { newest: 2, .. })
+    ));
+    let recorded: Value =
+        sqlx::query_scalar("SELECT document FROM factory_seat_revisions WHERE revision = 2")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded, updated);
+    let facts = published_facts(&db.pool).await;
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0]["draft_event_id"], json!(draft.event_id));
+    assert_eq!(facts[0]["digest"], json!(draft.digest));
+    assert_eq!(facts[0]["document"], recorded);
+    assert_eq!(facts[0]["_actor"], json!(author()));
+}
+
+/// THE READ EVERY SEAT CONSUMER SHARES (design 1bd241ef; backlog 37e71bb1).
+/// The newest published revision is the active one, an older one is read by
+/// its number, and each carries the digest its draft was approved under. A
+/// draft is never answered here, and nothing published is said as that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_published_revision_is_read_newest_or_by_number() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let jobs = PgJobs::new(db.pool.clone());
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    let draft = store
+        .save_draft(&revision(1, "fixture-b").to_string(), &stamp())
+        .await
+        .unwrap();
+    for number in [None, Some(NonZeroU64::MIN)] {
+        let absent = jobs.read_published_factory_seats(number).await.unwrap_err();
+        assert!(
+            absent.to_string().contains("published"),
+            "a draft is not a published revision: {absent}"
+        );
+        assert!(matches!(absent, SeatDraftError::Unpublished), "{absent:?}");
+    }
+
+    place_revision(&db.pool, 1, draft.document.clone())
+        .await
+        .unwrap();
+    let second = store
+        .save_draft(&revision(2, "fixture-renamed").to_string(), &stamp())
+        .await
+        .unwrap();
+    let n2 = NonZeroU64::new(2).unwrap();
+    store
+        .publish_draft(n2, &second.digest, None, &stamp())
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs.read_published_factory_seats(None).await.unwrap(),
+        second
+    );
+    assert_eq!(
+        jobs.read_published_factory_seats(Some(n2)).await.unwrap(),
+        second
+    );
+    assert_eq!(
+        jobs.read_published_factory_seats(Some(NonZeroU64::MIN))
+            .await
+            .unwrap(),
+        draft
+    );
+    assert!(matches!(
+        jobs.read_published_factory_seats(NonZeroU64::new(3)).await,
+        Err(SeatDraftError::Unpublished)
+    ));
+}
+
+/// A newest revision that no longer validates refuses the read, naming why;
+/// it never answers with the revision before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_newest_revision_never_falls_back_to_an_older_one() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let jobs = PgJobs::new(db.pool.clone());
+    for (number, agent) in [(1, "agent-seat-fixture-a"), (2, "agent-seat-unregistered")] {
+        let mut document = revision(number, "fixture-b");
+        document["seats"][0]["agent"] = json!(agent);
+        place_revision(&db.pool, number, document).await.unwrap();
+    }
+    let refused = jobs.read_published_factory_seats(None).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("stored factory seat revision is invalid"),
+        "{refused}"
+    );
+    assert_eq!(
+        jobs.read_published_factory_seats(Some(NonZeroU64::MIN))
+            .await
+            .unwrap()
+            .revision,
+        1
+    );
+}
+
+async fn published_facts(pool: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM event_outbox WHERE kind = 'jobs.factory_seat.published'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 async fn draft_facts(pool: &PgPool) -> Vec<(Uuid, Value)> {
     sqlx::query_as("SELECT event_id, payload FROM event_outbox WHERE kind = $1 ORDER BY id")
         .bind(FACTORY_SEAT_DRAFT_SAVED)
@@ -385,6 +636,18 @@ async fn a_refused_draft_records_nothing() {
         Err(SeatDraftError::Invalid(
             SeatRevisionError::InvalidAgent { .. }
         ))
+    ));
+    // The table's CHECK compares numbers, so it would hold 4.0 as revision 4
+    // and no reader could then read the row (backlog 5bd89f11).
+    let fraction = revision(4, "fixture-b")
+        .to_string()
+        .replace("\"revision\":4", "\"revision\":4.0");
+    assert!(fraction.contains("\"revision\":4.0"));
+    assert!(matches!(
+        store.stage_draft(&fraction, &stamp()).await,
+        Err(SeatDraftError::Invalid(SeatRevisionError::InvalidDocument(
+            _
+        )))
     ));
     assert!(matches!(
         store
@@ -499,4 +762,327 @@ async fn a_concurrent_draft_answers_from_the_fact_that_won() {
         }
         assert_eq!(draft_facts(&db.pool).await.len(), 1);
     }
+}
+
+const APPROVE_TITLE: &str = "Approve the plan: publish-factory-seats on forge";
+
+fn request(verb: &str, args: Value) -> Value {
+    json!({
+        "plan": "publish a factory seat revision\n",
+        "verb": verb,
+        "host": "forge",
+        "args": args,
+        "rendered_plan_sha256": "0".repeat(64),
+        "decision": "approved",
+    })
+}
+
+/// An approval packet whose completed `approve` step holds `metadata`,
+/// stamped by `by` with `assurance` over the shape of `signed`.
+async fn approval_packet(
+    pool: &PgPool,
+    kind: &str,
+    metadata: &Value,
+    signed: &Value,
+    by: &str,
+    assurance: &str,
+) -> Uuid {
+    let job = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, subject_kind, subject_id, title, owner_id, status, priority, opened_on)
+         VALUES ($1, $2, 'custom', 'factory-seats', 'Publish factory seats', 'emp-david', 'open', 'standard', CURRENT_DATE)",
+    )
+    .bind(job)
+    .bind(kind)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO steps (id, job_id, kind, title, status, spec_slug, assurance_required,
+                            sign_offs_required, sign_offs, metadata)
+         VALUES ($1, $2, 'sign-off', $3, 'completed', 'approve', 'presence',
+                 '[\"platform-admin\"]'::jsonb, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(job)
+    .bind(APPROVE_TITLE)
+    .bind(json!([{
+        "authority_id": by,
+        "role": "platform-admin",
+        "stamped_at": "2026-12-25T12:00:00Z",
+        "shape_hash": boss_core::job::step_shape_hash(APPROVE_TITLE, signed),
+        "assurance": assurance,
+        "presence_nonce": "nonce-1",
+    }]))
+    .bind(metadata)
+    .execute(pool)
+    .await
+    .unwrap();
+    job
+}
+
+async fn owner_approval(pool: &PgPool, revision: &str, digest: &str) -> Uuid {
+    let plan = request("publish-factory-seats", json!([revision, digest]));
+    approval_packet(pool, "ops-request", &plan, &plan, "emp-david", "presence").await
+}
+
+async fn recorded_revisions(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM factory_seat_revisions")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// 1bd241ef Q1: the owner's passkey approval of this exact draft publishes
+/// the first revision and a changed executor binding, and the fact names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owners_approval_publishes_the_first_revision_and_a_changed_binding() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    let mut rebound = revision(2, "fixture-b");
+    rebound["seats"][0]["agent"] = json!("agent-seat-fixture-b");
+    rebound["seats"][1]["agent"] = json!("agent-seat-fixture-a");
+    for (number, document) in [(1, revision(1, "fixture-b")), (2, rebound)] {
+        let draft = store
+            .save_draft(&document.to_string(), &stamp())
+            .await
+            .unwrap();
+        let number = NonZeroU64::new(number).unwrap();
+        let approval = owner_approval(&db.pool, &number.to_string(), &draft.digest).await;
+        let published = store
+            .publish_draft(number, &draft.digest, Some(approval), &stamp())
+            .await
+            .unwrap();
+        assert_eq!(published, draft);
+        let facts = published_facts(&db.pool).await;
+        let fact = facts
+            .iter()
+            .find(|fact| fact["digest"] == json!(draft.digest))
+            .unwrap();
+        assert_eq!(
+            fact["approval"],
+            json!({"packet": approval, "approved_by": ["emp-david"]})
+        );
+        assert_eq!(fact["_actor"], json!(author()));
+        // The same approval cannot publish a second time.
+        assert!(matches!(
+            store
+                .publish_draft(number, &draft.digest, Some(approval), &stamp())
+                .await,
+            Err(SeatDraftError::OutOfSequence { .. })
+        ));
+    }
+    assert_eq!(recorded_revisions(&db.pool).await, 2);
+    assert_eq!(published_facts(&db.pool).await.len(), 2);
+}
+
+/// Every packet that is not the owner's passkey over this revision and
+/// digest publishes nothing, and the refusal says which check failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_packet_approves_a_factory_seat_publication() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    let draft = store
+        .save_draft(&revision(1, "fixture-b").to_string(), &stamp())
+        .await
+        .unwrap();
+    let verb = "publish-factory-seats";
+    let good = request(verb, json!(["1", draft.digest]));
+    let mut rejected = good.clone();
+    rejected["decision"] = json!("rejected");
+    let other_verb = request("release-held-parent-routing", json!(["1", draft.digest]));
+    let other_revision = request(verb, json!(["2", draft.digest]));
+    let other_digest = request(verb, json!(["1", "0".repeat(64)]));
+    let numeric = request(verb, json!([1, draft.digest]));
+    let extra = request(verb, json!(["1", draft.digest, "more"]));
+    let (ops, owner, passkey) = ("ops-request", "emp-david", "presence");
+    for (kind, metadata, signed, by, assurance, want) in [
+        (
+            "backlog-item",
+            &good,
+            &good,
+            owner,
+            passkey,
+            "not a ops-request",
+        ),
+        (ops, &rejected, &rejected, owner, passkey, "rejected"),
+        (
+            ops,
+            &other_verb,
+            &other_verb,
+            owner,
+            passkey,
+            "requests verb",
+        ),
+        (
+            ops,
+            &other_revision,
+            &other_revision,
+            owner,
+            passkey,
+            "args",
+        ),
+        (ops, &other_digest, &other_digest, owner, passkey, "args"),
+        (ops, &numeric, &numeric, owner, passkey, "args"),
+        (ops, &extra, &extra, owner, passkey, "args"),
+        // The request was edited onto this draft after another was signed.
+        (
+            ops,
+            &good,
+            &other_digest,
+            owner,
+            passkey,
+            "not what was signed",
+        ),
+        (ops, &good, &good, owner, "session", "no passkey signed it"),
+        (
+            ops,
+            &good,
+            &good,
+            "agent-claude",
+            passkey,
+            "not among the approvers",
+        ),
+    ] {
+        let packet = approval_packet(&db.pool, kind, metadata, signed, by, assurance).await;
+        let refused = store
+            .publish_draft(NonZeroU64::MIN, &draft.digest, Some(packet), &stamp())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, SeatDraftError::NotApproved { packet: named, .. } if *named == packet),
+            "{want}: {refused}"
+        );
+        assert!(refused.to_string().contains(want), "{want}: {refused}");
+    }
+    let absent = store
+        .publish_draft(
+            NonZeroU64::MIN,
+            &draft.digest,
+            Some(Uuid::new_v4()),
+            &stamp(),
+        )
+        .await
+        .unwrap_err();
+    assert!(absent.to_string().contains("not on the record"), "{absent}");
+    assert_eq!(recorded_revisions(&db.pool).await, 0);
+    assert!(published_facts(&db.pool).await.is_empty());
+}
+
+/// A named approval is judged even where none is required, so the fact
+/// never credits a packet that approved something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_approval_is_judged_even_when_none_is_required() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    place_revision(&db.pool, 1, revision(1, "fixture-b"))
+        .await
+        .unwrap();
+    let draft = store
+        .save_draft(&revision(2, "fixture-renamed").to_string(), &stamp())
+        .await
+        .unwrap();
+    let n2 = NonZeroU64::new(2).unwrap();
+    let wrong = owner_approval(&db.pool, "1", &draft.digest).await;
+    assert!(matches!(
+        store
+            .publish_draft(n2, &draft.digest, Some(wrong), &stamp())
+            .await,
+        Err(SeatDraftError::NotApproved { .. })
+    ));
+    store
+        .publish_draft(n2, &draft.digest, None, &stamp())
+        .await
+        .unwrap();
+    assert!(published_facts(&db.pool).await[0].get("approval").is_none());
+}
+
+/// The owner approves a document, not the registry it is read against: an
+/// approved draft whose executor is no longer registered publishes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_draft_is_still_validated_against_the_registered_executors() {
+    let db = TestDb::new().await;
+    register_agents(&db.pool).await;
+    let store = PgFactorySeatRevisions::new(db.pool.clone());
+    let draft = store
+        .save_draft(&revision(1, "fixture-b").to_string(), &stamp())
+        .await
+        .unwrap();
+    let approval = owner_approval(&db.pool, "1", &draft.digest).await;
+    sqlx::query("UPDATE agents SET id = 'agent-seat-fixture-c' WHERE id = 'agent-seat-fixture-b'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .publish_draft(NonZeroU64::MIN, &draft.digest, Some(approval), &stamp())
+            .await,
+        Err(SeatDraftError::Invalid(_))
+    ));
+    assert_eq!(recorded_revisions(&db.pool).await, 0);
+}
+
+/// A cancellation in flight is waited for. Committed, it withdraws the
+/// approval and nothing is published; rolled back, the publication lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancellation_that_commits_first_withdraws_the_approval() {
+    for commit in [true, false] {
+        let db = TestDb::new().await;
+        register_agents(&db.pool).await;
+        let store = PgFactorySeatRevisions::new(db.pool.clone());
+        let draft = store
+            .save_draft(&revision(1, "fixture-b").to_string(), &stamp())
+            .await
+            .unwrap();
+        let approval = owner_approval(&db.pool, "1", &draft.digest).await;
+        let mut cancellation = db.pool.begin().await.unwrap();
+        sqlx::query("UPDATE jobs SET status = 'cancelled' WHERE id = $1")
+            .bind(approval)
+            .execute(&mut *cancellation)
+            .await
+            .unwrap();
+        let digest = draft.digest.clone();
+        let publish = tokio::spawn(async move {
+            store
+                .publish_draft(NonZeroU64::MIN, &digest, Some(approval), &stamp())
+                .await
+        });
+        until_a_lock_waits(&db.pool, &publish).await;
+        if commit {
+            cancellation.commit().await.unwrap();
+            let refused = publish.await.unwrap().unwrap_err();
+            assert!(
+                matches!(refused, SeatDraftError::NotApproved { .. }),
+                "{refused}"
+            );
+            assert_eq!(recorded_revisions(&db.pool).await, 0);
+            assert!(published_facts(&db.pool).await.is_empty());
+        } else {
+            cancellation.rollback().await.unwrap();
+            assert_eq!(publish.await.unwrap().unwrap(), draft);
+            assert_eq!(recorded_revisions(&db.pool).await, 1);
+        }
+    }
+}
+
+/// Read from the server that a session waits on a lock, never from a sleep.
+async fn until_a_lock_waits<T>(pool: &PgPool, writer: &tokio::task::JoinHandle<T>) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        assert!(!writer.is_finished(), "the publication did not wait");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no session waited on the pending cancellation");
 }

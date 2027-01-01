@@ -11,10 +11,26 @@ pub(super) async fn claim_on(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let row = read_on(http, packet).await?;
-    if let Some(why) = launch_target_refusal(packet, &row) {
+    claim_row_on(http, packet, namespace, &row, verdict_receipt, now, &[]).await
+}
+
+/// [`claim_on`] for a caller that judged the packet itself, as it read in
+/// `row`: the claim lands only while every key of that reading still
+/// stands, and while each of the `absent` keys is still not there (a key
+/// that appears is not a change to any that was read).
+pub(super) async fn claim_row_on(
+    http: &Doors<'_>,
+    packet: &str,
+    namespace: &str,
+    row: &Value,
+    verdict_receipt: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+    absent: &[&str],
+) -> Result<()> {
+    if let Some(why) = launch_target_refusal(packet, row) {
         bail!(why);
     }
-    require_protocol(http, &row).await?;
+    require_protocol(http, row).await?;
     let md = row
         .get("metadata")
         .context("negative claim target lacks metadata")?;
@@ -75,7 +91,16 @@ pub(super) async fn claim_on(
     let claim = json!({"contract_version":1,"id":id,"packet":packet,"actor":actor,
         "namespace":namespace,"observed_at":now,"verdict_receipt":verdict_receipt,
         "native_census":{"file_id":census.artifact.file_id,"sha256":census.artifact.sha256,"size_bytes":census.artifact.size_bytes}});
-    let command = negative_command(md, id, &claim)?;
+    let mut command = negative_command(md, id, &claim)?;
+    for key in absent {
+        command.expected.insert(
+            (*key).into(),
+            Expected {
+                present: false,
+                value: Value::Null,
+            },
+        );
+    }
     let receipt = apply_on(http, packet, &command).await?;
     if receipt.actor != actor
         || receipt.event_id.is_nil()

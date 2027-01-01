@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
+use boss_jobs::block::{WAITING_ON, WAITING_UNTIL, deferred, hurried};
 use boss_jobs::car::{ALSO_ANSWERS, BACKLOG_ITEM, BUILD_INTENT, PARTIAL_ITEM};
 use chrono::{DateTime, Days, Utc};
 use serde::Serialize;
@@ -15,7 +16,7 @@ const PAGE: u32 = 100;
 const MAX_ROWS: usize = 5_000;
 const MAX_CARS: usize = 1_000;
 const LAST_SWEEP: &str = "aged_triage.at";
-const ITEM_PATHS: [&str; 3] = ["area", "waiting_on", LAST_SWEEP];
+const ITEM_PATHS: [&str; 4] = ["area", WAITING_ON, WAITING_UNTIL, LAST_SWEEP];
 
 #[derive(Debug, Serialize)]
 struct Batch {
@@ -60,6 +61,13 @@ fn required_string<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
     row[key].as_str().with_context(|| format!("missing {key}"))
 }
 
+/// A deferral the pulls would honor. A priority nobody can read hurries
+/// nothing, so the deferral stands.
+fn is_deferred(row: &Value) -> bool {
+    let hurried = boss_core::priority::on_wire(&row["priority"]).is_some_and(hurried);
+    deferred("backlog-item", hurried, &row["picked"]).is_some()
+}
+
 fn candidate(
     row: &Value,
     id: &str,
@@ -78,7 +86,11 @@ fn candidate(
     }
     // The ready step's holder covers nominations as well as claims.
     // A held car can also carry an item whose own step still says READY.
-    if metadata.get("waiting_on").is_some_and(|v| !v.is_null())
+    // A block that ended leaves its edge as an empty string.
+    if metadata
+        .get(WAITING_ON)
+        .is_some_and(|on| !on.is_null() && on.as_str().is_none_or(|on| !on.trim().is_empty()))
+        || is_deferred(row)
         || carried.iter().any(|reference| id.starts_with(reference))
     {
         return Ok(None);
@@ -312,7 +324,7 @@ mod tests {
     fn page(offset: usize, total: usize, data: Vec<Value>) -> Option<Value> {
         Some(json!({
             "offset": offset, "total": total, "data": data,
-            "pick": ["area", "waiting_on", "aged_triage.at"],
+            "pick": ["area", "waiting_on", "waiting_until", "aged_triage.at"],
         }))
     }
 
@@ -343,7 +355,7 @@ mod tests {
                 std::future::ready(Ok(match offset {
                     0 => page(
                         0,
-                        8,
+                        9,
                         vec![
                             row(1, "triage", "ready", Value::Null, Value::Null),
                             row(2, "build", "active", json!("agent-other"), Value::Null),
@@ -360,13 +372,25 @@ mod tests {
                     4 => {
                         let mut waiting = row(5, "build", "ready", Value::Null, Value::Null);
                         waiting["picked"]["waiting_on"] = json!("a-dependency");
+                        let mut later = row(9, "build", "ready", Value::Null, Value::Null);
+                        later["picked"]["waiting_until"] = json!({
+                            "until": "2027-01-05", "why": "a week of readings",
+                            "decided_by": "a", "by": "a", "at": "2026-11-01T00:00:00Z",
+                        });
                         page(
                             4,
-                            8,
+                            9,
                             vec![
                                 waiting,
+                                later,
                                 row(8, "build", "ready", Value::Null, Value::Null),
-                                row(6, "draft-design", "ready", Value::Null, Value::Null),
+                                {
+                                    // Its block ended, which leaves the edge empty.
+                                    let mut row =
+                                        row(6, "draft-design", "ready", Value::Null, Value::Null);
+                                    row["picked"]["waiting_on"] = json!("");
+                                    row
+                                },
                                 row(
                                     7,
                                     "build",
@@ -383,8 +407,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(batch.examined, 8);
-        assert_eq!(batch.visible_area_total, 8);
+        assert_eq!(batch.examined, 9);
+        assert_eq!(batch.visible_area_total, 9);
         assert!(batch.visible_area_exhausted);
         assert_eq!(
             batch

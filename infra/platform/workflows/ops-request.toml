@@ -446,10 +446,50 @@ title_template = "Failed — the verb ran and exited nonzero"
 metadata_defaults = { outcome_kind = "failed" }
 terminal = { outcome = "failed" }
 
+# A CLAIMED REQUEST WHOSE ANSWER IS LOST IS SETTLED BY A PERSON (backlog
+# 2956a189). The runner never runs a passkey-approved verb twice, so one it
+# claimed and never answered (its host went down in between) stays `active`
+# for good: ops-runner.sh, "CLAIMED, THEN SILENCE", writes
+# `execute_outcome_unknown` on the request and leaves it, "a person's act".
+# Until this step no door was that act, and ops-request 1c4b830e (a node
+# shutdown, 2026-12-27) stood open with nobody asked.
+#
+# WHAT IT SETTLES IS THE RECORD, NEVER THE OUTCOME. Completing it closes the
+# request on `indeterminate` below, whatever the decision says: nobody saw
+# how the verb ended, so nobody may write that it passed, failed or did not
+# run. The close skips the `active` execute like every other open step, so
+# nothing is written in the runner's name. Nothing is run again.
+#
+# THE PASSKEY SIGNS WHAT IT SETTLES. The runner copies the approved verb,
+# host and arguments, and the pass that claimed them, onto this step before
+# it writes the mark, and only its credential may. Anyone with Update on the
+# request can write the mark itself; without the runner's four keys the step
+# it readies cannot be completed. An answer that arrives first completes
+# `execute`, and the request closes on what the answer says.
+[[workflow.step]]
+title = "settle"
+kind = "sign-off"
+# An absent key is not null to this language, so `!= null` would ask about
+# every request; the mark's own `state` is read instead.
+ready_when = 'steps.filed.done AND job.metadata.execute_outcome_unknown.state > ""'
+assurance_required = "presence"
+sign_offs_required = ["platform-admin"]
+title_template = "Settle a lost answer: {metadata.verb} on {metadata.host}"
+authority_role = "platform-admin"
+metadata_defaults = { human_only = true, human_presentation = { ask = "Close a request whose answer was lost", why_person = "Its command was approved with a passkey and may have run. No program saw how it ended, so only a person can close it.", action = "Read what the host was asked to do, check whether it happened, write what you found, and sign", after = "The request closes as: the record does not say how it ended. Nothing is run again.", evidence = "current-step" }, procedure = "THE COMMAND MAY HAVE RUN. The request was approved, the host took it, and no answer came back. Look at the thing it was meant to change, and at the host's journal for the pass named in `claimed_by` here.\n\nWrite what you found in the comment. Either decision closes the request the same way, because neither can say how the command ended.\n\nIf the change is still wanted and did not happen, file a new request and approve its fresh plan. This one is never run again." }
+fields = [
+    { name = "verb", field_type = "string", required = true, writer = "runner:ops" },
+    { name = "host", field_type = "string", required = true, writer = "runner:ops" },
+    { name = "args", field_type = "array", required = true, writer = "runner:ops" },
+    { name = "claimed_by", field_type = "string", required = true, writer = "runner:ops" },
+    { name = "decision", field_type = "pending|approved|rejected|changes-requested", required = false, writer = "signer" },
+    { name = "comment", field_type = "string", required = true, writer = "signer" },
+]
+
 [[workflow.step]]
 title = "indeterminate"
 kind = "outcome"
-ready_when = "steps.execute.done AND ((steps.execute.metadata.disposition = \"answered\" AND (steps.execute.metadata.exit_code = null OR NOT (steps.execute.metadata.exit_code > \"\"))) OR (steps.execute.metadata.disposition = \"refused\" AND steps.execute.metadata.exit_code != null AND steps.execute.metadata.exit_code > \"\"))"
+ready_when = "steps.settle.done OR (steps.execute.done AND ((steps.execute.metadata.disposition = \"answered\" AND (steps.execute.metadata.exit_code = null OR NOT (steps.execute.metadata.exit_code > \"\"))) OR (steps.execute.metadata.disposition = \"refused\" AND steps.execute.metadata.exit_code != null AND steps.execute.metadata.exit_code > \"\")))"
 title_template = "Indeterminate — the record does not say how the verb ended"
 metadata_defaults = { outcome_kind = "failed" }
 terminal = { outcome = "indeterminate" }

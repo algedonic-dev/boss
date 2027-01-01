@@ -11,14 +11,13 @@
 //! gate (median 27.7-57.3 min by concurrency) plus a re-gate, because
 //! `--lint` ran fmt, the build-free lints and clippy and nothing else.
 //!
-//! THE SET IS THE ONE THE GATE ALREADY OWES. Those pins are tree-wide:
-//! each declares itself with a `//! tree-wide pin` header (or a
-//! `// tree-wide pin` line above one test under `src/`), and
-//! `tree_wide_pins` in infra/gate.sh derives every scoped gate's set
-//! from those declarations. `--lint` runs the same set through the same
-//! `run_tree_wide_pins`, so the pre-flight cannot disagree with the
-//! check it predicts and no list of pins lives in gate.sh (CLAUDE.md
-//! §9a). A synthetic tree drives the real script here with a `cargo`
+//! ONLY THE PINS THAT CATCH BUILDERS (backlog 46e496d6, 2026-12-29). By
+//! then 111 pins were declared, and building and running them all took a
+//! median 885 s of a 25 min pre-flight, before a gate that runs every one
+//! again. So `--lint` runs the ones that say `//! pre-flight pin` beside
+//! their `//! tree-wide pin` line and leaves the rest to the gate, saying
+//! how many. Both lines are read out of the pins' own headers, so no list
+//! of pins lives in gate.sh (CLAUDE.md §9a). A synthetic tree drives the real script here with a `cargo`
 //! that records what it was asked.
 //!
 //! DATABASE-FREE, AND HELD SO. `--lint` runs where there is no test
@@ -40,8 +39,8 @@
 //! gate runs it whatever its scope (`tree_wide_pins` in infra/gate.sh).
 
 use boss_testing::{
-    CRATE_PIN_FILE_PATTERN, CRATE_PIN_TEST_PATTERN, TREE_WIDE_FILE_PATTERN, TREE_WIDE_TEST_PATTERN,
-    repo_root, tree_wide_pattern,
+    CRATE_PIN_FILE_PATTERN, CRATE_PIN_TEST_PATTERN, PREFLIGHT_PIN_FILE_PATTERN,
+    TREE_WIDE_FILE_PATTERN, TREE_WIDE_TEST_PATTERN, repo_root, tree_wide_pattern,
 };
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::path::{Path, PathBuf};
@@ -55,6 +54,14 @@ const LINT: &str = "infra/lint/workspace-declares-what-it-runs.sh";
 /// beside it that `--lint` must leave alone.
 const PIN: &str = "crates/core/boss-testing/tests/a_declared_pin.rs";
 const PLAIN: &str = "crates/core/boss-testing/tests/a_plain_test.rs";
+
+/// A pin both the gate and `--lint` run, and one only the gate runs.
+fn preflight_body() -> &'static str {
+    "//! tree-wide pin — it scans a tree\n//!\n//! pre-flight pin — it catches builders\n#[test]\nfn t() {}\n"
+}
+fn gate_only_body() -> &'static str {
+    "//! tree-wide pin — it scans a tree\n#[test]\nfn t() {}\n"
+}
 
 /// A `cargo` body that answers a `--no-run` build the way cargo's JSON
 /// does: one test executable for every package and every target
@@ -119,10 +126,7 @@ impl Tree {
         boss_testing::write_file(&tree.join(LINT), "#!/usr/bin/env bash\nexit 0\n");
         boss_testing::create_dir(&tree.join("crates/core/boss-testing/tests"));
         for pin in pins {
-            boss_testing::write_file(
-                &tree.join(pin),
-                "//! tree-wide pin — it scans a tree\n#[test]\nfn t() {}\n",
-            );
+            boss_testing::write_file(&tree.join(pin), preflight_body());
         }
         boss_testing::write_file(&tree.join(PLAIN), "#[test]\nfn t() {}\n");
         boss_testing::write_file(&tree.join(".gitignore"), "scratch/\n");
@@ -183,6 +187,10 @@ impl Tree {
     }
 
     fn run(&self, mode: &str) -> Output {
+        self.run_with(mode, &[])
+    }
+
+    fn run_with(&self, mode: &str, env: &[(&str, &str)]) -> Output {
         let path = std::env::var("PATH").unwrap_or_default();
         Command::new("bash")
             .arg(self.tree.join("infra/gate.sh"))
@@ -198,6 +206,7 @@ impl Tree {
             // fixed here rather than inherited from whoever runs this.
             .env("CARGO_BUILD_JOBS", "2")
             .env("GIT_CEILING_DIRECTORIES", "")
+            .envs(env.iter().copied())
             .output()
             .unwrap_or_else(|e| panic!("run gate.sh {mode} in {}: {e}", self.tree.display()))
     }
@@ -407,10 +416,88 @@ fn grouped_readers_refuse_failed_empty_or_missing_native_inventory() {
     );
 }
 
-/// THE DEFECT. `--lint` runs the declared pin, by the gate's own
-/// invocation, and only the declared one.
+/// A PIN THAT DOES NOT SAY `pre-flight pin` IS THE GATE'S (backlog
+/// 46e496d6): `--lint` neither builds nor runs it, in tests/ or in src/,
+/// and says how many it left. Alone, it costs no build at all.
 #[test]
-fn lint_runs_every_declared_tree_wide_pin() {
+fn a_tree_wide_pin_left_to_the_gate_is_counted_and_not_built() {
+    const LEFT: &str = "crates/core/boss-testing/tests/a_gate_only_pin.rs";
+    for (tag, pins, ran, left) in [
+        (
+            "beside",
+            &[PIN][..],
+            "boss-testing--test--a_declared_pin \n",
+            "1 pre-flight pin(s); the other 2",
+        ),
+        ("alone", &[][..], "", "0 pre-flight pin(s); the other 2"),
+    ] {
+        let tree = Tree::with(&format!("left-{tag}"), pins, LISTING);
+        boss_testing::write_file(&tree.tree.join(LEFT), gate_only_body());
+        let other = tree.tree.join("crates/core/other");
+        boss_testing::create_dir(&other.join("src"));
+        boss_testing::write_file(&other.join("Cargo.toml"), "[package]\nname = \"other\"\n");
+        boss_testing::write_file(
+            &other.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    // tree-wide pin — it reads a tree\n    #[test]\n    \
+             fn reads_a_tree() {}\n}\n",
+        );
+        commit_all(&tree.tree, "two pins the gate keeps");
+        let out = tree.run("--lint");
+        let (t, log) = (text(&out), tree.cargo_log());
+        assert_eq!(out.status.code(), Some(0), "{tag}:\n{t}");
+        assert_eq!(
+            tree.runs_log(),
+            ran,
+            "{tag}: only the marked pin runs:\n{t}"
+        );
+        assert!(
+            !log.contains("a_gate_only_pin") && !log.contains("-p other"),
+            "{tag}: a pin left to the gate is not built; cargo was asked:\n{log}"
+        );
+        assert_eq!(log.contains("--no-run"), !pins.is_empty(), "{tag}:\n{log}");
+        assert!(
+            t.contains(left) && t.contains("did NOT run and are the gate's"),
+            "{tag}: the pre-flight says what it left to the gate:\n{t}"
+        );
+    }
+}
+
+/// THE MARKER NEEDS THE OTHER ONE. A pre-flight pin the gate does not run
+/// would be a check with no gate behind it, and `--lint` skips it, so the
+/// real tree may hold none. The scan must also find some.
+#[test]
+fn every_preflight_pin_is_a_tree_wide_pin() {
+    let (wide, pre) = (
+        gate_marker(TREE_WIDE_FILE_PATTERN),
+        gate_marker(PREFLIGHT_PIN_FILE_PATTERN),
+    );
+    let mut found = 0;
+    for tier in read_dirs(&repo_root().join("crates")) {
+        for krate in read_dirs(&tier) {
+            for f in rs_files(&krate.join("tests"), false) {
+                let body = read(&f);
+                if body.lines().any(|l| pre.is_match(l)) {
+                    found += 1;
+                    assert!(
+                        body.lines().any(|l| wide.is_match(l)),
+                        "{} says `pre-flight pin` and not `tree-wide pin`, so neither the gate \
+                         nor `--lint` runs it as a pin",
+                        f.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        found > 0,
+        "no pre-flight pin was found, so nothing was checked"
+    );
+}
+
+/// THE DEFECT. `--lint` runs the declared pre-flight pin and no test that
+/// declares nothing.
+#[test]
+fn lint_runs_every_declared_preflight_pin() {
     let tree = Tree::new("runs", false);
     let out = tree.run("--lint");
     let log = tree.cargo_log();
@@ -434,10 +521,193 @@ fn lint_runs_every_declared_tree_wide_pin() {
     );
 }
 
+/// A MODEL-ONLY GATE BUILDS THE PINS IT RUNS (review ab9314ca F1). `--auto`
+/// on a change of nothing but the agent CLIs' models skips the crates and
+/// builds its reader tests once, then runs every tree-wide pin out of that
+/// build. So the build holds every pin: the ones `--lint` leaves to the
+/// gate, and the ones in a crate no reader lives in.
+#[test]
+fn a_model_only_gate_builds_every_pin_it_runs() {
+    let tree = Tree::with("model-only-gate", &[PIN], LISTING);
+    let put = |rel: &str, body: &str| {
+        let path = tree.tree.join(rel);
+        boss_testing::create_dir(path.parent().expect("a file has a parent"));
+        boss_testing::write_file(&path, body);
+    };
+    // The scope self-test judges the real workspace's crates and has its
+    // own test; this tree has none, so its one call is left out here.
+    let gate = read(&tree.tree.join("infra/gate.sh"));
+    let call = "\n    scope_self_test\n    cli_changes=";
+    assert_eq!(gate.matches(call).count(), 1, "--auto's self-test call");
+    put("infra/gate.sh", &gate.replace(call, "\n    cli_changes="));
+    let selector = "infra/gate-runner/agent-cli-model-change.py";
+    put(selector, &read(&repo_root().join(selector)));
+    put(
+        "crates/core/other/tests/a_gate_only_pin.rs",
+        gate_only_body(),
+    );
+    let config = |name: &str| format!("infra/dev/cli/{name}");
+    let names = ["codex-config.toml", "gemini-settings.json", "agents.json"].map(config);
+    for (reader, path) in [
+        "the_cli_agents_are_registrable_and_priced",
+        "dev_session_sh",
+        "the_cli_sessions_reach_their_doors",
+    ]
+    .iter()
+    .zip(&names)
+    {
+        put(
+            &format!("crates/core/boss-testing/tests/{reader}.rs"),
+            &format!("#[test]\nfn t() {{\n    let _ = \"{path}\";\n}}\n"),
+        );
+    }
+    let models = |model: &str| {
+        put(&names[0], &format!("model = \"{model}\"\n"));
+        put(&names[1], "{\"model\": {\"name\": \"g\"}}\n");
+        put(
+            &names[2],
+            &format!(
+                "[{{\"id\": \"agent-codex\", \"default_model\": \"{model}\"}}, \
+                 {{\"id\": \"agent-gemini\", \"default_model\": \"g\"}}]\n"
+            ),
+        );
+    };
+    models("before");
+    commit_all(&tree.tree, "main holds the agent CLI models");
+    run_git(&tree.tree, &["checkout", "-q", "-b", "car"]);
+    models("after");
+    commit_all(&tree.tree, "the car moves one model");
+
+    let out = tree.run("--auto");
+    let (t, log, ran) = (text(&out), tree.cargo_log(), tree.runs_log());
+    let receipt = std::fs::read_to_string(tree.dir.join("receipt.json"))
+        .unwrap_or_else(|e| panic!("the gate wrote no receipt ({e}):\n{t}"));
+    let receipt: serde_json::Value = serde_json::from_str(&receipt).expect("a JSON receipt");
+    assert_eq!(receipt["agent_cli_models_only"], true, "{t}");
+    for pin in [
+        "boss-testing--test--a_declared_pin",
+        "other--test--a_gate_only_pin",
+        "boss-testing--test--dev_session_sh",
+    ] {
+        assert_eq!(
+            ran.lines().filter(|run| run.starts_with(pin)).count(),
+            1,
+            "{pin} runs once; ran:\n{ran}\ncargo was asked:\n{log}\n{t}"
+        );
+    }
+    let builds = log.lines().filter(|line| line.contains("--no-run"));
+    assert_eq!(builds.count(), 1, "out of one build; asked:\n{log}\n{t}");
+    // The fixture has no web tree, so the gate ends red on that alone.
+    let failed = receipt["fails"].to_string();
+    for check in ["pin build", "reader tests", "tree-wide pins"] {
+        assert!(!failed.contains(check), "{check} is green: {failed}\n{t}");
+    }
+}
+
 /// The one Cargo build of the tree-wide pins, as `cargo.log` records
 /// it: `{sels}` is where the package and target selectors go.
 const ONE_BUILD: &str = "test -p boss-testing {sels} --all-features --no-fail-fast --no-run \
      --message-format json-render-diagnostics";
+
+/// THE ONE BUILD FITS ITS CONTAINER (backlog 99711220). Its test binaries
+/// take up to 6.4 GiB of compiler each, so at the worker's 4 jobs three of
+/// them together ended a 16 GiB worker, four times by 2026-12-26. The
+/// build is told a width its memory holds, and what runs after it keeps
+/// the width it had.
+#[test]
+fn the_pin_build_is_no_wider_than_its_memory_holds() {
+    let body = format!(
+        "echo \"jobs=${{CARGO_BUILD_JOBS:-unset}} $1\" >> \"${{0%/bin/cargo}}/jobs.log\"\n{LISTING}"
+    );
+    for (limit, width) in [("17179869184", "2"), ("max", "4")] {
+        let tree = Tree::with(&format!("memory-{width}"), &[PIN], &body);
+        tree.pin_exe("echo \"ran at ${CARGO_BUILD_JOBS:-unset}\" >> \"${0%/exe/*}/jobs.log\"\n");
+        let file = tree.dir.join("memory.max");
+        boss_testing::write_file(&file, &format!("{limit}\n"));
+        let out = tree.run_with(
+            "--lint",
+            &[
+                ("CARGO_BUILD_JOBS", "4"),
+                ("WT_MEMORY_LIMIT_FILE", &file.display().to_string()),
+            ],
+        );
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{t}");
+        let jobs = std::fs::read_to_string(tree.dir.join("jobs.log")).unwrap_or_default();
+        let jobs: Vec<_> = jobs
+            .lines()
+            .filter(|l| l.ends_with(" test") || l.starts_with("ran at"))
+            .collect();
+        assert_eq!(
+            jobs,
+            [format!("jobs={width} test").as_str(), "ran at 4"],
+            "limit {limit}:\n{t}"
+        );
+        assert_eq!(
+            t.contains("the pin build runs 2 jobs wide, not 4"),
+            width == "2",
+            "a narrowed build says so, and only that:\n{t}"
+        );
+    }
+}
+
+/// A FAILED SHARED BUILD DOES NOT WIDEN THE NEXT ONE (review b13669b8, F1).
+/// Its listing is handed to nobody, so each set below compiles its own —
+/// the same test binaries in the same container, at the same width. Three
+/// sets of one package each here, so four compiles in all.
+#[test]
+fn every_build_after_a_failed_shared_one_keeps_its_width() {
+    let tree = all_three_sets("fallback-width");
+    boss_testing::write_exec(
+        &tree.dir.join("bin/cargo.listing"),
+        &format!(
+            "#!/usr/bin/env bash\n{}",
+            LISTING.replace("${0%/bin/cargo}", "${0%/bin/cargo.listing}")
+        ),
+    );
+    // Only the first `--no-run`, the shared one, fails.
+    boss_testing::write_exec(
+        &tree.dir.join("bin/cargo"),
+        "#!/usr/bin/env bash\n\
+         case \" $* \" in *' --no-run '*) ;; *) exit 0 ;; esac\n\
+         log=\"${0%/bin/cargo}/jobs.log\"; first=; [ -e \"$log\" ] || first=1\n\
+         echo \"built at ${CARGO_BUILD_JOBS:-unset}\" >> \"$log\"\n\
+         [ -z \"$first\" ] || exit 101\n\
+         bash \"$0.listing\" \"$@\"\n",
+    );
+    tree.pin_exe("echo \"ran at ${CARGO_BUILD_JOBS:-unset}\" >> \"${0%/exe/*}/jobs.log\"\n");
+    let file = tree.dir.join("memory.max");
+    boss_testing::write_file(&file, "17179869184\n");
+    let out = tree.run_with(
+        "--lint",
+        &[
+            ("CARGO_BUILD_JOBS", "4"),
+            ("WT_MEMORY_LIMIT_FILE", &file.display().to_string()),
+        ],
+    );
+    let t = text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the shared build's failure still reds the run:\n{t}"
+    );
+    let log = std::fs::read_to_string(tree.dir.join("jobs.log")).unwrap_or_default();
+    let lines = |prefix: &str| -> Vec<String> {
+        log.lines()
+            .filter_map(|l| l.strip_prefix(prefix).map(str::to_string))
+            .collect()
+    };
+    assert_eq!(
+        lines("built at "),
+        ["2", "2", "2", "2"],
+        "the shared build, then each set's own:\n{log}\n{t}"
+    );
+    assert_eq!(
+        lines("ran at "),
+        ["4", "4", "4", "4"],
+        "the runs keep the width they had:\n{log}\n{t}"
+    );
+}
 
 /// ONE BUILD, IN ONE FEATURE RESOLUTION (backlog e06ae1eb). Measured
 /// 2026-11-27 over 11 retained gate logs: a scoped car gate's tree-wide
@@ -453,14 +723,10 @@ const ONE_BUILD: &str = "test -p boss-testing {sels} --all-features --no-fail-fa
 fn the_tree_wide_pins_build_once_in_one_feature_resolution() {
     let tree = Tree::with("one-resolution", &[PIN], LISTING);
     let other = tree.tree.join("crates/core/other");
-    boss_testing::create_dir(&other.join("src"));
+    boss_testing::create_dir(&other.join("tests"));
     boss_testing::write_file(&other.join("Cargo.toml"), "[package]\nname = \"other\"\n");
-    boss_testing::write_file(
-        &other.join("src/lib.rs"),
-        "#[cfg(test)]\nmod tests {\n    // tree-wide pin — it reads a tree\n    #[test]\n    \
-         fn reads_a_tree() {}\n}\n",
-    );
-    commit_all(&tree.tree, "a second package with a src pin");
+    boss_testing::write_file(&other.join("tests/other_pin.rs"), preflight_body());
+    commit_all(&tree.tree, "a second package with a pin");
     let out = tree.run("--lint");
     let t = text(&out);
     let log = tree.cargo_log();
@@ -468,7 +734,7 @@ fn the_tree_wide_pins_build_once_in_one_feature_resolution() {
     let tests: Vec<_> = log.lines().filter(|l| l.starts_with("test ")).collect();
     assert_eq!(
         tests,
-        [ONE_BUILD.replace("{sels}", "-p other --lib --test a_declared_pin")],
+        [ONE_BUILD.replace("{sels}", "-p other --test a_declared_pin --test other_pin")],
         "every pin package and target in ONE build, and no cargo test after it:\n{log}\n{t}"
     );
     let mut runs: Vec<_> = tree.runs_log().lines().map(str::to_string).collect();
@@ -477,9 +743,9 @@ fn the_tree_wide_pins_build_once_in_one_feature_resolution() {
         runs,
         [
             "boss-testing--test--a_declared_pin ",
-            "other--lib--lib reads_a_tree",
+            "other--test--other_pin ",
         ],
-        "each pin runs from that build, the src pin by its filter — and a target the \
+        "each pin runs from that build — and a target the \
          build made only because Cargo applies a selector to every package runs nothing:\n{t}"
     );
     assert!(
@@ -489,9 +755,23 @@ fn the_tree_wide_pins_build_once_in_one_feature_resolution() {
 }
 
 #[test]
-fn grouped_pins_build_and_run_once_without_selecting_a_plain_test() {
+fn grouped_pins_build_and_run_once_without_selecting_a_neighbour() {
     let second = "crates/core/boss-testing/tests/another_pin.rs";
     let tree = Tree::with("grouped", &[PIN, second], LISTING);
+    // The group also holds a pin left to the gate: same binary, not run.
+    boss_testing::write_file(
+        &tree
+            .tree
+            .join("crates/core/boss-testing/tests/a_gate_only_pin.rs"),
+        gate_only_body(),
+    );
+    native_target(
+        &tree,
+        "group",
+        "mod a_declared_pin { #[test] fn t() {} }\nmod another_pin { #[test] fn t() {} }\n\
+         mod a_gate_only_pin { #[test] fn t() {} }\n",
+    );
+    tree.pin_exe(NATIVE_TARGETS);
     let crate_dir = tree.tree.join("crates/core/boss-testing");
     boss_testing::create_dir(&crate_dir.join("tests/groups"));
     boss_testing::write_file(
@@ -500,7 +780,7 @@ fn grouped_pins_build_and_run_once_without_selecting_a_plain_test() {
     );
     boss_testing::write_file(
         &crate_dir.join("tests/groups/group.rs"),
-        "#[path = \"../a_declared_pin.rs\"]\nmod a_declared_pin;\n#[path = \"../another_pin.rs\"]\nmod another_pin;\n",
+        "#[path = \"../a_declared_pin.rs\"]\nmod a_declared_pin;\n#[path = \"../a_gate_only_pin.rs\"]\nmod a_gate_only_pin;\n#[path = \"../another_pin.rs\"]\nmod another_pin;\n",
     );
     run_git(&tree.tree, &["add", "."]);
     run_git(
@@ -530,15 +810,16 @@ fn grouped_pins_build_and_run_once_without_selecting_a_plain_test() {
     );
     assert_eq!(
         tree.runs_log(),
-        "boss-testing--test--group \n",
-        "and its binary runs once: {log}"
+        "boss-testing--test--group --list\n\
+         boss-testing--test--group --exact a_declared_pin::t another_pin::t\n",
+        "and its binary runs once, the marked pins only: {log}"
     );
     assert!(!log.contains("a_plain_test"), "{log}");
     let rendered = text(&out);
     assert!(
         rendered
             .lines()
-            .any(|line| line.contains("tree-wide pin run")
+            .any(|line| line.contains("pre-flight pin run")
                 && line.contains("test:group")
                 && line.contains("a_declared_pin")
                 && line.contains("another_pin")),
@@ -599,7 +880,7 @@ fn a_failing_tree_wide_pin_fails_the_preflight() {
         "a red pin must red the pre-flight, or a gate learns it instead:\n{t}"
     );
     assert!(
-        t.contains("tree-wide pins"),
+        t.contains("GATE FAIL: pre-flight pins"),
         "the failed check must be named:\n{t}"
     );
 }
@@ -1118,10 +1399,7 @@ fn all_three_sets(tag: &str) -> Tree {
         "#[test]\nfn t() {\n    let _ = std::fs::read_to_string(\"infra/x.sh\");\n}\n".to_string(),
     )];
     let tree = reader_tree(tag, &lib, &tests, "infra/x.sh");
-    boss_testing::write_file(
-        &tree.tree.join(PIN),
-        "//! tree-wide pin — it scans a tree\n#[test]\nfn t() {}\n",
-    );
+    boss_testing::write_file(&tree.tree.join(PIN), preflight_body());
     boss_testing::write_file(
         &tree.tree.join(FIXTURE_LIB),
         &format!("// the car's change\n{lib}"),
@@ -1166,12 +1444,31 @@ fn the_crate_pins_and_readers_run_out_of_the_tree_wide_pins_build() {
         ],
         "every test the three sets select runs once, and nothing else:\n{t}"
     );
-    for check in ["pin build", "tree-wide pins", "crate pins", "reader tests"] {
+    for check in ["pin build", "pre-flight pins", "crate pins", "reader tests"] {
         assert!(
             t.contains(&format!("::group::gate: {check}\n")),
             "{check} is its own check, timed and named apart:\n{t}"
         );
     }
+}
+
+/// A PIN IS READ OFF LIBTEST'S OWN STREAM (backlog 7ccaf680). A test that
+/// writes to stderr itself is not captured, and while the two streams
+/// shared a file its text could land inside another test's result line:
+/// a pin that passed read as not seen, and the pre-flight went red. Its
+/// text is still in the log.
+#[test]
+fn a_pin_is_seen_passing_beside_a_test_that_writes_to_stderr() {
+    let tree = all_three_sets("stderr-beside");
+    tree.pin_exe(
+        "for a in \"$@\"; do printf 'test %s ... ' \"$a\"; echo 'said beside it' >&2; echo ok; \
+         done; exit 0\n",
+    );
+    let out = tree.run("--lint");
+    let log = text(&out);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("test counts_its_sites ... ok"), "{log}");
+    assert!(log.contains("said beside it"), "{log}");
 }
 
 /// THE REFUSALS, KEPT OVER THE SHARED BUILD. A selected test that left no
@@ -1227,7 +1524,7 @@ fn a_test_the_shared_build_did_not_run_is_refused_by_its_own_check() {
         let out = tree.run("--lint");
         let t = text(&out);
         assert_eq!(out.status.code(), Some(1), "{tag}:\n{t}");
-        for check in ["pin build", "tree-wide pins", "crate pins", "reader tests"] {
+        for check in ["pin build", "pre-flight pins", "crate pins", "reader tests"] {
             assert_eq!(
                 t.contains(&format!("GATE FAIL: {check} ")),
                 red.contains(&check),
@@ -1489,7 +1786,7 @@ fn a_failing_pin_run_in_parallel_still_fails_the_check_by_name() {
     );
     let named: Vec<_> = t
         .lines()
-        .filter(|l| l.starts_with("gate: tree-wide pin") && l.contains("failed"))
+        .filter(|l| l.starts_with("gate: pre-flight pin") && l.contains("failed"))
         .collect();
     assert!(
         named.iter().any(|l| l.contains("failing_pin")),
@@ -1500,7 +1797,7 @@ fn a_failing_pin_run_in_parallel_still_fails_the_check_by_name() {
         "the pin that passed beside it is not named as failed:\n{t}"
     );
     assert!(
-        t.contains("GATE FAIL: tree-wide pins"),
+        t.contains("GATE FAIL: pre-flight pins"),
         "the failed check must be named:\n{t}"
     );
 }

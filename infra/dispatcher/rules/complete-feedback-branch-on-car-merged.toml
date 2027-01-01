@@ -98,10 +98,14 @@ into forge CI.)
 # items (5994de6d, cab50f4c) were dispatched to builders who spent a run
 # each rediscovering a landing. A car with no list is answered exactly
 # as v4 answered it.
-version = 6
+#
+# v7 (design 236e5c94, backlog c1203e84): `rebuild`, the step a backlog
+# item opens when a required reading was not met. The car that answers it
+# lands the way the first one did.
+version = 7
 station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 on_event = "jobs.job.closed"
 when = "kind = \"ship-a-change\" AND outcome = \"merged\""
 [[rule.do]]
 handler = "jobs.complete_linked_step"
-args = { link = "\"backlog_item\"", also_link = "\"also_answers\"",steps = "\"investigate,design-review,build\"", done_metadata = '"{\"verdict\": \"approved\", \"answer\": \"shipped: {branch} — {title}\"}"', route = '"[{\"kind\": \"backlog-item\", \"step\": \"triage\", \"metadata\": {\"disposition\": \"build\", \"evidence\": \"shipped and proven: {branch} — {title} (car {car})\"}}, {\"kind\": \"user-feedback\", \"step\": \"triage\", \"metadata\": {\"disposition\": \"build\", \"evidence\": \"shipped and proven: {branch} — {title} (car {car})\"}}]"' }
+args = { link = "\"backlog_item\"", also_link = "\"also_answers\"",steps = "\"investigate,design-review,build,rebuild\"", done_metadata = '"{\"verdict\": \"approved\", \"answer\": \"shipped: {branch} — {title}\"}"', route = '"[{\"kind\": \"backlog-item\", \"step\": \"triage\", \"metadata\": {\"disposition\": \"build\", \"evidence\": \"shipped and proven: {branch} — {title} (car {car})\"}}, {\"kind\": \"user-feedback\", \"step\": \"triage\", \"metadata\": {\"disposition\": \"build\", \"evidence\": \"shipped and proven: {branch} — {title} (car {car})\"}}]"' }

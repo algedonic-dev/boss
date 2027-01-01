@@ -310,17 +310,7 @@ pub(crate) fn verdict_located_files(
     out
 }
 
-/// Does a located path name this repo-relative file? Equal, or — for a
-/// file below the repo root — the located path ends in `/<file>`. A
-/// top-level file matches only itself: a car's `Cargo.toml` is not
-/// `/gate-target/repo/crates/x/Cargo.toml`.
-pub(crate) fn names_file(located: &str, file: &str) -> bool {
-    located == file
-        || (file.contains('/')
-            && located
-                .strip_suffix(file)
-                .is_some_and(|head| head.ends_with('/')))
-}
+pub(crate) use boss_jobs::train_red_attribution::names_file;
 
 /// Which cars the verdict names: for each located file, the ONE car
 /// aboard that changed it — a file two cars changed names neither, and

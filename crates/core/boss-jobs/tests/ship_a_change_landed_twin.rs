@@ -25,7 +25,10 @@ use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::owner_resolution::RosterLookup;
 use boss_jobs::registry::seedable_platform_workflows;
 use boss_jobs::{InMemoryJobs, InMemoryWorkflows, WorkflowRegistry};
-use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
+use boss_policy_client::{
+    Action, Decision, FakePolicyClient, PolicyClient, PolicyClientError, Predicate, Resource,
+    Scope, User,
+};
 use boss_testing::RecordingEventBus;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -44,11 +47,18 @@ impl RosterLookup for AdminRoster {
     async fn is_active_employee(&self, id: &str) -> Result<bool, String> {
         Ok(id == "emp-bootstrap-admin")
     }
+    async fn native_person_exists(&self, id: &str) -> Result<bool, String> {
+        Ok(id.starts_with("emp-"))
+    }
 }
 
 fn admin_header() -> String {
+    header("emp-bootstrap-admin")
+}
+
+fn header(who: &str) -> String {
     json!({
-        "id": "emp-bootstrap-admin",
+        "id": who,
         "role": "platform-admin",
         "access_tier": "operator",
         "territory_account_ids": [],
@@ -58,7 +68,57 @@ fn admin_header() -> String {
     .to_string()
 }
 
+type Act = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+/// The policy, with one act run the next time a job write asks to pass:
+/// after a close judged its car, before its marker is written. It answers
+/// whether that write may go on.
+struct Between {
+    policy: FakePolicyClient,
+    act: std::sync::Mutex<Option<Act>>,
+}
+
+impl Between {
+    fn at_the_marker(&self, act: impl Future<Output = bool> + Send + 'static) {
+        *self.act.lock().unwrap() = Some(Box::pin(act));
+    }
+}
+
+#[async_trait]
+impl PolicyClient for Between {
+    async fn check(
+        &self,
+        user: &User,
+        action: Action,
+        resource: Resource,
+    ) -> Result<Decision, PolicyClientError> {
+        if action == Action::Update && resource == Resource::job() {
+            let act = self.act.lock().unwrap().take();
+            if let Some(act) = act
+                && !act.await
+            {
+                return Ok(Decision::Deny {
+                    reason: "cut short".into(),
+                });
+            }
+        }
+        self.policy.check(user, action, resource).await
+    }
+
+    async fn scope_predicate(
+        &self,
+        user: &User,
+        resource: Resource,
+    ) -> Result<Predicate, PolicyClientError> {
+        self.policy.scope_predicate(user, resource).await
+    }
+}
+
 fn app() -> axum::Router {
+    app_and_jobs().0
+}
+
+fn app_and_jobs() -> (axum::Router, Arc<InMemoryJobs>, Arc<Between>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     // The real platform bundle: a fixture copy would pass while the
     // shipped ship-a-change had no such terminal.
@@ -66,8 +126,9 @@ fn app() -> axum::Router {
         kinds.seed(spec).expect("seed platform kind");
     }
     let jobs = Arc::new(InMemoryJobs::new());
-    let policy: Arc<dyn PolicyClient> = Arc::new(
-        FakePolicyClient::builder()
+    let between = Arc::new(Between {
+        act: Default::default(),
+        policy: FakePolicyClient::builder()
             .allow(
                 "platform-admin",
                 Action::Create,
@@ -88,21 +149,52 @@ fn app() -> axum::Router {
                 Scope::All,
             )
             .build(),
+    });
+    let policy: Arc<dyn PolicyClient> = between.clone();
+    // The dock the yard draws its held cars from.
+    let stations = Arc::new(boss_jobs::InMemoryStations::new());
+    let mut dock = boss_jobs::StationSpec::draft(
+        "loading-dock",
+        "Loading dock",
+        boss_jobs::StationKind::Group,
+        boss_jobs::station_queue::StationPredicate {
+            kind: Some("ship-a-change".into()),
+            status: Some(boss_core::job::JobStatus::Open),
+            metadata_present: vec!["branch".into()],
+            step: Some(boss_jobs::station_queue::StepMatch {
+                slug: Some("review".into()),
+                status_in: vec![
+                    boss_core::job::StepStatus::Ready,
+                    boss_core::job::StepStatus::Active,
+                ],
+                metadata_unmarked: vec!["hold".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        chrono::Utc::now(),
     );
+    dock.status = boss_jobs::registry::WorkflowStatus::Active;
+    stations.seed(dock).unwrap();
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let state = JobsApiState {
         kind_registry: Some(kinds as Arc<dyn WorkflowRegistry>),
         roster: Some(Arc::new(AdminRoster)),
+        stations: Some(stations),
+        agents: Some(Arc::new(
+            boss_jobs::agents::InMemoryAgents::new()
+                .with_agent("agent-codex", ["codex@algedonic.dev"]),
+        )),
         ..JobsApiState::minimal(
-            jobs,
+            jobs.clone(),
             bus,
             DomainPublisher::new(bus_dyn, "jobs"),
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
     };
-    router(state)
+    (router(state), jobs, between)
 }
 
 async fn send(
@@ -111,11 +203,21 @@ async fn send(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    send_as(app, "emp-bootstrap-admin", method, uri, body).await
+}
+
+async fn send_as(
+    app: &axum::Router,
+    who: &str,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let req = Request::builder()
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
-        .header("x-boss-user", admin_header())
+        .header("x-boss-user", header(who))
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
         .unwrap();
     let resp = app.clone().oneshot(req).await.expect("router responds");
@@ -747,4 +849,463 @@ async fn a_rejected_car_closes_through_abandoned_naming_its_review_and_decision(
     );
     assert!(terminal.get("superseded_by").is_none(), "{terminal:#}");
     assert!(slug(&closed, "review")["metadata"].get("hold").is_none());
+}
+
+// ---------------------------------------------------------------------
+// THE CLOSE A RESERVED CAR'S PERSON MAKES (backlog 36845335).
+//
+// Car 4ca585bc's work landed inside car 7e0a5c09 on 2026-12-16, and its
+// release was reserved for emp-david. The dispatcher leaves such a car
+// alone, the retire verb was refused at its third write, and his desk
+// asked for a RELEASE that would have boarded an empty diff.
+
+const DAVID: &str = "emp-david";
+
+/// A held car folded into a carrier that landed, reserved for emp-david
+/// and stopped, as the real doors and the train leave them.
+struct Reserved {
+    app: axum::Router,
+    jobs: Arc<InMemoryJobs>,
+    between: Arc<Between>,
+    car: String,
+    carrier: String,
+    train: boss_core::job::JobId,
+}
+
+impl Reserved {
+    async fn folded() -> Self {
+        use boss_core::job::{Job, JobStatus, Priority, Subject};
+        use boss_jobs::JobsRepository;
+        use boss_jobs::car_fold::{FOLD_CLAIM, FOLD_EVIDENCE, FOLD_HEADS, FOLDED_INTO};
+        let (app, jobs, between) = app_and_jobs();
+        let packet = |kind: &str, metadata: Value| Job {
+            status: JobStatus::Closed,
+            metadata,
+            ..Job::new(
+                kind,
+                Subject::new("custom", "s"),
+                "landed",
+                "emp-bootstrap-admin",
+                Priority::Standard,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
+            )
+        };
+        let train = packet("pr-train", json!({"outcome": "arrived"}));
+        let carrier = packet(
+            "ship-a-change",
+            json!({"branch": "fix/the-carrier", "train": train.id.to_string(),
+                   "merged": "true", "outcome": "merged", "boarded_head": CARRIER_HEAD}),
+        );
+        jobs.create_job(&train).await.unwrap();
+        jobs.create_job(&carrier).await.unwrap();
+        let car = held_car(&app, "fix/rode-inside-another").await;
+        let this = Self {
+            app,
+            jobs,
+            between,
+            car,
+            carrier: carrier.id.to_string(),
+            train: train.id,
+        };
+        this.review_patch(json!({
+            FOLDED_INTO: this.carrier, FOLD_EVIDENCE: "1 commit(s) carried",
+            FOLD_CLAIM: "t1", FOLD_HEADS: {"source": "5005ce00", "carrier": CARRIER_HEAD},
+            (boss_jobs::car::OPERATOR_STOP): true, (boss_jobs::car::RELEASER): DAVID,
+        }))
+        .await;
+        this
+    }
+
+    async fn review_patch(&self, body: Value) {
+        let (status, answer) = send_as(
+            &self.app,
+            DAVID,
+            "PATCH",
+            &self.review_uri().await,
+            Some(body),
+        )
+        .await;
+        assert!(status.is_success(), "{status} {answer}");
+    }
+
+    async fn review_uri(&self) -> String {
+        let car = get_job(&self.app, &self.car).await;
+        let review = slug(&car, "review")["id"].as_str().unwrap();
+        format!("/api/jobs/{}/steps/{review}/metadata", self.car)
+    }
+
+    async fn close(&self, who: &str, carrier: &str) -> (StatusCode, Value) {
+        let uri = format!("/api/jobs/{}/retire-twin", self.car);
+        send_as(
+            &self.app,
+            who,
+            "POST",
+            &uri,
+            Some(json!({"carrier": carrier})),
+        )
+        .await
+    }
+
+    /// The car's packet as it stands, for "nothing was written".
+    async fn read(&self) -> Value {
+        get_job(&self.app, &self.car).await
+    }
+
+    async fn row(&self, who: &str) -> Value {
+        let (status, yard) = send_as(&self.app, who, "GET", "/api/yard/status", None).await;
+        assert_eq!(status, StatusCode::OK, "{yard}");
+        yard["held_cars"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == json!(self.car)))
+            .unwrap_or_else(|| panic!("the held car is on the yard: {yard:#}"))
+            .clone()
+    }
+
+    async fn assert_closes(&self) {
+        let (status, answer) = self.close(DAVID, &self.carrier).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["outcome"], "landed-twin");
+        let closed = self.read().await;
+        assert_eq!(closed["status"], "closed", "{closed:#}");
+        assert_eq!(closed["metadata"]["outcome"], "landed-twin");
+        let twin = slug(&closed, "landed-twin");
+        assert_eq!(twin["status"], "completed");
+        assert_eq!(twin["metadata"]["carried_by"], "fix/the-carrier");
+        let review = &slug(&closed, "review")["metadata"];
+        // Ending the car is not a release: what held it stays as its record.
+        assert!(review["hold"].is_string(), "{review}");
+        assert_eq!(review["operator_stop"], json!(true));
+        assert_eq!(review["releaser"], DAVID);
+        assert!(review.get("release").is_none(), "{review}");
+        let (_, yard) = send_as(&self.app, DAVID, "GET", "/api/yard/status", None).await;
+        let held = yard["held_cars"].as_array().expect("held_cars");
+        assert!(held.iter().all(|r| r["id"] != json!(self.car)), "{held:#?}");
+    }
+}
+
+#[tokio::test]
+async fn the_person_a_car_is_reserved_for_closes_it_as_landed() {
+    Reserved::folded().await.assert_closes().await;
+}
+
+/// REVIEW bd73f191 F1: a hold, reservation, stop or fold recorded after the
+/// close was judged and before its marker. Each lands first and refuses the
+/// close whole: the car stays open, reading exactly what was just recorded,
+/// with no marker on it. Read again, it closes.
+#[tokio::test]
+async fn a_hold_recorded_while_a_car_is_being_closed_keeps_it_open() {
+    for (key, value) in [
+        ("hold", json!("a second review is owed")),
+        ("releaser", json!("emp-bootstrap-admin")),
+        ("operator_stop", Value::Null),
+        ("fold_claim", json!("t2")),
+        ("release", json!({"by": "someone"})),
+    ] {
+        let r = Reserved::folded().await;
+        let mut now = r.read().await;
+        r.between.at_the_marker({
+            let (jobs, value) = (r.jobs.clone(), value.clone());
+            let (car, review) = (r.car.clone(), slug(&now, "review")["id"].clone());
+            async move {
+                use boss_jobs::JobsRepository;
+                let car = boss_core::job::JobId::from_uuid(car.parse().unwrap());
+                let mut steps = jobs.list_steps(&car).await.unwrap();
+                let step = steps.iter_mut().find(|s| json!(s.id) == review).unwrap();
+                match value.is_null() {
+                    true => drop(step.metadata.as_object_mut().unwrap().remove(key)),
+                    false => step.metadata[key] = value,
+                }
+                jobs.update_step(step).await.unwrap();
+                true
+            }
+        });
+        let (status, answer) = r.close(DAVID, &r.carrier).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{key}: {answer}");
+        assert!(
+            answer.to_string().contains("is not closed"),
+            "{key}: {answer}"
+        );
+        let after = r.read().await;
+        assert_eq!(after["status"], "open", "{key}: {after:#}");
+        assert_eq!(after["metadata"], now["metadata"], "{key}: no marker");
+        let steps = now["steps"].as_array_mut().unwrap();
+        let review = steps.iter_mut().find(|s| s["spec_slug"] == "review");
+        let expected = &mut review.unwrap()["metadata"];
+        match value.is_null() {
+            true => drop(expected.as_object_mut().unwrap().remove(key)),
+            false => expected[key] = value,
+        }
+        assert_eq!(&slug(&after, "review")["metadata"], &*expected, "{key}");
+    }
+}
+
+/// The car's own keys are judged with it: one that boarded a train, or got
+/// a new head, after the close was judged is left as it stands.
+#[tokio::test]
+async fn a_car_that_moved_while_it_was_being_closed_stays_open() {
+    for (key, value) in [
+        ("train", json!("b0b0b0b0-0000-4000-8000-000000000000")),
+        ("regate_receipt", json!({"head": CARRIER_HEAD})),
+    ] {
+        let r = Reserved::folded().await;
+        let mut now = r.read().await["metadata"].clone();
+        r.between.at_the_marker({
+            let (jobs, car, value) = (r.jobs.clone(), r.car.clone(), value.clone());
+            async move {
+                use boss_jobs::JobsRepository;
+                let car = boss_core::job::JobId::from_uuid(car.parse().unwrap());
+                let mut job = jobs.get_job(&car).await.unwrap().unwrap();
+                job.metadata[key] = value;
+                jobs.update_job(&job).await.unwrap();
+                true
+            }
+        });
+        let (status, answer) = r.close(DAVID, &r.carrier).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{key}: {answer}");
+        now[key] = value;
+        let after = r.read().await;
+        assert_eq!(after["status"], "open", "{key}: {after:#}");
+        assert_eq!(after["metadata"], now, "{key}: no marker");
+    }
+}
+
+/// The other half of F1: a close cut short before its marker (here the
+/// marker's own door refuses) leaves the car open, held, folded, stopped
+/// and reserved, with only the evidence on its terminal. Asked again, the
+/// same door closes it.
+#[tokio::test]
+async fn a_close_cut_short_before_its_marker_leaves_the_car_held() {
+    let r = Reserved::folded().await;
+    let before = r.read().await;
+    r.between.at_the_marker(async { false });
+    let (status, answer) = r.close(DAVID, &r.carrier).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    let said = answer.to_string();
+    for part in [
+        "is not closed",
+        "evidence on its terminal was written",
+        "cut short",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let after = r.read().await;
+    assert_eq!(after["status"], "open", "{after:#}");
+    assert_eq!(after["metadata"], before["metadata"], "no marker");
+    assert_eq!(
+        slug(&after, "review")["metadata"],
+        slug(&before, "review")["metadata"]
+    );
+    r.assert_closes().await;
+}
+
+impl Reserved {
+    /// Prose of `bytes` on the car's packet and on its review step, as the
+    /// ordinary writes of a long-lived car leave it.
+    async fn grown(&self, packet: usize, review: usize) -> Result<(), boss_jobs::JobsError> {
+        use boss_jobs::JobsRepository;
+        let car = boss_core::job::JobId::from_uuid(self.car.parse().unwrap());
+        let mut job = self.jobs.get_job(&car).await?.unwrap();
+        job.metadata["regate_receipt"] = json!({"head": "5005ce00", "log": "r".repeat(packet)});
+        self.jobs.update_job(&job).await?;
+        let mut steps = self.jobs.list_steps(&car).await?;
+        let step = steps
+            .iter_mut()
+            .find(|s| s.spec_slug.as_deref() == Some("review"));
+        let step = step.unwrap();
+        step.metadata["findings"] = json!("f".repeat(review));
+        self.jobs.update_step(step).await
+    }
+}
+
+/// REVIEW 22136d3f F2: a packet and a review step that each fit their own
+/// event close, however large they are together. The marker's receipt holds
+/// the packet once and of the review step only its digest.
+#[tokio::test]
+async fn a_large_car_with_a_large_review_closes_on_a_bounded_receipt() {
+    use boss_jobs::JobsRepository;
+    let r = Reserved::folded().await;
+    r.grown(600_000, 400_000).await.unwrap();
+    r.assert_closes().await;
+    let car = boss_core::job::JobId::from_uuid(r.car.parse().unwrap());
+    let receipts = r.jobs.conditional_job_metadata_receipts(&car).await;
+    let receipts = receipts.unwrap();
+    assert_eq!(receipts.len(), 1);
+    let command = serde_json::to_vec(&receipts[0].command).unwrap().len();
+    assert!(command < 4_096, "the command alone is {command} bytes");
+}
+
+/// The other half of F2: a car whose packet has no room for the marker is
+/// refused before the evidence, so the refusal's "nothing was written" is
+/// true of the whole close.
+#[tokio::test]
+async fn a_car_with_no_room_for_the_marker_is_refused_before_any_write() {
+    let r = Reserved::folded().await;
+    let budget = boss_jobs::packet_budget::BUDGET;
+    let body = serde_json::to_vec(&r.read().await).unwrap().len();
+    // The largest packet its own budget admits, to within 64 bytes.
+    let mut packet = budget;
+    while r.grown(packet, 0).await.is_err() {
+        packet -= 64;
+        assert!(packet + 2 * body > budget, "no size is admitted");
+    }
+    let before = r.read().await;
+    let (status, answer) = r.close(DAVID, &r.carrier).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
+    assert!(
+        answer.to_string().contains("Nothing was written"),
+        "{answer}"
+    );
+    assert_eq!(r.read().await, before);
+}
+
+/// The record the refused retirement of 2026-12-16 left on 4ca585bc: the
+/// evidence on the terminal and the fold ended, the hold, the stop and the
+/// reservation still standing.
+#[tokio::test]
+async fn a_car_whose_retirement_was_refused_part_way_is_closed_by_the_same_door() {
+    let r = Reserved::folded().await;
+    let car = r.read().await;
+    let carrier = get_job(&r.app, &r.carrier).await;
+    let retirement = boss_jobs::car_fold::landed_carriage(&car, &carrier).unwrap();
+    let writes = retire_writes(&car, &retirement).unwrap();
+    let mut sent = 0;
+    for write in writes.in_order(&car, Retirer::Person) {
+        match write {
+            RetireWrite::Evidence(o) => {
+                let uri = o.merge_path(&r.car);
+                let (status, body) = send(&r.app, "PATCH", &uri, Some(o.metadata.clone())).await;
+                assert!(status.is_success(), "{status} {body}");
+            }
+            RetireWrite::Unfold(w) => {
+                let uri = r.review_uri().await;
+                let (status, body) = send_expecting(&r.app, &uri, w.body, &w.expect).await;
+                assert!(status.is_success(), "{status} {body}");
+            }
+            _ => break,
+        }
+        sent += 1;
+    }
+    assert_eq!(
+        sent, 2,
+        "the evidence and the unfold landed, the lift did not"
+    );
+    let stuck = r.read().await;
+    let review = &slug(&stuck, "review")["metadata"];
+    assert!(review.get("folded_into").is_none(), "{review}");
+    assert!(review["hold"].is_string(), "{review}");
+    assert_eq!(r.row(DAVID).await["landed_in"]["carrier"], json!(r.carrier));
+    r.assert_closes().await;
+}
+
+/// Every refusal comes before the first write and changes nothing.
+#[tokio::test]
+async fn a_close_the_door_refuses_changes_nothing() {
+    use boss_jobs::JobsRepository;
+    let r = Reserved::folded().await;
+    let before = r.read().await;
+    let other = "b0b0b0b0-0000-4000-8000-000000000000";
+    for (who, carrier, words) in [
+        ("agent-codex", r.carrier.as_str(), "reserved"),
+        ("emp-bootstrap-admin", r.carrier.as_str(), "reserved"),
+        (DAVID, other, "not in the car this request names"),
+    ] {
+        let (status, answer) = r.close(who, carrier).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{who}: {answer}");
+        assert!(answer.to_string().contains(words), "{who}: {answer}");
+        assert_eq!(r.read().await, before, "{who}");
+    }
+
+    // A plain release would board an empty change.
+    let uri = format!("/api/jobs/{}/release", r.car);
+    let ask = json!({"review": other, "hold": {"reason": "x", "sha": null}});
+    let (status, answer) = send_as(&r.app, DAVID, "POST", &uri, Some(ask)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(
+        answer.to_string().contains("already landed inside car"),
+        "{answer}"
+    );
+    assert_eq!(r.read().await, before);
+
+    // A recorded withdrawal owns the car's ending: the hold's lift would be
+    // refused after the fold was ended, so the close is refused first.
+    let mut car = r
+        .jobs
+        .get_job(&boss_core::job::JobId::from_uuid(r.car.parse().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    let as_found = car.metadata.clone();
+    car.metadata[boss_jobs::car_retire::REJECTED_BY_REVIEW] = json!(other);
+    car.metadata[boss_jobs::car_retire::ABANDON_DECISION] = json!(other);
+    r.jobs.update_job(&car).await.unwrap();
+    let withdrawn = r.read().await;
+    let (status, answer) = r.close(DAVID, &r.carrier).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.to_string().contains("withdrawal"), "{answer}");
+    assert_eq!(r.read().await, withdrawn);
+    car.metadata = as_found;
+    r.jobs.update_job(&car).await.unwrap();
+
+    // A train that has not arrived can still lose what it carried.
+    let mut train = r.jobs.get_job(&r.train).await.unwrap().unwrap();
+    train.metadata = json!({});
+    r.jobs.update_job(&train).await.unwrap();
+    let (status, answer) = r.close(DAVID, &r.carrier).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.to_string().contains("has not arrived"), "{answer}");
+    assert_eq!(r.read().await, before);
+    assert_eq!(r.row(DAVID).await["landed_in"], Value::Null);
+}
+
+/// It waits on that person where they look: a line on the human-required
+/// view and a row in their assignments, each naming the close; and the
+/// yard's row carries it with who may press it.
+#[tokio::test]
+async fn a_reserved_landed_car_is_on_its_persons_desk_as_a_close() {
+    let r = Reserved::folded().await;
+    let c8 = &r.carrier[..8];
+    let row = r.row(DAVID).await;
+    assert_eq!(row["landed_in"], json!({"carrier": r.carrier}));
+    assert_eq!(row["release"]["releasable"], false);
+    assert!(
+        row["release"]["refusal"]
+            .as_str()
+            .unwrap()
+            .contains("close it instead"),
+        "{row:#}"
+    );
+    let refusal = r.row("agent-codex").await["landed_in"]["refusal"].clone();
+    assert!(refusal.as_str().unwrap().contains("reserved"), "{refusal}");
+
+    let view = "/api/jobs?status=open&human_required_view=true&limit=50";
+    let (_, view) = send_as(&r.app, "agent-codex", "GET", view, None).await;
+    let lines = &view["data"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|j| j["id"] == json!(r.car)))
+        .unwrap_or_else(|| panic!("{view:#}"))["steps"];
+    assert_eq!(lines.as_array().map(Vec::len), Some(1), "{lines:#}");
+    assert_eq!(lines[0]["act"], "retire-twin");
+    assert_eq!(lines[0]["reserved_for"], DAVID);
+    assert_eq!(
+        lines[0]["title"],
+        json!(format!(
+            "Close it: its work landed in car {c8}, reserved for {DAVID}"
+        ))
+    );
+
+    let uri = format!("/api/jobs/assignments?assignee_id={DAVID}");
+    let (_, queue) = send_as(&r.app, DAVID, "GET", &uri, None).await;
+    let mine = &queue["data"][0];
+    assert_eq!(mine["job_id"], json!(r.car), "{queue:#}");
+    assert_eq!(mine["owned_wait"]["landed_in"], json!(r.carrier));
+    assert!(
+        mine["owned_wait"]["on"]
+            .as_str()
+            .unwrap()
+            .contains("Do not release it"),
+        "{mine:#}"
+    );
+    r.assert_closes().await;
+    let (_, queue) = send_as(&r.app, DAVID, "GET", &uri, None).await;
+    assert_eq!(queue["data"], json!([]), "closed, it leaves");
 }

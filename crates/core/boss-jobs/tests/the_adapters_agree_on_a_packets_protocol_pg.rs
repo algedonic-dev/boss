@@ -18,6 +18,20 @@ use boss_testing::TestDb;
 use chrono::{NaiveDate, Utc};
 use uuid::Uuid;
 
+boss_testing::adapters_agree! {
+    adapters {
+        in_memory => (InMemoryJobs::new(), ()),
+        postgres => {
+            let db = TestDb::new().await;
+            (boss_jobs::PgJobs::new(db.pool.clone()), db)
+        },
+    }
+    cases {
+        a_job_update_keeps_the_admitted_kind_and_version,
+        a_step_update_keeps_the_slug_and_freezes_fields_only_when_terminal,
+    }
+}
+
 fn job(id: JobId) -> Job {
     Job {
         id,
@@ -123,19 +137,4 @@ async fn a_step_update_keeps_the_slug_and_freezes_fields_only_when_terminal<R: J
             after.status
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_in_memory_adapter_keeps_a_packets_protocol() {
-    let repo = InMemoryJobs::new();
-    a_job_update_keeps_the_admitted_kind_and_version(&repo, "in-memory").await;
-    a_step_update_keeps_the_slug_and_freezes_fields_only_when_terminal(&repo, "in-memory").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_pg_adapter_keeps_a_packets_protocol() {
-    let db = TestDb::new().await;
-    let repo = boss_jobs::PgJobs::new(db.pool.clone());
-    a_job_update_keeps_the_admitted_kind_and_version(&repo, "postgres").await;
-    a_step_update_keeps_the_slug_and_freezes_fields_only_when_terminal(&repo, "postgres").await;
 }

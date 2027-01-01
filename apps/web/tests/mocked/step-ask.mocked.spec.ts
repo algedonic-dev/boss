@@ -189,3 +189,55 @@ test('the button names the route and the missing field, and completes from ready
   expect('context_md' in merged).toBe(false);
   expect(Object.keys(merged).sort()).toEqual(['disposition', 'evidence']);
 });
+
+// A read that failed is said beside the control it was for, and the
+// control still works (backlogs fdb90ae6, 34b92512): a bare word is also
+// how an option that opens nothing reads, and a picker with no names is
+// also how an empty roster reads.
+test('a failed read of the steps is said, and reading again names the routes', async ({ page }) => {
+  await mocks(page);
+  let refuse = true;
+  await page.route(/\/api\/workflows\/backlog-item\/versions\/5$/, (r) =>
+    refuse ? json(r, { error: 'down' }, 503) : json(r, SPEC));
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+  const ask = page.locator('.step-ask');
+  const select = ask.getByLabel(/disposition/i);
+  await expect(ask.getByRole('status')).toContainText('versions/5: HTTP 503');
+  await select.selectOption('build');
+  await expect(select.locator('option[value="build"]')).toHaveText('build');
+  await ask.getByLabel(/evidence/i).fill('option b');
+  await expect(ask.getByRole('button', { name: 'Complete' })).toBeEnabled();
+
+  refuse = false;
+  await ask.getByRole('button', { name: 'Read the steps again' }).click();
+  await expect(select.locator('option[value="build"]')).toHaveText('build — Build the change');
+  await expect(ask.getByRole('status')).toHaveCount(0);
+  // Reading again keeps what the operator had answered.
+  await expect(select).toHaveValue('build');
+});
+
+test('a failed read of the people is said, and the picker keeps the holder', async ({ page }) => {
+  await mocks(page);
+  let refuse = true;
+  await page.route(/\/api\/people$/, (r) =>
+    refuse ? json(r, { error: 'down' }, 503) : json(r, [EMP]));
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+  const row = page.locator('.step-generic .step-assign-row').first();
+  const picker = row.getByLabel('Assignee');
+  await expect(row.getByRole('status')).toContainText('/api/people: HTTP 503');
+  await expect(picker).toHaveValue(EMP.id);
+  await expect(picker.locator('option')).toHaveText(['— unassigned —', EMP.id]);
+
+  refuse = false;
+  await row.getByRole('button', { name: 'Read the people again' }).click();
+  await expect(picker.locator('option')).toHaveText(['— unassigned —', 'David · platform-admin']);
+  await expect(row.getByRole('status')).toHaveCount(0);
+  await expect(picker).toHaveValue(EMP.id);
+});
+
+test('a readable step says nothing about a failed read', async ({ page }) => {
+  await mocks(page);
+  await page.goto(`/ux/jobs/${JOB_ID}`);
+  await expect(page.locator('.step-ask option[value="build"]')).toHaveText('build — Build the change');
+  await expect(page.locator('.step-generic .step-unread')).toHaveCount(0);
+});

@@ -470,14 +470,16 @@ pub const MARSHALLING_NOT_DRAINING: Band = band(
 );
 /// A station that served nothing in the window, every step standing
 /// there waiting on its named owner inside the bound its pinned protocol
-/// declares (backlog 6254e602, design 5da17ace): an understood wait, worth
-/// watching, and no immediate action — so not red. Past the bound it is
-/// [`MARSHALLING_NOT_DRAINING`] again.
+/// declares (backlog 6254e602, design 5da17ace), or its packet on the open
+/// packet its recorded block names (backlog 59dfc67e): an understood wait,
+/// worth watching, and no immediate action — so not red. Past the bound,
+/// or once the block holds nothing, it is [`MARSHALLING_NOT_DRAINING`]
+/// again.
 pub const MARSHALLING_OWNED_WAIT: Band = band(
     "marshalling-owned-wait",
     "marshalling",
     Attention,
-    "a station whose steps wait on their named owners inside their declared bounds",
+    "a station whose packets wait on their named owners inside their declared bounds, or on the open packets they are blocked by",
     0,
 );
 

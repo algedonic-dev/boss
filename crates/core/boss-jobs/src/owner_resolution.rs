@@ -45,6 +45,17 @@ use async_trait::async_trait;
 pub trait RosterLookup: Send + Sync {
     async fn active_holders(&self, role: &str) -> Result<Vec<String>, String>;
     async fn is_active_employee(&self, id: &str) -> Result<bool, String>;
+    /// The first active platform-admin hire, and whether `id` is an active
+    /// person, both from ONE reading of the roster: read apart, an empty
+    /// first answer and a whole second one say a present person left. This
+    /// read authorizes an act, so a configured filing override or a cache
+    /// of role holders cannot supply its answer.
+    async fn platform_owner_and_whether_active(
+        &self,
+        _id: &str,
+    ) -> Result<Option<(String, bool)>, String> {
+        Err("this roster does not resolve the platform owner".into())
+    }
     /// Every ACTIVE person seated at a station, with the station names
     /// they are seated at in their row's order (design 59728673 D4,
     /// backlog 274148b2 car 2). A person seated nowhere is absent.
@@ -193,6 +204,8 @@ struct EmployeeRow {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    hire_date: Option<chrono::NaiveDate>,
+    #[serde(default)]
     email: Option<String>,
     /// The person's seats (design 59728673 D4), absent when seated nowhere.
     #[serde(default)]
@@ -268,6 +281,34 @@ impl ReqwestRosterLookup {
 
 #[async_trait]
 impl RosterLookup for ReqwestRosterLookup {
+    async fn platform_owner_and_whether_active(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, bool)>, String> {
+        let rows = self.fetch_all().await?;
+        // A full page may be cut, and a person past the cut has not left.
+        if rows.len() >= ROSTER_PAGE {
+            return Err(format!(
+                "the people listing filled its page of {ROSTER_PAGE}, so it does not show it was read whole"
+            ));
+        }
+        let active = rows
+            .iter()
+            .any(|row| row.id == id && row.status.as_deref().unwrap_or("active") == "active");
+        let holders = rows
+            .into_iter()
+            .filter(|row| {
+                row.role.as_deref() == Some(boss_core::roles::PLATFORM_ADMIN_ROLE)
+                    && row.status.as_deref() == Some("active")
+            })
+            .map(|row| boss_core::platform_owner::Holder {
+                id: row.id,
+                hire_date: row.hire_date,
+            })
+            .collect::<Vec<_>>();
+        Ok(boss_core::platform_owner::first_hire(&holders).map(|owner| (owner, active)))
+    }
+
     async fn active_holders(&self, role: &str) -> Result<Vec<String>, String> {
         if let Some((at, holders)) = self.cache.lock().unwrap().get(role)
             && at.elapsed() < self.ttl
@@ -474,6 +515,42 @@ mod tests {
         let plain = InMemoryRoster::new();
         assert!(plain.native_person_exists("any").await.is_err());
         assert!(plain.person_holds_address("any", "any").await.is_err());
+    }
+
+    /// The owner and whether a person is active are read off ONE listing,
+    /// and a listing that fills its page shows neither (backlog 0c35b081).
+    #[tokio::test]
+    async fn the_owner_and_a_persons_presence_come_from_one_whole_page() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+        let row = |id: &str, role: &str, status: &str| json!({"id": id, "role": role, "status": status, "hire_date": "2020-01-01"});
+        let page = json!([
+            row("emp-owner", boss_core::roles::PLATFORM_ADMIN_ROLE, "active"),
+            row("emp-here", "operator", "active"),
+            row("emp-left", "operator", "terminated"),
+        ]);
+        let (roster, asked, server) = over(StatusCode::OK, page).await;
+        for (id, active) in [("emp-here", true), ("emp-left", false), ("emp-none", false)] {
+            let read = roster.platform_owner_and_whether_active(id).await;
+            assert_eq!(read, Ok(Some(("emp-owner".into(), active))), "{id}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 3, "one read for each question");
+        server.abort();
+
+        let mut full = vec![row("emp-1", "operator", "active"); ROSTER_PAGE - 1];
+        full.push(row(
+            "emp-owner",
+            boss_core::roles::PLATFORM_ADMIN_ROLE,
+            "active",
+        ));
+        let (roster, _, server) = over(StatusCode::OK, json!(full)).await;
+        let read = roster.platform_owner_and_whether_active("emp-none").await;
+        server.abort();
+        assert!(
+            read.as_ref()
+                .is_err_and(|why| why.contains("filled its page")),
+            "{read:?}"
+        );
     }
 
     /// c3e83668: "no person has this address" needs a listing that shows

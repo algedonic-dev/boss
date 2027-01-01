@@ -56,7 +56,7 @@ test.describe('an unmatched path renders a not-found that names it', () => {
 test.describe('an unmatched path under a station leads back to that station', () => {
   for (const [path, href, name] of [
     ['/finance/no-such', '/finance', 'finance'],
-    ['/engineering/design/no-such', '/engineering/design', 'design'],
+    ['/engineering/architecture/no-such', '/engineering/architecture', 'architecture'],
   ] as const) {
     test(`${path} offers Back to ${name}`, async ({ page }) => {
       await installSmokeMocks(page);

@@ -23,11 +23,13 @@
   import PageHeader from '@boss/web-kit/ui/PageHeader.svelte';
   import { navigate } from '@boss/web-kit/nav';
   import { safeLinkHref } from '@boss/web-kit/links';
+  import { flights } from '@boss/web-kit/session/flights.svelte';
   import type { Remote } from '../../data/remote';
   import { BOARD_HREF, fetchRegions, regionHref, REGION_NAMES, type Regions } from './regions';
-  import { treeHref } from '../tree/station-tree';
-  import { alarmLabel, alarmsOf } from './alarms';
-  import { boardsOf } from './panel';
+  import { jobHref, treeHref } from '../tree/station-tree';
+  import { alarmLabel, alarmsOf, planText, type Alarm, type PlanLine } from './alarms';
+  import { boardsOf, onwardHref, onwardOf } from './panel';
+  import { stationAddresses } from '../../shell/stationAddresses.svelte';
   import StationBoundary from './StationBoundary.svelte';
   import FloorDeck from './FloorDeck.svelte';
   import YardStatusPanel from './YardStatusPanel.svelte';
@@ -66,9 +68,16 @@
   });
 
   const alarms = $derived(regions.kind === 'ready' ? alarmsOf(regions.data) : null);
+  /** The server's own instant, so an ETA passes on its clock. */
+  const nowMs = $derived(regions.kind === 'ready' ? Date.parse(regions.data.now) : Number.NaN);
+  /** The plan packet for the open station, linked in its panel: an
+   *  alarm above is one link already, to the station. */
+  const planned = $derived(alarms?.find((a) => a.name === at)?.plan ?? null);
   /** A selection names a declared station or nothing: a typo is said. */
   const station = $derived(at === undefined ? null : (REGION_NAMES as ReadonlyArray<string>).includes(at) ? at : null);
   const boards = $derived(station === null ? [] : boardsOf(station));
+
+  const isRegion = (name: string): boolean => (REGION_NAMES as ReadonlyArray<string>).includes(name);
 
   /** The station as a heading names it: `shop-floor` is "Shop floor". */
   const titleOf = (name: string): string => alarmLabel(name).replace(/^./, (c) => c.toUpperCase());
@@ -86,6 +95,11 @@
 </script>
 
 <div class="theme-exec yard-root">
+  <!-- Inside the page's root, so it takes the shared space: above it, in
+       App.svelte, it stood 16px under the bar (backlog 81b33aec). -->
+  {#if flights.on === null}
+    <p style="margin-top: 0" role="status" data-flights-unread data-retrying={flights.retrying}>Flights unread, retrying</p>
+  {/if}
   <a class="company-back" href={safeLinkHref(treeHref(null))} onclick={(e) => go(e, treeHref(null))}>Company station tree</a>
   <PageHeader
     eyebrow="IT"
@@ -103,13 +117,22 @@
       <p class="load-failed" data-alarms-failed>the regions read failed, so no alarm can be read: {regions.error}</p>
     {:else if alarms !== null}
       {#each alarms as a (a.name)}
-        <a class="alarm" href={safeLinkHref(regionHref(a.name))} onclick={(e) => go(e, regionHref(a.name))}
-          data-alarm={a.name} data-state={a.state} title={a.why}>
-          <span class="alarm-head"><span class="alarm-name">{a.label}</span><span class="st {a.state}">{a.state}</span></span>
-          <span class="why">{a.why}</span>
-        </a>
+        {@const line = planText(a.plan, nowMs)}
+        {#if isRegion(a.name)}
+          <a class="alarm" href={safeLinkHref(regionHref(a.name))} onclick={(e) => go(e, regionHref(a.name))}
+            data-alarm={a.name} data-state={a.state} title={a.why}>{@render said(a, line)}</a>
+        {:else}
+          {@const on = onwardOf(a.name)}
+          <div class="alarm" data-alarm={a.name} data-state={a.state} title={a.why}>
+            {@render said(a, line)}
+            {#if on.kind === 'none'}<span class="why" data-no-way-on>{on.why}</span>{/if}
+          </div>
+        {/if}
       {:else}
         <p class="none" data-alarms-clear>No alarms: every station is clear or full.</p>
+      {/each}
+      {#each regions.data.plans_unplaced ?? [] as p (p.packet)}
+        <p class="plan err" data-plan-unplaced>A plan names “{p.alarm_region}”, which is no station here · <a href={safeLinkHref(jobHref(p.packet))}>open the plan</a></p>
       {/each}
     {/if}
   </aside>
@@ -121,10 +144,19 @@
         <h2 class="panel-title">{titleOf(at)}</h2>
         <a class="panel-close" data-close href={safeLinkHref(BOARD_HREF)} aria-label="close the {alarmLabel(at)} selection" onclick={(e) => go(e, BOARD_HREF)}>close</a>
       </header>
+      {#if planned !== null && planned.packet !== null}
+        <p class="plan-packet" data-plan-packet>{planText(planned, nowMs).text} · <a href={safeLinkHref(jobHref(planned.packet))}>open the plan</a></p>
+      {/if}
       {#if station === null}
         <p class="panel-none">No station here is named “{at}”.</p>
       {:else if boards.length === 0}
-        <p class="none" data-no-boards>This station's boards went with the map; its alarm above says what it reads.</p>
+        {@const on = onwardOf(station)}
+        {#if on.kind === 'none'}
+          <p class="none" data-no-boards data-no-way-on>{on.why}</p>
+        {:else}
+          {@const href = onwardHref(on, stationAddresses())}
+          <p class="none" data-no-boards>Its work is at <a data-onward href={safeLinkHref(href)} onclick={(e) => go(e, href)}>{on.label}</a>.</p>
+        {/if}
       {:else if regions.kind === 'loading'}
         <p class="none" role="status">Reading the stations' states…</p>
       {:else}
@@ -137,6 +169,12 @@
     </section>
   {/if}
 </div>
+
+{#snippet said(a: Alarm, line: PlanLine)}
+  <span class="alarm-head"><span class="alarm-name">{a.label}</span><span class="st {a.state}">{a.state}</span></span>
+  <span class="plan {line.tone}" data-plan data-tone={line.tone}>{line.text}</span>
+  <span class="why">{a.why}</span>
+{/snippet}
 
 <!-- WHAT STANDS IN A STATION — the boards panel.ts names for it. Keyed
      on the station, so a move from one to another opens the new
@@ -157,16 +195,17 @@
 
 <style>
   .company-back { display: inline-block; margin-bottom: var(--s2); color: var(--map-ink); font-size: 13px; }
-  .yard-root { padding: 0 32px 32px; }
-  /* On a phone the shell's own 16px gutter is the page's (styles.css). */
-  @media (max-width: 720px) { .yard-root { padding: 0 0 24px; } }
   .eyebrow { font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.3em; font-size: 10px; color: var(--map-muted); margin: 0; font-weight: 400; }
   .alarms { background: var(--map-surface); border: 1px solid var(--map-rule); border-top: 3px solid var(--map-ink); border-radius: var(--radius); padding: var(--s2) var(--s3); margin: var(--s2) 0; color: var(--map-ink); }
   .alarm { display: block; border-top: 1px solid var(--map-rule); padding: var(--s2) 0; color: var(--map-ink); text-decoration: none; }
   .alarm:first-of-type { border-top: 0; }
-  .alarm:hover .alarm-name { text-decoration: underline; }
+  a.alarm:hover .alarm-name { text-decoration: underline; }
   .alarm-head { display: flex; justify-content: space-between; gap: var(--s2); font-size: 13px; font-weight: 600; }
   .alarm .why { display: block; font-size: 12px; color: var(--map-muted); }
+  .alarm .plan { display: block; font-size: 12px; overflow-wrap: anywhere; }
+  .plan.muted { color: var(--map-muted); }
+  .plan.err { color: var(--map-bad-ink); font-weight: 600; }
+  .plan-packet { margin: var(--s2) 0 0; font-size: 12px; overflow-wrap: anywhere; }
   .st.troubled { color: var(--map-bad-ink); }
   .st.attention { color: var(--map-warn-ink); }
   .none { font-size: 12px; color: var(--map-muted); margin: var(--s1) 0; }

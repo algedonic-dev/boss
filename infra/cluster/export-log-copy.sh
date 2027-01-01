@@ -55,6 +55,9 @@
 
 set -euo pipefail
 
+# shellcheck source=infra/lib/audit-log-check.sh
+. "$(dirname "$0")/../lib/audit-log-check.sh"
+
 DB="${BOSS_DB:-boss}"
 OUT_DIR="${BOSS_EXPORT_DIR:-/var/backups/boss}"
 CREDENTIALS="/var/lib/boss/auth/credentials.toml"
@@ -94,8 +97,9 @@ for t in "${COPY_TABLES[@]}"; do
 done
 
 echo "==> chain integrity check (source)"
-/usr/local/bin/boss-audit-integrity-check --config /etc/boss-audit-integrity-check.toml \
-    || fail "source audit_log chain is broken — do NOT migrate; investigate first"
+refusal=$(audit_log_check_refusal source "do NOT migrate; investigate first" \
+    /usr/local/bin/boss-audit-integrity-check --config /etc/boss-audit-integrity-check.toml) \
+    || fail "$refusal"
 
 # Pending is the relay's own predicate — neither delivered nor dead-
 # lettered — and a dead letter is counted apart (backlog e22b692e). A

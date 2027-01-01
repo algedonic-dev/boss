@@ -202,6 +202,11 @@ boss-recovery-sheet.yaml pipeline
 # backup that names its dumps by instance is its own car.
 boss-backup.yaml pipeline
 
+# The live database's check of itself for damage (backlog 8eb77136, design
+# 61132475). PIPELINE because the design covers production's database only:
+# the playground's is rebuilt from seeds.
+boss-database-integrity.yaml pipeline
+
 # The node-maintenance namespace's one CronJob and its deny-all
 # NetworkPolicy (backlog 17f6170c): a daily fstrim of the BUILD NODE's
 # two filesystems, in the one namespace labelled `privileged` — which

@@ -183,9 +183,6 @@ impl super::GenerationAuthority for ServingAuthority {
         self.operation(move |s| s.register_group_collector(group, launch, intent))
             .await
     }
-    async fn register(&self, launch: Uuid, intent: serde_json::Value) -> Result<(), Refused> {
-        self.operation(move |s| s.register(launch, intent)).await
-    }
     async fn reserve_create(&self, launch: Uuid) -> Result<(), Refused> {
         self.operation(move |s| s.reserve_create(launch)).await
     }
@@ -230,6 +227,9 @@ impl super::GenerationAuthority for ServingAuthority {
         pod: serde_json::Value,
     ) -> Result<(), Refused> {
         self.operation(move |s| s.created(launch, job, pod)).await
+    }
+    async fn collector(&self, launch: Uuid) -> Result<Option<super::Collector>, Refused> {
+        self.operation(move |s| s.collector(launch)).await
     }
     async fn admit(
         &self,
@@ -1075,10 +1075,10 @@ mod tests {
             let original_policy = policy();
             let original_clock = super::super::ClockFact::authentication_wall().unwrap();
             store.change(|state| {
-                state.register(launch, json!({"intent":"original"}))?;
+                state.unlinked(launch, json!({"intent":"original"}));
                 state.created(launch, json!({"job":"original"}), json!({"pod":"original"}))?;
                 state.admit(launch, permit, json!({"invocation":permit,"serving_policy":original_policy,"authentication_clock":original_clock,"token":"synthetic-old-original"}))?;
-                if unknown_create { state.register(Uuid::new_v4(), json!({"native_create":"unknown"}))?; }
+                if unknown_create { state.unlinked(Uuid::new_v4(), json!({"native_create":"unknown"})); }
                 Ok(())
             }).unwrap();
             let lock = open(&store.root, "serving.lock", OFlags::RDWR | OFlags::CREATE).unwrap();
@@ -1138,7 +1138,10 @@ mod tests {
         let store = FileAuthority::initialize(&root, owner, installation, generation).unwrap();
         let launch = uuid::Uuid::new_v4();
         store
-            .change(|s| s.register(launch, json!({"intent":"original"})))
+            .change(|s| {
+                s.unlinked(launch, json!({"intent":"original"}));
+                Ok(())
+            })
             .unwrap();
         store
             .change(|s| s.created(launch, json!({"job":"original"}), json!({"pod":"original"})))
@@ -1164,7 +1167,7 @@ mod tests {
         assert!(reopened.read().unwrap().closure().unwrap() == &original);
         assert!(
             reopened
-                .change(|s| s.register(uuid::Uuid::new_v4(), json!({})))
+                .change(|s| s.register_compute_group(uuid::Uuid::new_v4(), json!({})))
                 .is_err()
         );
         assert!(
@@ -1205,8 +1208,11 @@ mod tests {
         let pod = Uuid::new_v4();
         let permit = Uuid::new_v4();
         authority
-            .register(launch, json!({"intent":"original"}))
-            .await
+            .store
+            .change(|s| {
+                s.unlinked(launch, json!({"intent":"original"}));
+                Ok(())
+            })
             .unwrap();
         authority
             .created(
@@ -1257,8 +1263,11 @@ mod tests {
             .serving(signed::terms(), Arc::new(signed::keys()))
             .unwrap();
         authority
-            .register(launch, json!({"unacknowledged":"create"}))
-            .await
+            .store
+            .change(|s| {
+                s.unlinked(launch, json!({"unacknowledged":"create"}));
+                Ok(())
+            })
             .unwrap();
         drop(authority);
         let replacement = FileAuthority::open(&unknown, owner, installation, generation)
@@ -1386,7 +1395,7 @@ mod tests {
         );
         assert!(
             authority
-                .register(uuid::Uuid::new_v4(), json!({}))
+                .register_compute_group(uuid::Uuid::new_v4(), json!({}))
                 .await
                 .is_err()
         );
@@ -1409,8 +1418,11 @@ mod tests {
                 .unwrap();
         let launch = uuid::Uuid::new_v4();
         authority
-            .register(launch, json!({"intent":"original"}))
-            .await
+            .store
+            .change(|s| {
+                s.unlinked(launch, json!({"intent":"original"}));
+                Ok(())
+            })
             .unwrap();
         authority
             .created(launch, json!({"job":"original"}), json!({"pod":"original"}))
@@ -1443,7 +1455,7 @@ mod tests {
         let pod_uid = Uuid::new_v4().to_string();
         let group = Uuid::new_v4();
         authority
-            .register_compute_group(group, json!({"intent":"original group"}))
+            .register_compute_group(group, json!({"intent":"original group","nonce":launch}))
             .await
             .unwrap();
         authority.start_compute_group(group).await.unwrap();
@@ -1553,8 +1565,11 @@ mod tests {
             .serving(signed::terms(), Arc::new(signed::keys()))
             .unwrap();
         authority
-            .register(launch, json!({"intent":"original"}))
-            .await
+            .store
+            .change(|s| {
+                s.unlinked(launch, json!({"intent":"original"}));
+                Ok(())
+            })
             .unwrap();
         authority
             .created(
@@ -1603,7 +1618,8 @@ mod tests {
     /// One serving authority with a started compute group and its collector
     /// launch created, plus a signed token that names the launch's own Pod.
     async fn collector_launch(name: &str) -> (FileAuthority, ServingAuthority, Uuid, Uuid, String) {
-        use crate::credentials::{broker_stage::tests as signed, generation::GenerationAuthority};
+        use crate::credentials::broker_stage::tests as signed;
+        use crate::credentials::generation::{GenerationAuthority, tests as facts};
         let root = boss_testing::scratch_dir(name);
         // mode-bits-ok: synthetic broker-only authority store
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1615,20 +1631,20 @@ mod tests {
         let (group, launch) = (Uuid::new_v4(), Uuid::new_v4());
         let pod_uid = Uuid::new_v4().to_string();
         authority
-            .register_compute_group(group, json!({"intent":"original group"}))
+            .register_compute_group(group, json!({"intent":"original group","nonce":launch}))
             .await
             .unwrap();
         authority.start_compute_group(group).await.unwrap();
         authority
-            .register_group_collector(group, launch, json!({"intent":"original"}))
+            .register_group_collector(group, launch, facts::declared())
             .await
             .unwrap();
         authority.reserve_create(launch).await.unwrap();
         authority
             .created(
                 launch,
-                json!({"job":"original"}),
-                json!({"metadata":{"uid":pod_uid}}),
+                facts::native_job("original-job"),
+                facts::native_pod(&pod_uid),
             )
             .await
             .unwrap();
@@ -1743,6 +1759,63 @@ mod tests {
         let closure = authority.closure().await.unwrap();
         closure.validate_bound(&authority.policy()).unwrap();
         assert_eq!(closure.completed_admissions.len(), 2);
+    }
+
+    /// A broker that stopped while the login was being read leaves a reader
+    /// that never finished. Its replacement cancels that reader and the group
+    /// stays open; only the collector proven gone ends it, and what ended it
+    /// is no collection: no publication can be judged by it (68e53553, S4).
+    #[tokio::test]
+    async fn a_read_cut_off_by_a_restart_ends_its_group_only_when_its_collector_is_gone() {
+        use crate::credentials::broker_stage::tests as signed;
+        use crate::credentials::generation::{GenerationAuthority, tests as facts};
+        let (retained, authority, group, launch, token) =
+            collector_launch("generation-cut-off-read").await;
+        let reader = Uuid::new_v4();
+        authority
+            .admit(launch, reader, json!({"invocation":reader,"token":token}))
+            .await
+            .unwrap();
+        authority.begin(launch, reader, reader).await.unwrap();
+        let delete = facts::delete_of("original-job");
+        let invocation = Uuid::new_v4();
+        assert!(
+            authority
+                .start_delete(launch, invocation, delete.clone())
+                .await
+                .is_err(),
+            "a collector being read is not stopped"
+        );
+        drop(authority);
+        let authority = retained
+            .serving(signed::terms(), Arc::new(signed::keys()))
+            .unwrap();
+        assert_eq!(authority.seal().await, Err(Refused), "the group is open");
+        authority
+            .start_delete(launch, invocation, delete)
+            .await
+            .unwrap();
+        assert_eq!(authority.seal().await, Err(Refused), "not proven gone yet");
+        let kept = authority.collector(launch).await.unwrap().unwrap();
+        let pod = kept.pod.unwrap();
+        let pod = pod["metadata"]["uid"].as_str().unwrap();
+        let proof = facts::gone(invocation, "original-job", pod);
+        authority
+            .finish_delete(launch, invocation, proof)
+            .await
+            .unwrap();
+        assert!(authority.completed_compute_group(group).await.is_err());
+        authority.seal().await.unwrap();
+        let closure = authority.closure().await.unwrap();
+        closure.validate_bound(&authority.policy()).unwrap();
+        assert_eq!(
+            closure.completed_admissions[&reader]["completion"]["cancelled_after_owner_exit"], true,
+            "the cut-off read is still told as one"
+        );
+        // Its own finish asked again is its answer, and changes nothing.
+        let end = closure.completed_admissions[&reader]["completion"].clone();
+        authority.finish(reader, end).await.unwrap();
+        assert!(authority.completed_compute_group(group).await.is_err());
     }
 
     /// Every file of one broker directory, by name, read as the store reads.

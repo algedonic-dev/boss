@@ -64,6 +64,38 @@ impl Audience {
             Self::Station(_) => "station",
         }
     }
+
+    /// The packet field an `individual` audience is BOUND to, when its
+    /// id is written as exactly `{metadata.<field>}` (backlog 65396fb4):
+    /// `{ individual = "{metadata.decider}" }` puts the step to whoever
+    /// the packet's `decider` names, so who is asked is chosen at filing
+    /// and recorded on the packet, where the protocol row cannot know it.
+    /// The token is the one `metadata_defaults` already binds a filer's
+    /// value with ([`crate::registry::missing_filer_fields`]); any other
+    /// id, or a token inside a longer string, names an actor literally.
+    pub fn bound_field(&self) -> Option<&str> {
+        let Self::Individual(id) = self else {
+            return None;
+        };
+        let field = id.trim().strip_prefix("{metadata.")?.strip_suffix('}')?;
+        let well_formed = !field.is_empty()
+            && field
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        well_formed.then_some(field)
+    }
+}
+
+/// The actor a packet's metadata names in `field`: a non-blank string,
+/// trimmed, or nobody. A list, a number or a blank names no one — the
+/// same reading the step doors give a blank holder (439ad3ed).
+pub fn bound_actor(job_metadata: &serde_json::Value, field: &str) -> Option<String> {
+    job_metadata
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// The step-metadata key the role arm and every `q.<role>.<kind>`
@@ -143,6 +175,11 @@ impl Selectors {
 /// legacy `authority_role` for a step that declares no audience).
 pub fn selectors_for(audience: &Audience) -> Selectors {
     match audience {
+        // Bound to a packet field: the ROW names no one, so no reader of
+        // the row (a station projection, the declared-executor door, a
+        // conversion) may take the token for an actor's id. The packet's
+        // value is read at materialisation ([`selectors_on`]).
+        Audience::Individual(_) if audience.bound_field().is_some() => Selectors::default(),
         Audience::Individual(id) => Selectors {
             // A blank names nobody, as it does at the step doors
             // (439ad3ed): stored, it is a holder no claim can displace.
@@ -166,10 +203,27 @@ pub fn selectors_for(audience: &Audience) -> Selectors {
     }
 }
 
+/// [`selectors_for`] on one packet: a bound `individual` audience
+/// resolves to the actor the packet's field names ([`bound_actor`]),
+/// every other audience exactly as [`selectors_for`] derives it.
+/// Materialisation asks this, so a step bound to `decider` is born
+/// assigned to the decider (backlog 65396fb4).
+pub fn selectors_on(audience: &Audience, job_metadata: &serde_json::Value) -> Selectors {
+    match audience.bound_field() {
+        Some(field) => Selectors {
+            assignee_id: bound_actor(job_metadata, field),
+            ..Default::default()
+        },
+        None => selectors_for(audience),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // crate pin — it reads both claim doors' source, so an edit to either
+    // can red it (backlog 9cda1e26)
     #[test]
     fn both_claim_authority_checks_use_the_shared_reading() {
         for (source, name) in [
@@ -304,6 +358,53 @@ mod tests {
                 station: Some("design-review".into()),
                 ..Default::default()
             }
+        );
+    }
+
+    /// Backlog 65396fb4: an individual audience written as exactly
+    /// `{metadata.<field>}` is bound to the packet; the row names no one,
+    /// and the packet's value is who the step is put to.
+    #[test]
+    fn a_bound_individual_names_whoever_the_packet_field_names() {
+        let bound = Audience::Individual("{metadata.decider}".into());
+        assert_eq!(bound.bound_field(), Some("decider"));
+        assert_eq!(
+            selectors_for(&bound),
+            Selectors::default(),
+            "the row names no one"
+        );
+        let on = |md: serde_json::Value| selectors_on(&bound, &md).assignee_id;
+        assert_eq!(
+            on(serde_json::json!({"decider": " emp-alice "})).as_deref(),
+            Some("emp-alice")
+        );
+        for nobody in [
+            serde_json::json!({}),
+            serde_json::json!({"decider": ""}),
+            serde_json::json!({"decider": "  "}),
+            serde_json::json!({"decider": ["emp-alice"]}),
+            serde_json::json!({"decider": 7}),
+        ] {
+            assert_eq!(on(nobody.clone()), None, "{nobody}");
+        }
+        // A literal id, a token inside prose, and a malformed token all
+        // name an actor literally, exactly as before.
+        for literal in [
+            "emp-david",
+            "ask {metadata.decider}",
+            "{metadata.}",
+            "{metadata.a b}",
+        ] {
+            let a = Audience::Individual(literal.into());
+            assert_eq!(a.bound_field(), None, "{literal}");
+            assert_eq!(
+                selectors_on(&a, &serde_json::json!({"decider": "x"})),
+                selectors_for(&a)
+            );
+        }
+        assert_eq!(
+            Audience::Role("{metadata.decider}".into()).bound_field(),
+            None
         );
     }
 

@@ -520,6 +520,51 @@ impl Stops {
     }
 }
 
+/// The names [`Stops::next`] answers, with their numbers.
+const STOP_SIGNALS: [(&str, libc::c_int); 3] = [
+    ("SIGINT", libc::SIGINT),
+    ("SIGTERM", libc::SIGTERM),
+    ("SIGHUP", libc::SIGHUP),
+];
+
+/// The stops this process ignores now, by name: HUP under `nohup`, INT in
+/// a script's background job. Read before [`Stops::listen`], which
+/// replaces an ignored signal's disposition like any other.
+pub(crate) fn ignored_stops() -> Vec<&'static str> {
+    let ignored = |signal| {
+        let mut now = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+        // SAFETY: with no new action the call only fills `now`, which is
+        // read after the call says it did.
+        unsafe {
+            libc::sigaction(signal, std::ptr::null(), now.as_mut_ptr()) == 0
+                && now.assume_init().sa_sigaction == libc::SIG_IGN
+        }
+    };
+    STOP_SIGNALS
+        .into_iter()
+        .filter(|&(_, signal)| ignored(signal))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// End this process BY the stop it heard, so its parent reads the signal
+/// it would have read had nothing listened: a shell stops the script it
+/// runs on a child that died of SIGINT, and not on one that exited 130.
+pub(crate) fn end_by_stop(name: &str) -> ! {
+    let signal = STOP_SIGNALS
+        .into_iter()
+        .find(|&(known, _)| known == name)
+        .map_or(libc::SIGTERM, |(_, signal)| signal);
+    // SAFETY: both calls take a valid signal number and no pointer; the
+    // default action of all three signals ends the process.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+    // Reached only when the signal is blocked.
+    std::process::exit(128 + signal)
+}
+
 impl Ending {
     /// Why this ending is a death, or `None` for a process that exited 0
     /// after printing a completed turn. Silence is refused like failure:
@@ -785,10 +830,66 @@ fn group_has_members(leader: u32) -> bool {
         .is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
 }
 
+/// Does a member of the group still run? One that has exited waits only to
+/// be reaped, for good where process 1 reaps no orphan, so
+/// each member's state is read from /proc (backlog 00b2b3a7). An unreadable
+/// entry leaves the kernel's answer standing unless that PID has gone.
+fn group_is_running(leader: u32) -> bool {
+    group_has_members(leader)
+        && std::fs::read_dir("/proc").map_or(true, |mut processes| {
+            processes.any(|process| {
+                let Ok(process) = process else {
+                    return true;
+                };
+                if !process
+                    .file_name()
+                    .as_encoded_bytes()
+                    .iter()
+                    .all(u8::is_ascii_digit)
+                {
+                    return false;
+                }
+                std::fs::read(process.path().join("stat")).map_or_else(
+                    |error| {
+                        error.kind() != std::io::ErrorKind::NotFound
+                            && error.raw_os_error() != Some(rustix::io::Errno::SRCH.raw_os_error())
+                    },
+                    |stat| runs_in_group(&stat, leader),
+                )
+            })
+        })
+}
+
+/// PURE: could this `/proc/<pid>/stat` line describe a live member of
+/// `group`? The kernel's ASCII fields follow the last `)`. The command
+/// name can contain both closing parentheses and non-UTF-8 bytes.
+fn runs_in_group(stat: &[u8], group: u32) -> bool {
+    let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
+        return true;
+    };
+    let mut fields = stat[close + 1..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = fields.next();
+    let Some(pgrp) = fields
+        .nth(1)
+        .and_then(|field| std::str::from_utf8(field).ok()?.parse::<u32>().ok())
+    else {
+        return true;
+    };
+    // State belongs to the thread-group leader. Field 20 (num_threads),
+    // 15 fields after pgrp, can show that other threads may still run.
+    pgrp == group
+        && !(matches!(state, Some(b"Z" | b"X")) && matches!(fields.nth(14), Some(b"0" | b"1")))
+}
+
 /// STOP EVERYTHING THE LAUNCH STARTED (review f7f0b689, B3): TERM to the
 /// process group, `grace` for it to go, then KILL. The leader is reaped
-/// here as it exits — an unreaped leader keeps its group alive in the
-/// kernel's eyes.
+/// here AFTER the last signal: unreaped, it keeps the group's id its own,
+/// so the KILL cannot reach a group that took the number after the TERM
+/// emptied this one (backlog bf860da3, review 9a7ca8ed F2). Whether a
+/// member still runs is read from /proc, where an exited leader does not
+/// count.
 ///
 /// It used to be one `start_kill` on one pid, and an ordinary background
 /// child survived in the attempt's worktree, still carrying BOSS_ACTOR
@@ -797,12 +898,12 @@ fn group_has_members(leader: u32) -> bool {
 /// WHAT ESCAPES: a descendant that left the group (setsid, setpgid).
 /// Nothing here can name it, and the receipt does not claim otherwise.
 ///
-/// The group is signalled by the leader's pid after the leader may have
-/// been reaped. A group id cannot be reused while any member remains,
-/// and with none remaining the signal answers "no such group"; the id
-/// being handed to an unrelated new group leader in the milliseconds
-/// between would need the pid space to wrap in that time.
-async fn stop_group(
+/// A caller that has ALREADY reaped the leader, as `--launch` has when
+/// the process exited by itself, does not hold the id. A group id cannot
+/// be reused while any member remains, and with none remaining the signal
+/// answers "no such group"; the id being handed to an unrelated new group
+/// leader in the time between would need the pid space to wrap in it.
+pub(crate) async fn stop_group(
     child: &mut tokio::process::Child,
     leader: Option<u32>,
     grace: std::time::Duration,
@@ -826,21 +927,22 @@ async fn stop_group(
         }
         let until = tokio::time::Instant::now() + grace;
         loop {
-            let _ = child.try_wait();
-            if !group_has_members(leader) || tokio::time::Instant::now() >= until {
+            if !group_is_running(leader) || tokio::time::Instant::now() >= until {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if !group_has_members(leader) {
+        if !group_is_running(leader) {
             break;
         }
     }
+    let _ = child.try_wait();
     json!({
         "group": leader,
         "signalled": signalled,
         "signal_error": failed,
-        // After KILL a member can only be exiting or unreaped.
+        // The kernel can still count unreaped members after TERM or KILL.
+        // This asks with signal 0, which is delivered to nobody.
         "members_left_unreaped": group_has_members(leader),
     })
 }
@@ -859,7 +961,7 @@ async fn stop_group(
 /// declared AFTER the child, so it drops first, while the unreaped
 /// leader still holds the group's id. What escapes it is what escapes
 /// [`stop_group`], and a verb that is KILLED drops nothing.
-struct StopOnDrop(Option<u32>);
+pub(crate) struct StopOnDrop(pub(crate) Option<u32>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -2482,7 +2584,7 @@ esac
             summary: "s".into(),
             spend_usd: None,
             tokens: None,
-            meter: Some(metered),
+            meter: crate::dispatch::ReportMeter::Measured(Box::new(metered)),
         };
         assert_eq!(crate::dispatch::report_patch(&report)["tokens"], 1200);
         let observed = crate::dispatch::model_observed(&filed, &report);
@@ -2557,13 +2659,13 @@ esac
             summary: "s".into(),
             spend_usd: None,
             tokens: Some(crate::dispatch::Tokens::Total(5)),
-            meter: None,
+            meter: crate::dispatch::ReportMeter::Unavailable(None),
         };
         let observed = crate::dispatch::model_observed(&filed, &report);
         assert_eq!(observed["observed"], Value::Null);
         assert_eq!(
             observed["says"],
-            "declared gpt-6.1-sol, observed unknown (the run was not metered: no transcript was read)"
+            "declared gpt-6.1-sol, observed unknown (no transcript was read)"
         );
     }
 
@@ -2908,13 +3010,76 @@ esac
         );
     }
 
+    #[test]
+    fn proc_stat_keeps_a_terminal_leader_with_other_threads() {
+        // Fields 3–20, ending with num_threads.
+        for state in ["Z", "X"] {
+            for (threads, running) in [("0", false), ("1", false), ("2", true), ("?", true)] {
+                let stat =
+                    format!("42 (fixture) {state} 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads}");
+                assert_eq!(runs_in_group(stat.as_bytes(), 42), running, "{stat}");
+            }
+        }
+    }
+
+    #[test]
+    fn proc_stat_reads_fields_after_the_raw_command_name() {
+        let stat = b"42 (fixture) \xff) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1";
+        assert!(runs_in_group(stat, 42));
+        assert!(!runs_in_group(stat, 43));
+    }
+
+    #[test]
+    fn proc_stat_keeps_stopped_or_unresolved_members() {
+        for state in ["D", "T", "t"] {
+            let stat = format!("42 (fixture) {state} 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1");
+            assert!(runs_in_group(stat.as_bytes(), 42), "{stat}");
+        }
+        assert!(runs_in_group(b"42 (fixture) Z 1 42", 42));
+        assert!(runs_in_group(b"42 (fixture) Z 1", 42));
+    }
+
+    /// AN EXITED MEMBER DOES NOT RUN (backlog 00b2b3a7). An orphan is
+    /// reaped by process 1, and a build worker's process 1 is a `sleep`
+    /// that reaps none: a group whose every member had exited on TERM was
+    /// waited on for its whole grace and then sent KILL. A live member
+    /// beside an exited leader still counts.
+    #[test]
+    fn a_group_runs_while_one_member_does_and_not_for_an_unreaped_one() {
+        use std::os::unix::process::CommandExt;
+        for (script, running) in [("exit 0", false), ("sleep 60 & exit 0", true)] {
+            let mut leader = std::process::Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = leader.id();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while alive(&pid.to_string()) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let read = (group_has_members(pid), group_is_running(pid));
+            let _ = signal_group(pid, rustix::process::Signal::KILL);
+            leader.wait().unwrap();
+            assert_eq!(read, (true, running), "{script}");
+        }
+    }
+
+    /// The grace of a test that asserts TERM ALONE ended a group. It ends as
+    /// soon as the group has gone, so only a failure spends it; a short one
+    /// was outlasted on a loaded gate machine and KILL was sent (backlog
+    /// 8d8ac0a9, gate 9e165f79). Under the 30 s of the fixture's own child,
+    /// which would otherwise leave by itself and read as stopped.
+    const TERM_IS_ENOUGH: std::time::Duration = std::time::Duration::from_secs(20);
+
     /// B3 (review f7f0b689). The bound stops the launched process AND
     /// what it started: an ordinary background child used to survive in
     /// the attempt's worktree, still carrying BOSS_ACTOR and
     /// BOSS_AGENT_RUN, after the run was recorded `died`.
     #[tokio::test]
     async fn the_bound_stops_every_process_of_the_launched_group() {
-        let world = World::new("dispatch-launch-hang-child", "hang-with-child", 500);
+        let mut world = World::new("dispatch-launch-hang-child", "hang-with-child", 500);
+        world.request.grace = TERM_IS_ENOUGH;
         let (base, _log, run) =
             keeping_stub(packet_without_projection(), reviewer_row(), live_agents()).await;
         let d = dispatch(&base, &world, Some("gpt-6.1-sol"), true)
@@ -3052,7 +3217,7 @@ esac
         boss_testing::reexec::ready();
         std::fs::write(tell.join("phase"), "fixture setup").unwrap();
         let mut world = World::new("dispatch-launch-verb", "hang", 60_000);
-        world.request.grace = std::time::Duration::from_millis(500);
+        world.request.grace = TERM_IS_ENOUGH;
         // This process IS the verb: it takes its own stop, as the verb does.
         world.request.heed_stops = true;
         let (base, log, run) =

@@ -128,10 +128,11 @@ fn run_state_words(run: &Value) -> (bool, String) {
         // words say what the car waits on instead.
         "delivered" => {
             let verdict = s(run, "verdict");
-            let waits = match verdict {
-                "release" => ", awaits boarding",
-                "changes" => ", awaits repair",
-                _ => "",
+            let waits = match (verdict, run.get("hold").and_then(Value::as_str)) {
+                ("release", Some(hold)) if !hold.is_empty() => format!(", held ({hold})"),
+                ("release", _) => ", awaits boarding".to_string(),
+                ("changes", _) => ", awaits repair".to_string(),
+                _ => String::new(),
             };
             (
                 false,
@@ -305,6 +306,28 @@ fn carried_tally(n: usize) -> String {
     }
 }
 
+/// Each band holding more open backlog items than its `max_open`, as
+/// `Critical 12/10` (design fe4a08fc D3); empty when none does.
+fn over_limit(rows: &[Value]) -> String {
+    let Ok(bands) = priority::bands() else {
+        return String::new();
+    };
+    bands
+        .all()
+        .iter()
+        .filter_map(|band| {
+            let max = usize::from(band.max_open?);
+            let held = rows
+                .iter()
+                .filter(|r| s(r, "kind") == "backlog-item")
+                .filter_map(|r| priority::on_wire(&r["priority"]))
+                .filter(|p| bands.band_of(p.number()).is_ok_and(|b| b.name == band.name))
+                .count();
+            (held > max).then(|| format!(" — {} {held}/{max}, over its limit", band.label))
+        })
+        .collect()
+}
+
 /// OUTRANKS REGULAR ORDER — every open packet whose priority drains
 /// before standard, oldest first, where it stands.
 pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
@@ -365,9 +388,10 @@ pub(crate) fn outranks_lines(map: &Value, carried: &Carried) -> Vec<String> {
         })
         .count();
     let mut out = vec![format!(
-        "  OUTRANKS REGULAR ORDER — {} ({}), oldest first{}{}{}{}{}",
+        "  OUTRANKS REGULAR ORDER — {} ({}), oldest first{}{}{}{}{}{}",
         rows.len(),
         tally.join(", "),
+        over_limit(rows),
         match stalled {
             0 => String::new(),
             n => format!(" — {n} STALLED: claimed, nobody on it"),
@@ -464,9 +488,11 @@ pub(crate) fn needs_you_lines(read: &Result<Value, String>, carried: &Carried) -
         .collect();
     let who = for_whom(body);
     if rows.is_empty() {
-        return vec![format!(
-            "  NEEDS YOU — nothing: no ready/active step is for {who}"
-        )];
+        // No rows of a cut answer is not an empty queue (backlog 9061a253).
+        return vec![match for_me_cut(body) {
+            Some(why) => format!("  NEEDS YOU — unread for {who}: {why}"),
+            None => format!("  NEEDS YOU — nothing: no ready/active step is for {who}"),
+        }];
     }
     let rank = priority_rank;
     let car = |r: &Value| car_for(carried, s(r, "job_id"));
@@ -1002,7 +1028,10 @@ mod tests {
     /// Car 2b-1 of design 67f17da0 (backlog 9ca42fe5): the drain rank
     /// reads the row's priority through `boss_core::priority`, so every
     /// stored word ranks as the number it migrates to (D6), and a row
-    /// with no priority or an unknown one as standard.
+    /// with no priority or an unknown one as standard. A band's name
+    /// ranks as that band's default, as the wire stores it (D4, car
+    /// b12e7aaa: until then `high` was this test's unknown word, and
+    /// gate a18401a0 went red on it reading 500).
     #[test]
     fn the_drain_rank_reads_every_stored_word_as_its_number() {
         let row = |p: serde_json::Value| serde_json::json!({ "priority": p });
@@ -1011,7 +1040,9 @@ mod tests {
             (serde_json::json!("urgent"), 800),
             (serde_json::json!("standard"), 200),
             (serde_json::json!("scheduled"), 100),
-            (serde_json::json!("high"), 200),
+            (serde_json::json!("critical"), 800),
+            (serde_json::json!("high"), 500),
+            (serde_json::json!("elevated"), 200),
             (serde_json::Value::Null, 200),
         ] {
             let rank = super::priority_rank(&row(p.clone()));
@@ -1062,11 +1093,16 @@ mod tests {
             rank(serde_json::json!(200)),
             rank(serde_json::json!("standard"))
         );
-        // No priority, or one that is neither a word nor a number in
-        // range, ranks standard: ordering decides who goes first.
+        // A band's name drains by its default: high (500) ahead of
+        // standard, behind a 650 (D4, car b12e7aaa).
+        assert!(rank(serde_json::json!("high")) < rank(serde_json::json!("standard")));
+        assert!(rank(serde_json::json!(650)) < rank(serde_json::json!("high")));
+        // No priority, or one that is neither a word, a band name nor
+        // a number in range, ranks standard: ordering decides who goes
+        // first.
         for unread in [
             serde_json::Value::Null,
-            serde_json::json!("high"),
+            serde_json::json!("elevated"),
             serde_json::json!(1001),
         ] {
             assert_eq!(
@@ -1196,6 +1232,27 @@ mod tests {
         assert_eq!(span(120), "2h");
         assert_eq!(span(412), "6h52m");
         assert_eq!(span(5 * 24 * 60 + 7), "5d");
+    }
+
+    /// Past its limit a band says so in the header (design fe4a08fc D3);
+    /// only backlog items count, so ten and an incident say nothing.
+    #[test]
+    fn a_band_past_its_limit_says_so_in_the_header() {
+        let header = |items: usize| {
+            let row = |kind: &str, n: usize| {
+                json!({"id": format!("item-{n}"), "kind": kind, "title": "t",
+                       "priority": 800, "age_minutes": 5, "at": null})
+            };
+            let mut rows: Vec<Value> = (0..items).map(|n| row("backlog-item", n)).collect();
+            rows.push(row("incident", 99));
+            outranks_lines(&json!({ "outranks": rows }), &Carried::new()).remove(0)
+        };
+        assert!(!header(10).contains("limit"), "{}", header(10));
+        assert!(
+            header(12).contains(" — Critical 12/10, over its limit"),
+            "{}",
+            header(12)
+        );
     }
 
     #[test]
@@ -1330,6 +1387,19 @@ mod tests {
         let lines = outranks_lines(&map, &Carried::new());
         assert!(!lines[0].contains("STALLED"), "{lines:?}");
         assert!(!lines[1].contains("STALLED"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_delivered_release_names_the_hold_placed_after_it() {
+        assert_eq!(
+            run_reading(&json!({"state": "delivered", "run": "e4114ab0-c60a-4c84",
+                                "verdict": "release", "head": "36370f8e517616a7d2ac",
+                                "hold": "boarding refused"})),
+            (
+                false,
+                "run e4114ab0 delivered RELEASE at 36370f8e, held (boarding refused)".to_string()
+            )
+        );
     }
 
     /// THE RUN LINE SAYS HOW ITS PACKET WAS CHOSEN (backlog c9dd306a):
@@ -1916,6 +1986,20 @@ mod tests {
         assert!(
             lines.iter().any(|l| l.contains("CUT: 1 of at least 2")),
             "{lines:?}"
+        );
+        let none = needs_you_lines(
+            &Ok(json!({
+                "for": { "ids": ["agent-claude"], "roles": [] },
+                "data": [], "total": 2, "truncated": true,
+            })),
+            &Carried::new(),
+        );
+        assert_eq!(
+            none,
+            vec![
+                "  NEEDS YOU — unread for agent-claude: 0 of at least 2 rows shown — the answer \
+                 was cut at its limit"
+            ]
         );
         // An older server: no flag, and the page full.
         let old_full = json!({ "data": rows(FOR_ME_LIMIT), "total": FOR_ME_LIMIT });

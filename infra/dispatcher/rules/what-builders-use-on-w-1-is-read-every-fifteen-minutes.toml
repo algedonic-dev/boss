@@ -1,0 +1,35 @@
+# Read what the builder workers on w-1 use every fifteen minutes, for the
+# one-day trial of a fifth builder place there (backlog 9dda3cad; David,
+# 2026-12-30: yes to the trial).
+#
+# WHY IT IS BACK. Version 1 measured the day that set four places (backlog
+# 3469d336) and was deleted when it had. The trial is judged beside that
+# day, so it needs the same reading. Version 2, because the seeder leaves a
+# version it has retired alone.
+#
+# WHAT IT YIELDS. 96 readings a day, each with every running worker's and
+# gate's CPU rate and working set, and the node's totals. They are points,
+# not peaks: compare p95 with p95.
+#
+# WHY FIFTEEN MINUTES, AND NO GUARD: as its sibling
+# `a-capacity-refusal-on-the-build-node-is-read-every-fifteen-minutes`
+# says, for the same runner and the same kind of short read.
+#
+# IT ENDS WITH THE TRIAL. The car that records David's answer deletes this
+# file.
+[[rule]]
+name = "what-builders-use-on-w-1-is-read-every-fifteen-minutes"
+why = """
+A TIMER: "fifteen minutes passed" is no packet's event, and what a
+running Pod uses is a LEVEL outside the system (EXTERNAL INGRESS), which
+no Workflow consequence can observe. Asked for on backlog 9dda3cad, whose
+finish line compares a day of five builder places with the day before. It files the read-only
+node-pods verb for the forge. One firing spawns one ops-request; it adds
+no routing.
+"""
+schedule = { cadence = "every-15-minutes", anchor_date = "2026-12-29" }
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+[[rule.do]]
+handler = "jobs.spawn"
+args = { kind = '"ops-request"', subject_kind = '"custom"', subject = '"builder-use-w-1"', title = '"read what the builder workers on w-1 use"', "metadata.host" = '"forge"', "metadata.verb" = '"node-pods"', "metadata.args" = '["w-1"]', "metadata.area" = '"platform"' }

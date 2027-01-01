@@ -55,7 +55,7 @@ const queueReads = (head: number): Readonly<Record<string, ReturnType<typeof que
 
 const flowRead = () => ({
   basis: 'step-window-v1', window_hours: 24, as_of: new Date().toISOString(), total: 6,
-  data: [['engineering', 5, 4], ['gates', 3, 2], ['loading-dock', 2, 0], ['design', 0, 0], ['forge', 1, 1], ['probe-shed', 0, 0]].map(([station, arrived, departed]) => ({
+  data: [['engineering', 5, 4], ['gates', 3, 2], ['loading-dock', 2, 0], ['architecture', 0, 0], ['forge', 1, 1], ['probe-shed', 0, 0]].map(([station, arrived, departed]) => ({
     station, kind: 'group', basis: 'step-window-v1', arrived, departed, served: departed, net: Number(arrived) - Number(departed), unavailable_reason: null,
   })),
 });
@@ -135,7 +135,7 @@ const builderFeedLoad = (feed: unknown) => {
 };
 
 const feedAt = '2026-11-27T12:00:00Z';
-const fullFeed = { limit: 6, count: 6, room: 0, may_start: false, fed_by: ['forge'], unread: [], read_at: feedAt };
+const fullFeed = { limit: 6, count: 6, room: 0, may_start: false, fed_by: ['forge'], urgent_pass: { held_by: null }, unread: [], read_at: feedAt };
 
 test('both stations show the receiving bay’s served builder feed', async ({ page }) => {
   let feed = fullFeed;
@@ -144,8 +144,9 @@ test('both stations show the receiving bay’s served builder feed', async ({ pa
   const reading = page.locator('[data-builder-feed="gates"]');
   await expect(reading).toContainText('6 of 6');
   await expect(reading).toContainText('Full');
-  await expect(reading).toContainText('Advisory');
-  await expect(reading).toContainText('A build or repair would wait at this limit');
+  await expect(reading).not.toContainText('Advisory');
+  await expect(reading).toContainText('A new build or repair waits until there is room');
+  await expect(reading).toContainText('One urgent build may still start');
   await expect(reading.locator('time')).toHaveAttribute('datetime', feedAt);
 
   feed = { ...fullFeed, count: 0, may_start: true, room: 6 };

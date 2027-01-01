@@ -21,9 +21,14 @@
 //! THE CONDITION. A request is WAITING while its `execute` step is
 //! `ready` or `active` — the two states the runner takes (a request
 //! still pending its passkey approval is waiting on a person, not on
-//! the runner, and its wait starts when the approval lands). A host's
-//! queue has STALLED when its oldest waiting request has waited longer
-//! than [`STALL_AFTER_S`]. One key per host, `ops_queue:<host>`, deduped
+//! the runner, and its wait starts when the approval lands). An `active`
+//! one the runner has recorded `execute_outcome_unknown` on is not
+//! waiting on it either: the runner claimed it, never answered, and will
+//! never run it again, so only a person can settle it. It is counted and
+//! named apart ([`HostQueue::outcome_unknown`]); while it was counted as
+//! waiting, one node shutdown stood this alarm up for good (backlog
+//! 789a960c, 2026-12-27). A host's queue has STALLED when its oldest
+//! waiting request has waited longer than [`STALL_AFTER_S`]. One key per host, `ops_queue:<host>`, deduped
 //! by `estate_finding` the sensor.poll way: raised once, refreshed only
 //! when the diagnosis changes, withdrawn through
 //! `common::retraction` (a2d8bad3) when the queue drains.
@@ -127,6 +132,10 @@ const ALARM_PAGE: usize = 1000;
 /// one train's probes plus slack.
 const ANSWER_PAGE: usize = 20;
 
+/// How many outcome-unknown requests are named by id; the count is
+/// always whole, so the alarm's text stays bounded.
+const NAMED_AT_MOST: usize = 5;
+
 /// The finding key for one host.
 pub fn finding_key(host: &str) -> String {
     format!("{FINDING_PREFIX}{host}")
@@ -144,6 +153,9 @@ pub struct HostQueue {
     pub open: usize,
     /// Of those, the ones whose `execute` step the runner may take.
     pub waiting: usize,
+    /// Open requests the runner claimed and never answered: they wait on
+    /// a person, and are never aged or counted in `waiting`.
+    pub outcome_unknown: Vec<String>,
     /// Waiting requests with no readable start — counted, never aged
     /// (`date -d ''` answers midnight; so would a guess here).
     pub unaged: usize,
@@ -162,6 +174,24 @@ impl HostQueue {
     /// Has this queue stalled at `now`?
     pub fn stalled(&self, now: DateTime<Utc>) -> bool {
         self.oldest_wait_s(now).is_some_and(|w| w > STALL_AFTER_S)
+    }
+
+    /// The requests that wait on a person, as a clause that follows the
+    /// queue's other counts; empty when there are none.
+    fn on_a_person(&self) -> String {
+        let n = self.outcome_unknown.len();
+        if n == 0 {
+            return String::new();
+        }
+        let named = self.outcome_unknown[..n.min(NAMED_AT_MOST)].join(", ");
+        let more = match n.saturating_sub(NAMED_AT_MOST) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        format!(
+            ", {n} waiting on a person (claimed by the runner, outcome unknown, never run \
+             again: {named}{more})"
+        )
     }
 }
 
@@ -182,13 +212,32 @@ fn status_of(step: &Json) -> Option<&str> {
     step.get("status").and_then(Json::as_str)
 }
 
+/// Whose move an open request is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitsOn {
+    Runner,
+    /// Claimed by the runner, never answered, and recorded as such.
+    PersonToSettle,
+    /// Not the runner's yet (or any more), as its steps say.
+    Neither,
+}
+
 /// Is this request the runner's to take? Its `execute` step is `ready`
 /// or `active` — the two the runner walks (`ops-runner.sh`, the
-/// `case "$step_status"` that skips everything else).
-fn is_waiting(job: &Json) -> bool {
-    step(job, "execute")
-        .and_then(status_of)
-        .is_some_and(|s| s == "ready" || s == "active")
+/// `case "$step_status"` that skips everything else) — unless it is
+/// `active` under the runner's own record that its outcome is unknown,
+/// which every later pass holds without running (`ops-runner.sh`,
+/// "CLAIMED, THEN SILENCE"). A `ready` one is taken with or without that
+/// record, so it still waits on the runner.
+fn waits_on(job: &Json) -> WaitsOn {
+    let unknown = job
+        .pointer("/metadata/execute_outcome_unknown")
+        .is_some_and(|v| !v.is_null());
+    match step(job, "execute").and_then(status_of) {
+        Some("active") if unknown => WaitsOn::PersonToSettle,
+        Some("ready" | "active") => WaitsOn::Runner,
+        _ => WaitsOn::Neither,
+    }
 }
 
 /// When a waiting request started waiting on the RUNNER: the passkey
@@ -218,15 +267,20 @@ pub fn queues(open: &[Json]) -> BTreeMap<String, HostQueue> {
             host: host.to_string(),
             open: 0,
             waiting: 0,
+            outcome_unknown: Vec::new(),
             unaged: 0,
             oldest: None,
         });
         q.open += 1;
-        if !is_waiting(job) {
-            continue;
-        }
-        q.waiting += 1;
         let id = job.get("id").and_then(Json::as_str).unwrap_or_default();
+        match waits_on(job) {
+            WaitsOn::Runner => q.waiting += 1,
+            WaitsOn::PersonToSettle => {
+                q.outcome_unknown.push(id.to_string());
+                continue;
+            }
+            WaitsOn::Neither => continue,
+        }
         match waiting_since(job) {
             None => q.unaged += 1,
             Some(since) => {
@@ -346,7 +400,7 @@ pub fn alarm_body(f: &Finding, owner: &str, now: DateTime<Utc>) -> Json {
     };
     let detail = format!(
         "Raised by ops.queue.alarm (backlog a45b38c1) at {}: the ops-request queue for host \
-         `{host}` has {} open, {} waiting on the runner, and the oldest waiting request \
+         `{host}` has {} open, {} waiting on the runner{}, and the oldest waiting request \
          ({oldest_id}) has waited {} s — past the {STALL_AFTER_S} s bound ({STALL_CADENCES} of \
          the runner's {RUNNER_CADENCE_S} s cadence, calibrated on the week's queued_s series). \
          {why} This alarm refuses nothing; it is withdrawn when the host's oldest waiting \
@@ -354,6 +408,7 @@ pub fn alarm_body(f: &Finding, owner: &str, now: DateTime<Utc>) -> Json {
         now.to_rfc3339(),
         f.queue.open,
         f.queue.waiting,
+        f.queue.on_a_person(),
         f.oldest_wait_s,
     );
     let metadata = json!({
@@ -366,6 +421,7 @@ pub fn alarm_body(f: &Finding, owner: &str, now: DateTime<Utc>) -> Json {
         "detail": detail,
         "queue_depth": f.queue.open,
         "waiting": f.queue.waiting,
+        "outcome_unknown": f.queue.outcome_unknown.len(),
         "unaged": f.queue.unaged,
         "oldest_request": oldest_id,
         "oldest_wait_s": f.oldest_wait_s,
@@ -383,7 +439,7 @@ pub fn alarm_body(f: &Finding, owner: &str, now: DateTime<Utc>) -> Json {
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -462,8 +518,9 @@ fn recovery_evidence(q: Option<&HostQueue>, host: &str, now: DateTime<Utc>) -> S
             None => format!("{} open and none of them waiting on the runner", q.open),
         },
     };
+    let person = q.map(HostQueue::on_a_person).unwrap_or_default();
     format!(
-        "ops.queue.alarm read the ops-request queue for host `{host}` at {}: {state}; the \
+        "ops.queue.alarm read the ops-request queue for host `{host}` at {}: {state}{person}; the \
          condition this alarm carried no longer holds.",
         now.to_rfc3339()
     )
@@ -541,10 +598,11 @@ impl OpsQueueAlarm {
         let occ = Occurrence::new(
             now.to_rfc3339(),
             format!(
-                "{}: {} open, {} waiting, oldest {}s",
+                "{}: {} open, {} waiting{}, oldest {}s",
                 f.condition.reason(),
                 f.queue.open,
                 f.queue.waiting,
+                f.queue.on_a_person(),
                 f.oldest_wait_s
             ),
         );
@@ -668,6 +726,7 @@ impl Handler for OpsQueueAlarm {
             tracing::info!(
                 host = %host,
                 open = q.map_or(0, |q| q.open),
+                outcome_unknown = ?q.map(|q| &q.outcome_unknown),
                 oldest_wait_s = ?q.and_then(|q| q.oldest_wait_s(now)),
                 outcome,
                 "ops.queue.alarm"
@@ -792,6 +851,40 @@ mod tests {
         assert!(!q.stalled(at(NOW)));
     }
 
+    /// A request the runner claimed under a passkey approval and never
+    /// answered: its execute is active and `ops-runner.sh` has written
+    /// its record on it (1c4b830e, 2026-12-27).
+    fn outcome_unknown(id: &str, host: &str, opened_at: &str) -> Json {
+        let mut job = request(id, host, opened_at, "active");
+        job["metadata"]["execute_outcome_unknown"] =
+            json!({"state": "claimed, outcome unknown", "runner_host": host});
+        job
+    }
+
+    /// The runner never takes such a request again, so it is not the
+    /// runner's to drain (backlog 789a960c). The same request without
+    /// the record still counts, and so does one whose execute was put
+    /// back to `ready`: the runner takes that one, record or not.
+    #[test]
+    fn a_claimed_request_of_unknown_outcome_does_not_wait_on_the_runner() {
+        const LONG_AGO: &str = "2026-09-23T08:00:00Z";
+        let q = &queues(&[outcome_unknown("u", "forge", LONG_AGO)])["forge"];
+        assert_eq!((q.open, q.waiting, q.unaged), (1, 0, 0));
+        assert_eq!(q.oldest, None);
+        assert!(!q.stalled(at(NOW)));
+        assert_eq!(q.outcome_unknown, ["u"]);
+
+        let mut cleared = outcome_unknown("n", "forge", LONG_AGO);
+        cleared["metadata"]["execute_outcome_unknown"] = Json::Null;
+        let mut put_back = outcome_unknown("r", "forge", LONG_AGO);
+        put_back["steps"][2]["status"] = json!("ready");
+        for counted in [request("a", "forge", LONG_AGO, "active"), cleared, put_back] {
+            let q = &queues(std::slice::from_ref(&counted))["forge"];
+            assert_eq!((q.open, q.waiting), (1, 1), "{counted}");
+            assert!(q.stalled(at(NOW)), "{counted}");
+        }
+    }
+
     #[test]
     fn the_bound_is_strict() {
         let q = &queues(&[request("a", "forge", "2026-09-23T09:55:00Z", "ready")])["forge"];
@@ -845,7 +938,7 @@ mod tests {
         };
         let b = alarm_body(&f, "emp-owner", at(NOW));
         assert_eq!(b["kind"], "backlog-item");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["metadata"]["estate_finding"], "ops_queue:forge");
         assert_eq!(b["metadata"]["scope"], SCOPE);
         assert_eq!(b["metadata"]["condition"], "silent");
@@ -977,6 +1070,83 @@ mod tests {
         assert_eq!(sent[0].1["cleared_by"], CLEARED_BY);
         assert_eq!(sent[1].0, "PUT /api/jobs/al-1/steps/al-1-triage");
         assert_eq!(sent[1].1, json!({"status": "completed"}));
+    }
+
+    #[test]
+    fn the_named_requests_are_bounded_and_their_count_is_not() {
+        let said = |n: usize| {
+            let open: Vec<Json> = (0..n)
+                .map(|i| outcome_unknown(&format!("u-{i}"), "forge", "2026-09-23T08:00:00Z"))
+                .collect();
+            queues(&open)["forge"].on_a_person()
+        };
+        assert!(said(NAMED_AT_MOST).ends_with("u-3, u-4)"));
+        let more = said(NAMED_AT_MOST + 2);
+        assert!(more.contains("7 waiting on a person"), "{more}");
+        assert!(more.ends_with("u-4 and 2 more)"), "{more}");
+    }
+
+    /// Backlog 789a960c, replayed: the one request behind the alarm waits
+    /// on a person, so the alarm is withdrawn by the same count that
+    /// raised it, and says which request is left and who it waits on.
+    #[tokio::test]
+    async fn an_alarm_over_an_outcome_unknown_request_is_withdrawn_and_names_it() {
+        let stub = listing_stub::serve(vec![
+            (
+                OPEN_Q,
+                listing(vec![outcome_unknown(
+                    "u-1",
+                    "forge",
+                    "2026-09-23T08:00:00Z",
+                )]),
+            ),
+            (
+                ALARMS,
+                listing(vec![alarm_row(Condition::NotDraining.reason(), "ready")]),
+            ),
+            (CLOSED_Q, listing(vec![])),
+        ])
+        .await;
+        handler(&stub).invoke(&[], &ctx()).await.unwrap();
+        let sent = stub.sent();
+        assert_eq!(sent.len(), 2, "the merge, then the flip: {sent:?}");
+        assert_eq!(sent[0].0, "PATCH /api/jobs/al-1/steps/al-1-triage/metadata");
+        assert_eq!(sent[0].1["disposition"], "stale");
+        let said = sent[0].1.to_string();
+        assert!(said.contains("1 waiting on a person"), "{said}");
+        assert!(said.contains("u-1"), "{said}");
+        assert_eq!(sent[1].0, "PUT /api/jobs/al-1/steps/al-1-triage");
+    }
+
+    /// Beside a request that really is stalled, it is counted apart: it
+    /// is not the oldest waiting one however long it has stood.
+    #[tokio::test]
+    async fn a_stall_beside_an_outcome_unknown_request_names_both() {
+        let stub = listing_stub::serve(vec![
+            (
+                OPEN_Q,
+                listing(vec![
+                    outcome_unknown("u-1", "forge", "2026-09-23T08:00:00Z"),
+                    request("a", "forge", "2026-09-23T09:50:00Z", "active"),
+                ]),
+            ),
+            (ALARMS, listing(vec![])),
+            (CLOSED_Q, listing(vec![])),
+        ])
+        .await;
+        handler(&stub).invoke(&[], &ctx()).await.unwrap();
+        let sent = stub.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let md = &sent[0].1["metadata"];
+        assert_eq!(md["queue_depth"], 2);
+        assert_eq!(md["waiting"], 1);
+        assert_eq!(md["oldest_request"], "a");
+        assert_eq!(md["oldest_wait_s"], 600);
+        assert_eq!(md["outcome_unknown"], 1);
+        let detail = md["detail"].as_str().unwrap();
+        assert!(detail.contains("1 waiting on the runner"), "{detail}");
+        assert!(detail.contains("1 waiting on a person"), "{detail}");
+        assert!(detail.contains("u-1"), "{detail}");
     }
 
     #[tokio::test]

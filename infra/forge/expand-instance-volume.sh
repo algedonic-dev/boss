@@ -147,7 +147,11 @@ CEILING_GIB=100
 # eleven days of headroom left at ~1.7 GiB/day, and discovery refused at
 # the ceiling (ops-request 63adc7df, exit 78). The decision was a planning
 # cap for THIS namespace, claim and bound volume only — every other claim
-# keeps CEILING_GIB. 135 covers fourteen days at that rate with 20% free.
+# keeps CEILING_GIB. It was 135, for fourteen days at that rate.
+# RAISED TO 200 on 2026-12-29 (backlog 5a00a337): the claim stands at 135Gi
+# with 26.4 GiB free, under its floor, and fills by about 1.8 GiB a day.
+# From 106.3 GiB used, thirty days at that rate and 20% free need about
+# 200. What fills it is 382d25c1's to measure and 8cc35437's to bound.
 # It is a cap, not a size: 2x, every replica disk's ledger and physical
 # fit, the signed plan hash and David's passkey still bound a run. The
 # plan's bytes name it with the volume, so a changed declaration voids
@@ -156,7 +160,7 @@ CEILING_GIB=100
 SCOPED_CEILING_NS=boss
 SCOPED_CEILING_PVC=pgdata-postgres-0
 SCOPED_CEILING_VOL=pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56
-SCOPED_CEILING_GIB=135
+SCOPED_CEILING_GIB=200
 GIB=1073741824
 LABEL='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 SIZE_RE='^[1-9][0-9]{0,3}Gi$'
@@ -240,7 +244,7 @@ SCOPED_VOL=""
 if [ "$NS" = "$SCOPED_CEILING_NS" ] && [ "$PVC" = "$SCOPED_CEILING_PVC" ]; then
     CEILING_GIB="$SCOPED_CEILING_GIB"
     SCOPED_VOL="$SCOPED_CEILING_VOL"
-    CEILING_SOURCE="SCOPED_CEILING_GIB in infra/forge/expand-instance-volume.sh, reviewed for $NS/$PVC bound to $SCOPED_VOL only; design ac19d2e1"
+    CEILING_SOURCE="SCOPED_CEILING_GIB in infra/forge/expand-instance-volume.sh, reviewed for $NS/$PVC bound to $SCOPED_VOL only; design ac19d2e1, raised from 135Gi by backlog 5a00a337"
 fi
 [ "$WANT_GIB" -le "$CEILING_GIB" ] \
     || refuse "$SIZE is over the ceiling ${CEILING_GIB}Gi ($CEILING_SOURCE) — a claim past it outgrows a replica disk, and raising it is a reviewed change to that file"

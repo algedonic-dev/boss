@@ -55,6 +55,18 @@ from = "gate-run@record-verdict"
 to = "ship-a-change@review"
 why = "A green gate files the car it vouches for: the gate-run leaves its bay and the car stands on the loading dock (handlers/jobs_auto_park.rs)."
 
+# THE SAME HAND-OFF, SEEN WHILE THE HANDLER IS STILL WRITING (backlog
+# bcb56bcd). The handler files the car with `scope` ready and then
+# completes scope, build and gate one write at a time, so a reading taken
+# between those writes sees the car stand in marshalling, handed off from
+# the gate-run. Measured 2026-12-26 to 12-28: 3 cars, 5 to 8 seconds each
+# (9bd83a61, c5173906, c5bc5eda).
+[[hand_off]]
+by = "rule:auto-park-on-gate-green"
+from = "gate-run@record-verdict"
+to = "ship-a-change@scope"
+why = "A green gate files the car it vouches for, and the car stands in marshalling for the seconds the handler takes to complete its scope, build and gate steps (handlers/jobs_auto_park.rs, finish_steps)."
+
 [[hand_off]]
 by = "cadence:train-board-on-dock-depth"
 from = "ship-a-change@review"
@@ -107,6 +119,17 @@ by = "verb:gate"
 from = "gate-run@failed"
 to = "gate-run@record-verdict"
 why = "A re-gate after a red: boss gate files a fresh gate-run on the branch the garage holds, and the branch goes back into a bay (design e765b3fc §1, route F)."
+
+# A MARKED CHANGE IS TESTED FROM ENGINEERING'S LINE. Its car is open
+# before its gate and stands in marshalling while `line` is ready, so the
+# run `boss gate` files for it is handed off from there and not from the
+# builder's run. Two moves were read as undeclared without this row:
+# c3411efb from car afd13ea8, 98cc9b26 from car 39a65882 (2026-12-30, 31).
+[[hand_off]]
+by = "verb:gate"
+from = "ship-a-change@line"
+to = "gate-run@record-verdict"
+why = "boss gate, run for a change on Engineering's line, files the gate-run while the change's own car already stands in marshalling (ship-a-change `line`, backlog 4d416279)."
 
 # (A gate that dies waiting for a bay declares no row here: since
 # backlog 357fe1da a run in line stands AT the gates from its filing, so

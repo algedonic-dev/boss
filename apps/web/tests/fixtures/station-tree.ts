@@ -69,7 +69,7 @@ export const TREE_ROWS: ReadonlyArray<Row> = [
   { name: 'estate', parent: 'operations' },
   { name: 'repair', parent: 'operations', edges: ['loading-dock'] },
   // The three hosts of catalog pages the drawing needs nothing else of.
-  { name: 'design', parent: 'engineering' },
+  { name: 'architecture', parent: 'engineering' },
   { name: 'vault', parent: 'operations' },
   { name: 'finance', parent: ROOT },
 ];

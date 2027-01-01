@@ -42,7 +42,8 @@
 //! ONE THING IS COUNTED: a GET answered 200 with HTML is a page view,
 //! recorded as a `www-visits` sensor reading (visits.rs, backlog
 //! 0b5c5081) — path, referrer host, country, UA class, instant; no IP,
-//! no cookie — through a bounded channel the answer never waits on.
+//! no cookie — through a bounded channel the answer never waits on. The
+//! converge's own read of each page names itself and is not counted.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -140,6 +141,7 @@ async fn serve(State(site): State<Arc<Site>>, req: Request, next: Next) -> Respo
         && req.method() == Method::GET
         && resp.status() == StatusCode::OK
         && is_html(resp.headers())
+        && !req.headers().contains_key(visits::OWN_CHECK)
     {
         visits.record(&visits::View::of(
             req.uri().path(),
@@ -561,6 +563,49 @@ mod tests {
             "a stylesheet, a miss and a HEAD are not page views"
         );
         assert_eq!(recorder.dropped(), 0);
+    }
+
+    /// OUR OWN CHECK IS NOT A VISIT (item e3a18892). The converge reads every
+    /// page every ten minutes, and each read was counted: a week of the
+    /// marketing digest held 3,760 of them and nothing else. The header can
+    /// only hide a view, so a visitor who forges it hides their own.
+    #[tokio::test]
+    async fn the_converges_own_read_is_served_and_not_counted() {
+        use crate::visits::{OWN_CHECK, Recorder};
+        let dir = site_dir("own-check");
+        let (recorder, mut rx) = Recorder::channel(16);
+        let site =
+            Site::from_values(HOST, dir.to_str().unwrap()).map(|s| s.with_visits(recorder.clone()));
+        let app = app(site);
+        let page = |own: bool| {
+            let mut req = Request::builder().uri("/").header(header::HOST, HOST);
+            if own {
+                req = req.header(OWN_CHECK, "converge");
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(page(true).await.unwrap().status(), StatusCode::OK);
+        assert!(rx.try_recv().is_err(), "our own check was counted");
+        assert_eq!(page(false).await.unwrap().status(), StatusCode::OK);
+        assert!(rx.try_recv().is_ok(), "a visitor's read is still counted");
+    }
+
+    /// The header is spelled twice, here and in the converge's shell, so the
+    /// two are held equal: every page the converge asks a site for says so.
+    #[test]
+    fn every_site_read_the_converge_makes_names_itself() {
+        let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../infra/forge/cluster-deploy-lib.sh");
+        let lib = std::fs::read_to_string(&lib).unwrap();
+        let reads: Vec<&str> = lib
+            .lines()
+            .filter(|l| l.contains(r#"-H "Host: $site""#))
+            .collect();
+        assert_eq!(reads.len(), 2, "the landing page and each other page");
+        let own = format!(r#"-H "{}: converge""#, crate::visits::OWN_CHECK);
+        for read in reads {
+            assert!(read.contains(&own), "{read}");
+        }
     }
 
     #[test]

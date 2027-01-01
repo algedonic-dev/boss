@@ -107,12 +107,16 @@ use serde_json::{Value, json};
 
 use crate::identity;
 use crate::sor_client::{all_open_cars, api, api_at, jobs_base, stamp};
+use boss_jobs::gate_admission;
 // The ONE rows helper (backlog 7b7e0529): a body that is not a list
 // refuses rather than reading as an empty yard. See `train::rows`.
 use crate::train::rows;
 mod contact;
+mod marked_children;
+pub(crate) mod measurement;
 pub(crate) mod node_binding;
 mod reservation;
+pub(crate) use reservation::abort::{effect as abort_effect, run as abort_hung};
 pub(crate) mod trial_arm;
 mod workflow_scope;
 pub(crate) use contact::lost_contact_exit;
@@ -148,11 +152,14 @@ pub(crate) async fn supervise_queue(
     http: &crate::machine_http::MachineClient,
     jobs: &str,
     checkout: &Path,
+    manifest: &Path,
     namespace: &str,
     max: usize,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Value {
-    match reservation::supervise_for_conductor(http, jobs, checkout, namespace, max, now).await {
+    match reservation::supervise_for_conductor(http, jobs, checkout, manifest, namespace, max, now)
+        .await
+    {
         Ok(observation) => observation,
         Err(error) => json!({"contract_version":1,"state":"unknown","reason":format!("{error:#}"),
             "observed_at":now,"source_build":crate::built_from::built_from()}),
@@ -1155,7 +1162,9 @@ pub(crate) fn queue_places(
         .iter()
         .filter_map(|j| {
             let md = j.get("metadata")?;
-            if boss_jobs::gate_reservation::durable_presence(md) {
+            if md[gate_admission::FILING_PENDING].as_bool() == Some(true)
+                || boss_jobs::gate_reservation::durable_presence(md)
+            {
                 return None;
             }
             let taken = md
@@ -1505,18 +1514,61 @@ pub(crate) struct AbandonedPlace {
     /// failing that, from the place itself. `None` when neither stamp
     /// parses: an age that cannot be read is never guessed.
     pub idle_secs: Option<i64>,
-    /// Does this run carry a `--park-*` intent? Then the strand is also
-    /// an unfiled car, and the intent is ON the packet — which is the
-    /// whole asymmetry 464309ee names: intent recorded where another
-    /// actor can read it survives a dead waiter. A re-gate reuses the
-    /// packet and inherits it — AT THE HEAD IT QUEUED AT, which is why
-    /// the recovery is `--rebase` in the verb and never a hand rebase:
-    /// a moved head matches no packet and files a new one with no
-    /// intent (backlog e9cdd83f).
-    pub park_intent: bool,
+    /// The flags that restate the car this run owes ([`car_flags`]), when
+    /// it carries a `--park-*` intent: the strand is then also an unfiled
+    /// car, whose text a re-gate deletes unless its command states it
+    /// again (backlog 94b19ac0). `None` when no car is owed.
+    pub owed_car: Option<String>,
 }
 
-/// The queued runs nobody holds, oldest first.
+/// PURE: a saved car, as the flags that state it again beside a
+/// `--park-file`. The file takes prose and a wait and nothing else, and
+/// the gate refuses a car with no item answer before it looks for the
+/// packet, so the recovery names the saved answer, whether it closes the
+/// item, is one piece of it or answers none; what rides beside it; and a
+/// recorded hold (review da52a9fb). A packet that saved no answer is
+/// asked for one.
+pub(crate) fn car_flags(md: &Value) -> String {
+    use crate::twin::sh_quote;
+    let saved = |key: &str| {
+        md.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let flag = |(flag, key): (&str, &str)| Some(format!("{flag} {}", sh_quote(saved(key)?)));
+    let answer = [
+        ("--park-backlog-item", PARK_BACKLOG_ITEM),
+        ("--park-partial-item", PARK_PARTIAL_ITEM),
+        ("--park-no-item", PARK_NO_ITEM),
+    ]
+    .into_iter()
+    .find_map(flag)
+    .unwrap_or_else(|| {
+        "<one of --park-backlog-item ID, --park-partial-item ID, --park-no-item REASON>".into()
+    });
+    let waits = (md.get(PARK_ITEM_WAITS) == Some(&Value::Bool(true)))
+        .then(|| "--park-item-waits".to_string());
+    let listed = |key: &str| md.get(key).and_then(Value::as_array).into_iter().flatten();
+    let also = listed(PARK_ALSO_ANSWERS)
+        .filter_map(Value::as_str)
+        .map(|id| format!("--park-also-answers {}", sh_quote(id)));
+    let leaves = listed(PARK_BUNDLE_LEAVES).filter_map(|leave| {
+        let (member, reason) = (leave["member"].as_str()?, leave["reason"].as_str()?);
+        let leave = sh_quote(&format!("{member}|{reason}"));
+        Some(format!("--park-bundle-leaves {leave}"))
+    });
+    std::iter::once(answer)
+        .chain(waits)
+        .chain(also)
+        .chain(leaves)
+        .chain(flag(("--park-after", PARK_BOARDS_AFTER)))
+        .chain(flag(("--hold", "hold")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The legacy queued runs nobody holds, oldest first. Marked filings
+/// keep their claims and are reported through [`unsubmitted_filing_line`].
 ///
 /// THE COMPLEMENT OF [`queue_order`], DELIBERATELY (CLAUDE.md §9a).
 /// "In line" has exactly one definition — live heartbeat inside the TTL,
@@ -1547,7 +1599,9 @@ pub(crate) fn abandoned_places(
         .filter_map(|j| {
             let id = j.get("id").and_then(Value::as_str)?;
             let md = j.get("metadata")?;
-            if boss_jobs::gate_reservation::durable_presence(md) {
+            if md[gate_admission::FILING_PENDING].as_bool() == Some(true)
+                || boss_jobs::gate_reservation::durable_presence(md)
+            {
                 return None;
             }
             // The queued MARKER, the same reading the yard's gate bays
@@ -1580,7 +1634,7 @@ pub(crate) fn abandoned_places(
                         .to_string(),
                     queued_at: queued_at.to_string(),
                     idle_secs: last_seen.map(|at| (now - at).num_seconds()),
-                    park_intent: boss_jobs::stranded::park_intent(md),
+                    owed_car: boss_jobs::stranded::park_intent(md).then(|| car_flags(md)),
                 },
             ))
         })
@@ -1751,6 +1805,12 @@ pub(crate) fn hand_edit_level(job: &str, answer: Option<&Value>) -> String {
     let Some(answer) = handable_edit_level(answer) else {
         return job.to_string();
     };
+    // YAML can treat these Unicode characters as line breaks. Escape
+    // them in JSON so the gate's decoder restores the answer (456726fa N3).
+    let answer = answer
+        .replace('\u{0085}', r"\u0085")
+        .replace('\u{2028}', r"\u2028")
+        .replace('\u{2029}', r"\u2029");
     hand_gate_env(job, EDIT_LEVEL_ENV, &answer)
 }
 
@@ -1761,8 +1821,7 @@ pub(crate) fn hand_edit_level_base(job: &str, base: &str) -> String {
 }
 
 fn hand_gate_env(job: &str, name: &str, value: &str) -> String {
-    // A YAML single-quoted scalar: everything is literal but the quote,
-    // which is doubled. Compact JSON has no line break to fold.
+    // A YAML single-quoted scalar uses doubled apostrophes.
     let value = value.replace('\'', "''");
     let mut handed = false;
     let mut out = String::with_capacity(job.len() + value.len() + 80);
@@ -1888,6 +1947,10 @@ pub struct ParkIntent {
     /// The item this car is ONE PIECE of: the edge is recorded for
     /// provenance and the item is NOT closed when the car lands.
     pub partial_item: Option<String>,
+    /// Beside `partial_item`: nothing more can be built on that item until
+    /// this car lands, so the pull passes it over meanwhile
+    /// (`boss_jobs::car::ITEM_WAITS`, backlog 88ae3d3c).
+    pub item_waits: bool,
     /// Why this car answers no item at all.
     pub no_item: Option<String>,
     /// The DESIGN whose plan this car builds — how a design's car names
@@ -1952,7 +2015,7 @@ pub use boss_jobs::car::{PARK_EXPECT, PARK_PROBE, PARK_PROOF_EVENT, PARK_WAITS_O
 /// auto-park handler copies them onto the car as
 /// `boss_jobs::car::PARTIAL_ITEM` / `NO_ITEM_REASON` — NEVER as
 /// `backlog_item`, which is the one key the arrival rule follows.
-pub use boss_jobs::car::{PARK_NO_ITEM, PARK_PARTIAL_ITEM};
+pub use boss_jobs::car::{PARK_ITEM_WAITS, PARK_NO_ITEM, PARK_PARTIAL_ITEM};
 
 /// The gate-run key `--park-after` stamps. The auto-park handler copies
 /// it onto the car as the declared `boss_jobs::car::BOARDS_AFTER` edge,
@@ -1986,6 +2049,7 @@ impl ParkIntent {
             && self.verified.is_none()
             && self.backlog_item.is_none()
             && self.partial_item.is_none()
+            && !self.item_waits
             && self.no_item.is_none()
             && self.design.is_none()
             && self.boards_after.is_none()
@@ -2126,6 +2190,19 @@ impl ParkIntent {
                  Pick one — if the probe exists, the car is not event-bound."
             );
         }
+        if let Some(event) = &self.proof_event
+            && let Some((command, place)) =
+                boss_jobs::car_qualification::reads_outside_a_worker(event)
+        {
+            anyhow::bail!(
+                "--park-proof-event asks its reader to run `{command}`, which reads {place}, and \
+                 nobody can prove a car that way: the proof of an event is recorded only from a \
+                 qualification run, in a worker that cannot read {place}.\n\n{roads}\n\n\
+                 Measured 2026-12-28 (backlog 5e88f096): car ef74fcf6 landed with such an event, \
+                 and the hand door refused it to everyone.",
+                roads = boss_jobs::car_qualification::PROOF_ROADS,
+            );
+        }
         if let Some(probe) = &self.probe
             && let Some(tool) = probe_needs_absent_tool(probe)
         {
@@ -2141,9 +2218,9 @@ impl ParkIntent {
                  both came back as an exit code with empty streams.\n\n\
                  Give a probe the forge can run — the system of record through the reader \
                  the runner puts on the probe's PATH (`{SOR_READER} /api/...`), the forge's \
-                 own journal, the converged checkout — or, if only the cluster can show it, \
-                 record the car as --park-proof-event and prove it by hand.\n\n\
-                 The absence list is infra/forge/host-absent-tools.txt."
+                 own journal, the converged checkout.\n\n{roads}\n\n\
+                 The absence list is infra/forge/host-absent-tools.txt.",
+                roads = boss_jobs::car_qualification::PROOF_ROADS,
             );
         }
         if let Some(probe) = &self.probe
@@ -2288,15 +2365,14 @@ impl ParkIntent {
                  while re-parking is still free. Add the live reading above, with its \
                  coverage, and gate again.\n\n\
                  If the claim is a PRESENCE — the gate DID state this caller, which the log \
-                 answers correctly — park the car with --park-proof-event '<the fact that \
-                 proves it>' instead, and once it lands an agent that did not build it \
-                 qualifies it (`boss dispatch <car> --qualify`) and records, from that run: \
-                 {by_hand}",
+                 answers correctly — it is still a probe: assert that the fact is there, and \
+                 read the live tally beside it as above, which this rule admits. A \
+                 --park-proof-event is no way round: the worker that judges one cannot read \
+                 the system of record.",
                 heading = boss_jobs::probe::gate_log_alone_heading(kind),
                 reading = boss_jobs::probe::gate_log_alone_reading(kind),
                 evidence = boss_jobs::probe::GATE_LOG_ALONE_EVIDENCE,
                 rule = boss_jobs::probe::GATE_LOG_ALONE_RULE,
-                by_hand = boss_jobs::probe::hand_proof_command("<car>"),
             );
         }
         // A PROBE THAT PINS BYTES (backlog 2770eba8): a blob id or digest
@@ -2473,6 +2549,11 @@ impl ParkIntent {
                  arrival rule had nothing to route and each item stayed open after its fix was \
                  live in production — the residue CLAUDE.md §Engineering Session Startup step 4 \
                  sends the next session to re-derive by hand."
+            ),
+            [one] if self.item_waits && *one != "--park-partial-item" => anyhow::bail!(
+                "--park-item-waits goes with --park-partial-item, not {one}: it says the \
+                 item's other pieces cannot be built until this car lands, and only a partial \
+                 car leaves an item with other pieces."
             ),
             [_] => {}
             many => anyhow::bail!(
@@ -2752,7 +2833,7 @@ impl ParkIntent {
 
     /// The metadata patch to MERGE onto the gate-run — only the fields
     /// set, keyed `park_*` so the auto-park handler reads them on green.
-    pub fn metadata_patch(&self) -> Value {
+    pub fn metadata_patch(&self) -> Result<Value> {
         let mut m = serde_json::Map::new();
         let mut put = |k: &str, v: &Option<String>| {
             if let Some(v) = v {
@@ -2770,8 +2851,15 @@ impl ParkIntent {
         put(PARK_PROBE, &self.probe);
         put(PARK_EXPECT, &self.expect);
         put(PARK_PROOF_EVENT, &self.proof_event);
-        if let Ok(w) = self.waits_on.update() {
+        if !self.waits_on.is_empty() {
+            let w = self
+                .waits_on
+                .update()
+                .context("serializing park-file waits_on")?;
             m.insert(PARK_WAITS_ON.to_string(), w);
+        }
+        if self.item_waits {
+            m.insert(PARK_ITEM_WAITS.to_string(), json!(true));
         }
         if !self.also_answers.is_empty() {
             m.insert(PARK_ALSO_ANSWERS.to_string(), json!(self.also_answers));
@@ -2792,7 +2880,7 @@ impl ParkIntent {
                 .collect();
             m.insert(PARK_BUNDLE_LEAVES.to_string(), Value::Array(leaves));
         }
-        Value::Object(m)
+        Ok(Value::Object(m))
     }
 
     /// The patch that REMOVES park intent from a gate-run: every
@@ -2807,6 +2895,7 @@ impl ParkIntent {
             "park_verified": Value::Null,
             "park_backlog_item": Value::Null,
             PARK_PARTIAL_ITEM: Value::Null,
+            PARK_ITEM_WAITS: Value::Null,
             PARK_NO_ITEM: Value::Null,
             PARK_BOARDS_AFTER: Value::Null,
             PARK_PROBE: Value::Null,
@@ -3140,6 +3229,34 @@ pub(crate) const AGENT_RUN_ENV: &str = boss_jobs::car_release::AGENT_RUN_ENV;
 /// (backlog b91a2103) and a second spelling here could drift from the
 /// one the server protects (CLAUDE.md §9a — collapse, do not pin).
 pub(crate) const AGENT_RUN_KEY: &str = boss_jobs::agent_runs::EDGE_KEY;
+
+/// PURE: the park keys a submission writes: what THIS command states, and
+/// a null for every key it does not, so nothing a reused packet had saved
+/// is carried into the gate.
+fn submitted_park(park_patch: &Value) -> serde_json::Map<String, Value> {
+    let mut patch = ParkIntent::clear_patch()
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    patch.extend(park_patch.as_object().cloned().unwrap_or_default());
+    patch
+}
+
+/// PURE: why this launch may not test the car waiting at the Testing
+/// station: it states no park intent (`car::bare_test_refusal`).
+///
+/// ONLY THE COMMAND'S OWN INTENT COUNTS (review 6d40afb6 F1). A reused
+/// packet may hold intent an earlier launch saved, but the submission
+/// clears it ([`submitted_park`]) and [`car_into_gate`] binds the step on
+/// the command's, so admitting on the saved one bought a green that left
+/// the station's visit open. A packet already submitted, or with a Job,
+/// returned before this is asked: following a gate needs no intent.
+fn unstated_test_refusal(park: &ParkIntent, open_cars: &[Value], branch: &str) -> Option<String> {
+    if !park.is_empty() {
+        return None;
+    }
+    crate::car::bare_test_refusal(open_cars, branch)
+}
 
 /// THE CAR STANDS AT ITS GATE WHILE THE GATE HOLDS IT (backlog 68a8726e,
 /// design 689d1f7f car 1). A launch that carries a park intent — the
@@ -3811,9 +3928,7 @@ async fn record_replay(
     };
     let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
     let repo = Path::new(".");
-    let lists = crate::freshness::car_patch_ids(repo, "origin/main", from)
-        .and_then(|a| crate::freshness::car_patch_ids(repo, "origin/main", to).map(|b| (a, b)));
-    let (ids_from, ids_to) = match lists {
+    let (ids_from, ids_to) = match done.replay_patch_ids(repo) {
         Ok(lists) => lists,
         Err(why) => return not(&why),
     };
@@ -3874,8 +3989,14 @@ async fn free_at_green(
     };
     let short = &run[..8];
     let settled = tokio::task::spawn_blocking(move || {
-        let (root, seed) = crate::scratch_target::roots_from_env();
-        crate::scratch_target::settle_at_green(&worktree, &branch, &root, &seed, now)
+        let (root, seed_override) = crate::scratch_target::roots_from_env();
+        crate::scratch_target::settle_at_green(
+            &worktree,
+            &branch,
+            &root,
+            seed_override.as_deref(),
+            now,
+        )
     })
     .await;
     let Ok((said, record)) = settled else {
@@ -4952,12 +5073,6 @@ pub(crate) const LINTS_FLAG: &str = "--lints";
 /// until backlog 40776aa6.
 pub(crate) const LINTS_RECEIPT_MODE: &str = "lints";
 
-/// The gate-run key that says the dock filed this run as a lint delta —
-/// for which car, head, main and gate change, and which lints. Spelled
-/// here, beside the readers that must tell a delta from a car's gate
-/// (`reusable_packet`); the dock wrote it until backlog 40776aa6.
-pub(crate) const DOCK_DELTA: &str = "dock_delta";
-
 /// PURE: the lints a `--lints` argument names, or `None` when it is not
 /// one or names anything but top-level `infra/lint/<name>.sh` files. The
 /// shape is checked HERE, before a pod is scheduled, and again by gate.sh,
@@ -5013,19 +5128,12 @@ pub(crate) fn normalize_launch_mode(mode: &str) -> Result<String> {
 /// ("runner died before a receipt: …"), which fails that parse and
 /// correctly reads as "no gated head".
 pub(crate) fn receipt_head(packet: &Value) -> Option<String> {
-    let raw = packet
-        .get("steps")?
-        .as_array()?
-        .iter()
-        .find(|s| s.get("spec_slug").and_then(Value::as_str) == Some("record-verdict"))?
-        .pointer("/metadata/receipt")?
-        .as_str()?;
-    serde_json::from_str::<Value>(raw)
-        .ok()?
-        .get("head")?
-        .as_str()
-        .filter(|h| !h.is_empty())
-        .map(str::to_string)
+    let step = crate::train::find_step(
+        packet,
+        gate_admission::VERDICT_SLUG,
+        gate_admission::VERDICT_TITLE,
+    )?;
+    gate_admission::receipt_head(step.get("metadata")?)
 }
 
 /// The metadata correction a packet is owed once its receipt lands.
@@ -5062,10 +5170,213 @@ pub(crate) const LAUNCH_WARNING_LEAD: &str = "boss gate: WARNING (launching anyw
 /// 0.93 s apart). It follows that run instead of filing another.
 pub(crate) fn second_launch_line(id: &str, branch: &str, sha: &str) -> String {
     format!(
-        "boss gate: gate-run {id} was filed for {branch}@{sha} while this launch was being \
-         prepared — not filing a second one for the same head. Follow it with \
+        "boss gate: gate-run {id} already owns {branch}@{sha} — not filing a second one \
+         for the same head. Follow it with \
          `boss gate {id} --wait`."
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsubmittedFiling {
+    Pending,
+    Expired,
+    Unknown,
+}
+
+/// A read of filing liveness. Expiry never releases the claim on this
+/// head (review 941bdcd5 F1). A launch or verdict record takes precedence
+/// over the filing marker, even if it is incomplete.
+pub(crate) fn unsubmitted_filing(
+    row: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<UnsubmittedFiling> {
+    use boss_jobs::gate_reservation as model;
+
+    let md = row.get("metadata")?;
+    if row["status"].as_str() != Some("open")
+        || md[gate_admission::FILING_PENDING].as_bool() != Some(true)
+        || model::unresolved_intent(md)
+        || [
+            model::OBSERVATION,
+            LAUNCHING_AT,
+            LAUNCHED_AT,
+            "gate_orphan_claim",
+        ]
+        .iter()
+        .any(|key| md.get(*key).is_some())
+        || crate::train::find_step(
+            row,
+            gate_admission::VERDICT_SLUG,
+            gate_admission::VERDICT_TITLE,
+        )
+        .is_some_and(|step| {
+            crate::train::step_done(Some(step)) || step.pointer("/metadata/verdict").is_some()
+        })
+    {
+        return None;
+    }
+
+    let last_seen = match model::read(md) {
+        Ok(Some(reservation)) if reservation.consumed => return None,
+        Ok(Some(reservation)) => model::instant(&reservation.heartbeat_at),
+        Ok(None) => md
+            .get(QUEUE_HEARTBEAT_AT)
+            .or_else(|| md.get(QUEUED_AT))
+            .or_else(|| row.get("opened_at"))
+            .or_else(|| md.get("opened_at"))
+            .and_then(Value::as_str)
+            .and_then(model::instant),
+        Err(_) => None,
+    };
+    Some(match last_seen {
+        Some(at) if (now - at).num_seconds() > model::TTL_SECONDS => UnsubmittedFiling::Expired,
+        Some(_) => UnsubmittedFiling::Pending,
+        None => UnsubmittedFiling::Unknown,
+    })
+}
+
+impl UnsubmittedFiling {
+    fn line(self, packet: &str) -> String {
+        match self {
+            Self::Pending => format!("{packet} was filed; its durable submission is pending"),
+            Self::Expired => format!(
+                "gate-run {packet} still owns this head. Its filing heartbeat window expired \
+                 without a durable submission. Wait for the conductor to settle it. If you are \
+                 authorized and have confirmed the filer is inactive, use \
+                 boss gate --withdraw {packet} --reason '<why>'."
+            ),
+            Self::Unknown => format!(
+                "gate-run {packet} was filed without a durable submission. The filing's \
+                 liveness could not be determined from its timestamps."
+            ),
+        }
+    }
+}
+
+pub(crate) fn unsubmitted_filing_line(
+    row: &Value,
+    packet: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    unsubmitted_filing(row, now).map(|filing| filing.line(packet))
+}
+
+fn gate_attachment_refusal(
+    packet: &str,
+    launch_flags: &[&str],
+    mode: Option<&str>,
+    row: &Value,
+) -> Option<String> {
+    let mut discarded = launch_flags.to_vec();
+    if mode.is_some_and(|mode| {
+        row.pointer("/metadata/gate_submission/intent/mode")
+            .and_then(Value::as_str)
+            != Some(mode)
+    }) {
+        discarded.push("--mode");
+    }
+    let filing = unsubmitted_filing(row, boss_clock_client::wall_now());
+    if filing == Some(UnsubmittedFiling::Expired) {
+        let line = UnsubmittedFiling::Expired.line(packet);
+        return Some(if discarded.is_empty() {
+            line
+        } else {
+            format!("{} would be dropped. {line}", discarded.join(", "))
+        });
+    }
+    (!discarded.is_empty()).then(|| {
+        format!(
+            "gate-run {packet} already owns the launch; {} would be dropped. \
+             Reattach with boss gate {packet} --wait",
+            discarded.join(", ")
+        )
+    })
+}
+
+async fn check_gate_attachment(
+    http: &crate::machine_http::MachineClient,
+    packet: &str,
+    launch_flags: &[&str],
+    mode: Option<&str>,
+    row: &Value,
+) -> Result<()> {
+    if let Some(why) = gate_attachment_refusal(packet, launch_flags, mode, row) {
+        bail!("{why}");
+    }
+    if row["metadata"][gate_admission::FILING_PENDING].as_bool() == Some(true)
+        && row.pointer("/metadata/gate_submission").is_none()
+    {
+        // A filing without its durable receipt can be pinned to an
+        // older protocol that cannot accept this submission.
+        reservation::require_filing_protocol(http, row).await?;
+    }
+    Ok(())
+}
+
+enum GateFiling {
+    Admitted(String),
+    Occupied(String),
+}
+
+/// Only the admission fence's own conflict is an attachable answer.
+/// An unrelated refusal, or a fence answer without its winner, stops here.
+async fn file_gate_packet(
+    http: &crate::machine_http::MachineClient,
+    body: Value,
+) -> Result<GateFiling> {
+    let base = jobs_base()?;
+    let method = reqwest::Method::POST;
+    let path = "/api/jobs";
+    let signature = crate::identity::signature_for(&method, path, crate::identity::caller());
+    let (status, bytes) = crate::sor_client::api_response_at_signed_with(
+        http,
+        &base,
+        method.clone(),
+        path,
+        Some(body),
+        signature,
+        &[],
+    )
+    .await?;
+    if let Some(packet) = occupied_gate_packet(status, &bytes)? {
+        return Ok(GateFiling::Occupied(packet));
+    }
+    if !status.is_success() {
+        return Err(crate::sor_client::http_refusal(
+            &crate::sor_client::service_at(&base),
+            &method,
+            path,
+            status,
+            &bytes,
+        ));
+    }
+    let created: Value =
+        serde_json::from_slice(&bytes).context("reading new gate-run admission")?;
+    let packet = created
+        .get("data")
+        .unwrap_or(&created)
+        .get("id")
+        .and_then(Value::as_str)
+        .context("jobs api did not return an id for the new gate-run packet")?;
+    Ok(GateFiling::Admitted(packet.into()))
+}
+
+fn occupied_gate_packet(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Option<String>> {
+    if status != reqwest::StatusCode::CONFLICT {
+        return Ok(None);
+    }
+    let Ok(row) = serde_json::from_slice::<Value>(bytes) else {
+        return Ok(None);
+    };
+    if row.get("code").and_then(Value::as_str) != Some(gate_admission::CONFLICT_CODE) {
+        return Ok(None);
+    }
+    let packet = row
+        .get("packet")
+        .and_then(Value::as_str)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .context("gate admission conflict did not name an exact gate-run packet")?;
+    Ok(Some(packet.into()))
 }
 
 /// The gate-run packet for this exact branch and sha, if one is already
@@ -5076,64 +5387,32 @@ pub(crate) fn second_launch_line(id: &str, branch: &str, sha: &str) -> String {
 /// of "one packet per run" turns that into a permanent orphan.
 pub(crate) fn reusable_packet(open: &[Value], branch: &str, sha: &str) -> Option<String> {
     open.iter()
-        // A RUN THAT RECORDED A VERDICT JUDGING NOTHING IS SPENT (backlog
-        // a4a527d1). Its packet stays open only until the marker rule
-        // completes its outcome step — 116 s for gate-run 90e7a8d8 on
-        // 2026-10-21, unbounded with the dispatcher down — and reusing it
-        // in that window refused every re-gate of the branch while
-        // `--withdraw` refused it too. It holds no request a re-gate could
-        // reattach to, so the re-gate files a fresh run beside it.
-        .filter(|j| unjudged_verdict(j).is_none())
-        // A LINT DELTA IS NOT THIS BRANCH'S GATE (backlog ce60b5c6): the
-        // dock's run of named lints at a parked car's head, never a run a
-        // `boss gate` of that head may reattach to.
-        .filter(|j| j.pointer(&format!("/metadata/{DOCK_DELTA}")).is_none())
         .find(|j| {
-            let md = j.get("metadata").and_then(Value::as_object);
-            let m = |k: &str| {
-                md.and_then(|m| m.get(k))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            };
-            // KEY ON THE TRUTHFUL HEAD. A packet with a receipt is
-            // about the tree the RUNNER gated, so the candidate is
-            // compared against the receipt's head — the requested sha
-            // stops being a key the moment a receipt exists, because
-            // the two differ exactly when the branch moved between this
-            // verb's resolve and the runner's clone (410bf724). A
-            // still-running gate has no receipt yet, so the requested
-            // sha remains the only available key and keeps the job it
-            // has always done.
-            m("branch") == branch
-                && match receipt_head(j) {
-                    Some(gated) => gated == sha,
-                    None => m("sha") == sha,
-                }
+            let verdict = crate::train::find_step(
+                j,
+                gate_admission::VERDICT_SLUG,
+                gate_admission::VERDICT_TITLE,
+            );
+            let verdict = verdict
+                .and_then(|step| step.get("metadata"))
+                .map(|md| (md, crate::train::step_done(verdict)));
+            gate_admission::occupies(&j["metadata"], verdict, branch, sha)
         })
         .and_then(|j| j.get("id").and_then(Value::as_str))
         .map(str::to_string)
 }
 
-/// The verdicts a gate-run can record without judging the tree: the
-/// environment died (`lost`), the infrastructure refused before any
-/// check ran (`refused`), or the run was stood down before it ran
-/// (`withdrawn`) — each outcome step in gate-run.toml says so in its
-/// title. None of them is a red against the branch.
-pub(crate) const UNJUDGED_VERDICTS: [&str; 3] = ["lost", "refused", "withdrawn"];
-
 /// The verdict this gate-run has RECORDED — its verdict step completed —
-/// when that verdict is one of [`UNJUDGED_VERDICTS`]. A verdict merged
+/// when that verdict judged no tree. A verdict merged
 /// onto a step not yet completed is not recorded: its writer has not
 /// finished, and the packet still owns its request.
 pub(crate) fn unjudged_verdict(packet: &Value) -> Option<&str> {
-    let step = crate::train::find_step(packet, "record-verdict", "Record the receipt");
-    if !crate::train::step_done(step) {
-        return None;
-    }
-    step?
-        .pointer("/metadata/verdict")
-        .and_then(Value::as_str)
-        .filter(|v| UNJUDGED_VERDICTS.contains(v))
+    let step = crate::train::find_step(
+        packet,
+        gate_admission::VERDICT_SLUG,
+        gate_admission::VERDICT_TITLE,
+    )?;
+    gate_admission::unjudged_verdict(step.get("metadata")?, crate::train::step_done(Some(step)))
 }
 
 /// What the forge (`origin`, as seen from `repo`) answered about
@@ -5704,6 +5983,12 @@ pub async fn run(
     // 4d3550a8); `None` for every ordinary gate.
     trial: Option<trial_arm::TrialArm>,
     expected_head: Option<&str>,
+    // Why this gate runs for its reading alone (`--measurement-only`,
+    // backlog 68c9d3b7); `None` for every gate of a change.
+    measurement_only: Option<&str>,
+    // Ask the conductor to submit it, holding no cluster key (`--ask`,
+    // backlog 7bfa8db1).
+    ask: bool,
 ) -> Result<()> {
     // A full packet id is a read handle. Resolve it before looking at
     // the local branch/tree, runner manifest, process run marker or any
@@ -5711,6 +5996,7 @@ pub async fn run(
     if uuid::Uuid::parse_str(branch).is_ok() {
         if !wait
             || submit
+            || ask
             || dry
             || mode.is_some()
             || manifest.is_some()
@@ -5722,6 +6008,7 @@ pub async fn run(
             || despite_hold.is_some()
             || trial.is_some()
             || expected_head.is_some()
+            || measurement_only.is_some()
         {
             bail!(
                 "a gate packet handle accepts only --wait; submission modifiers cannot change the original request"
@@ -5750,6 +6037,7 @@ pub async fn run(
     // bound should cost a line of output, not a gate slot.
     let mode_was_set = mode.is_some();
     let mode = normalize_mode(&mode.unwrap_or_default())?;
+    let measured = measurement::declare(measurement_only, !park.is_empty(), hold.is_some())?;
     park.require_complete()?;
     // WHICH ITEM — refused here, with the receipt, because the edge is
     // the part of a car nothing downstream can recover: no gate-run of
@@ -5770,6 +6058,20 @@ pub async fn run(
         eprintln!("{w}");
     }
     let hold = hold_guard(hold.as_deref(), &park)?;
+    let attachment_flags: Vec<_> = [
+        ("--park-*", !park.is_empty()),
+        ("--hold", hold.is_some()),
+        ("--force-regate", force_regate.is_some()),
+        ("--stale-base-anyway", stale_base_anyway.is_some()),
+        ("--rebase", rebase),
+        ("--measurement-only", measured.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, present)| present.then_some(flag))
+    .collect();
+    let attachment_mode = mode_was_set
+        .then(|| reservation::execution_mode(&mode).map(|(mode, _)| mode))
+        .transpose()?;
     // The run this gate belongs to, judged BEFORE any packet exists: a
     // malformed export is refused here rather than stamped and skipped
     // an hour later in a journal nobody reads.
@@ -5793,7 +6095,7 @@ pub async fn run(
             bail!(why);
         }
     }
-    let agent_run = with_worktree(agent_run, toplevel);
+    let agent_run = measurement::run_for(with_worktree(agent_run, toplevel), measured.as_ref());
     if let Some(w) = no_run_warning(!park.is_empty(), agent_run.as_ref()) {
         eprintln!("{w}");
     }
@@ -6020,6 +6322,19 @@ pub async fn run(
         {
             bail!("{why}");
         }
+        // A MARKED PIECE HOLDS THE CAR THAT NAMES ITS PARENT (backlog
+        // 1f15b1c5): the marks of the open items that came from an
+        // unmarked item count beside its own, for the refusal below.
+        if let Some(item) = park.partial_item.as_deref()
+            && !marks.iter().any(|(_, id, _)| id == item)
+        {
+            let children = marked_children::read(item, async |path: String| {
+                api(&http, reqwest::Method::GET, &path, None).await
+            })
+            .await
+            .with_context(|| format!("reading the marked items that came from {item}"))?;
+            marks.extend(children);
+        }
         // A TRUST-BOUNDARY ITEM'S CAR IS GATED HELD (backlog 486dde37).
         // Refused here, after every named item is read and before any
         // packet is filed: an unheld car boards on depth within minutes
@@ -6108,6 +6423,7 @@ pub async fn run(
             .iter()
             .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
         && let Some(why) = trial_arm::reuse_refusal(found, trial.as_ref())
+            .or_else(|| measurement::reuse_refusal(found, measured.as_ref()))
     {
         bail!("{why}");
     }
@@ -6115,25 +6431,33 @@ pub async fn run(
         && let Some(existing) = open
             .iter()
             .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
-        && existing.pointer("/metadata/gate_submission").is_some()
+        && (existing.pointer("/metadata/gate_submission").is_some()
+            || existing["metadata"][gate_admission::FILING_PENDING].as_bool() == Some(true))
     {
-        if !park.is_empty()
-            || rebase
-            || force_regate.is_some()
-            || stale_base_anyway.is_some()
-            || hold.is_some()
-            || mode_was_set
-                && existing
-                    .pointer("/metadata/gate_submission/intent/mode")
-                    .and_then(Value::as_str)
-                    != Some(reservation::execution_mode(&mode)?.0.as_str())
-        {
-            bail!(
-                "packet {id} already owns the immutable request; reattach with boss gate {id} --wait"
-            );
+        // The wait for an asked gate is taken up again before the filing
+        // is judged: a request the conductor has yet to take is no dead one.
+        if ask && reservation::was_asked(existing) {
+            if !attachment_flags.is_empty() {
+                bail!(
+                    "gate-run {id} is already asked for; {} would be dropped. Go on waiting with \
+                     boss gate {branch} --ask",
+                    attachment_flags.join(", ")
+                );
+            }
+            println!("boss gate: gate-run {id} is already asked for; waiting for its submission");
+            let run = asked_by_this_run(existing, agent_run.as_ref());
+            return finish_ask(&http, id, branch, &sha, &park, run, now, wait).await;
         }
+        check_gate_attachment(
+            &http,
+            id,
+            &attachment_flags,
+            attachment_mode.as_deref(),
+            existing,
+        )
+        .await?;
         println!(
-            "boss gate: existing durable packet {id}; no metadata or launch ownership changed"
+            "boss gate: following existing packet {id}; no metadata or launch ownership changed"
         );
         return if wait {
             reservation::observe(&http, id).await
@@ -6152,8 +6476,21 @@ pub async fn run(
     // recorded as `lost`. Attaching is what the advice always meant.
     if let Some(id) = reuse.as_deref()
         && !dry
+        && !ask
         && let Some(name) = existing_gate_for_packet(namespace, id)?
     {
+        let existing = open
+            .iter()
+            .find(|row| row["id"] == id)
+            .context("reuse packet absent from its own read")?;
+        check_gate_attachment(
+            &http,
+            id,
+            &attachment_flags,
+            attachment_mode.as_deref(),
+            existing,
+        )
+        .await?;
         println!(
             "boss gate: packet {id} already has native Job {name} (including terminal evidence)"
         );
@@ -6173,6 +6510,21 @@ pub async fn run(
     // attach returns: it is about launching a gate, not following one.
     if let Some(why) = crate::car::intake_refusal(&open_cars, branch) {
         bail!("{why}");
+    }
+    // NOR IS A CAR AT THE TESTING STATION WITH NOTHING STATED FOR ITS GREEN
+    // TO BRING (review cacf4b3c F1). A trial arm or a measurement moves no
+    // car.
+    if trial.is_none()
+        && measured.is_none()
+        && let Some(why) = unstated_test_refusal(&park, &open_cars, branch)
+    {
+        bail!("{why}");
+    }
+
+    // A filing owns this head while it awaits submission. Verify the
+    // protocol can receive that submission before reserving a packet.
+    if !dry {
+        reservation::capability(&http).await?;
     }
 
     // A REUSED PACKET IS STAMPED ALIVE BEFORE ITS LAUNCH (review of car
@@ -6416,7 +6768,14 @@ pub async fn run(
     // orphan, and a cluster too sick to answer was never going to run
     // the gate either.
     check_placeholders(&manifest_text)?;
-    let live = running_gates(namespace)?;
+    //
+    // `--ask` holds no cluster key: the conductor counts the gates, and
+    // refuses a manifest it cannot run beside them, when it submits.
+    let live = if ask {
+        Vec::new()
+    } else {
+        running_gates(namespace)?
+    };
     let queued = match admission(
         &live,
         max,
@@ -6487,6 +6846,7 @@ pub async fn run(
         );
     }
 
+    let park_patch = park.metadata_patch()?;
     let packet = match reuse {
         Some(id) => {
             println!(
@@ -6505,10 +6865,9 @@ pub async fn run(
                 // the guards and admission — several round trips ago — so
                 // a launch of the same branch@sha started in that window
                 // read the same empty answer, and both filed: 6f84f4f2
-                // and 2c0cc70a, 0.93 s apart. Read again here, as the last
-                // read before the POST, and follow a run filed meanwhile
-                // rather than spend a second bay. This narrows the window
-                // to one round trip; it does not close it.
+                // and 2c0cc70a, 0.93 s apart. Re-read before filing to
+                // follow work already visible. The API fences admission
+                // for contenders that reach it before either is visible.
                 let filed_meanwhile = rows(
                     api(
                         &http,
@@ -6519,13 +6878,23 @@ pub async fn run(
                     .await?,
                 )?;
                 if let Some(id) = reusable_packet(&filed_meanwhile, branch, &sha) {
-                    if let Some(found) = filed_meanwhile
+                    let found = filed_meanwhile
                         .iter()
                         .find(|row| row.get("id").and_then(Value::as_str) == Some(id.as_str()))
-                        && let Some(why) = trial_arm::reuse_refusal(found, trial.as_ref())
+                        .context("reuse packet absent from its own read")?;
+                    if let Some(why) = trial_arm::reuse_refusal(found, trial.as_ref())
+                        .or_else(|| measurement::reuse_refusal(found, measured.as_ref()))
                     {
                         bail!("{why}");
                     }
+                    check_gate_attachment(
+                        &http,
+                        &id,
+                        &attachment_flags,
+                        attachment_mode.as_deref(),
+                        found,
+                    )
+                    .await?;
                     println!("{}", second_launch_line(&id, branch, &sha));
                     return if wait {
                         reservation::observe(&http, &id).await
@@ -6547,15 +6916,57 @@ pub async fn run(
                 // when the diff would not resolve — nothing stamped.
                 if let Some(md) = body.get_mut("metadata").and_then(Value::as_object_mut) {
                     md.extend(crate::channels::tier_stamps_for(branch));
+                    md.insert(gate_admission::FILING_PENDING.into(), json!(true));
+                    if let Some(arm) = &trial {
+                        md.insert(trial_arm::KEY.into(), arm.record());
+                    }
+                    if let Some(declared) = &measured {
+                        md.insert(
+                            boss_jobs::stranded::MEASUREMENT_ONLY.into(),
+                            declared.clone(),
+                        );
+                    }
                 }
                 let body = born_with_run(body, agent_run.as_ref());
-                let created = api(&http, reqwest::Method::POST, "/api/jobs", Some(body)).await?;
-                created
-                    .as_ref()
-                    .and_then(|c| c.get("data").unwrap_or(c).get("id"))
-                    .and_then(Value::as_str)
-                    .context("jobs api did not return an id for the new gate-run packet")?
-                    .to_string()
+                match file_gate_packet(&http, body).await? {
+                    GateFiling::Admitted(packet) => packet,
+                    GateFiling::Occupied(id) => {
+                        let found = api(
+                            &http,
+                            reqwest::Method::GET,
+                            &format!("/api/jobs/{id}"),
+                            None,
+                        )
+                        .await?
+                        .context("gate admission named a packet without a readable record")?;
+                        if found["id"].as_str() != Some(id.as_str())
+                            || found["kind"].as_str() != Some(gate_admission::KIND)
+                            || found["status"].as_str() != Some("open")
+                            || reusable_packet(std::slice::from_ref(&found), branch, &sha).is_none()
+                        {
+                            bail!("gate admission named {id}, which no longer owns {branch}@{sha}");
+                        }
+                        if let Some(why) = trial_arm::reuse_refusal(&found, trial.as_ref())
+                            .or_else(|| measurement::reuse_refusal(&found, measured.as_ref()))
+                        {
+                            bail!("{why}");
+                        }
+                        check_gate_attachment(
+                            &http,
+                            &id,
+                            &attachment_flags,
+                            attachment_mode.as_deref(),
+                            &found,
+                        )
+                        .await?;
+                        println!("{}", second_launch_line(&id, branch, &sha));
+                        return if wait {
+                            reservation::observe(&http, &id).await
+                        } else {
+                            Ok(())
+                        };
+                    }
+                }
             }
         }
     };
@@ -6573,18 +6984,10 @@ pub async fn run(
         return Ok(());
     }
     let probe_key_sample = park_probe_key_sample(&http, &park).await;
-    reservation::capability(&http).await?;
-    reservation::renew(&http, &packet, now).await?;
-    let mut patch = ParkIntent::clear_patch()
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    patch.extend(
-        park.metadata_patch()
-            .as_object()
-            .cloned()
-            .unwrap_or_default(),
-    );
+    reservation::renew(&http, &packet, now)
+        .await
+        .with_context(|| format!("gate-run {packet} exists; its reservation was not confirmed"))?;
+    let mut patch = submitted_park(&park_patch);
     if let Some(sample) = probe_key_sample {
         patch.insert(PARK_PROBE_UNPRODUCED.to_string(), sample);
     }
@@ -6612,6 +7015,12 @@ pub async fn run(
     if let Some(arm) = &trial {
         patch.insert(trial_arm::KEY.into(), arm.record());
     }
+    // This request's own word, or none: a marker someone merged onto the
+    // packet before its submission is not the launcher's.
+    patch.insert(
+        boss_jobs::stranded::MEASUREMENT_ONLY.into(),
+        measured.clone().unwrap_or_default(),
+    );
     patch.insert(
         "gate_queue_policy".into(),
         ownership_policy
@@ -6643,6 +7052,17 @@ pub async fn run(
                 .unwrap_or_default(),
         );
     }
+    if ask {
+        reservation::ask(&http, &packet, &sha, &mode, &Value::Object(patch))
+            .await
+            .with_context(|| format!("asking for the existing gate-run {packet}"))?;
+        println!(
+            "boss gate: asked for gate-run {packet} ({branch}@{sha}); the conductor renders it \
+             from its own runner manifest and submits it"
+        );
+        let run = agent_run.as_ref();
+        return finish_ask(&http, &packet, branch, &sha, &park, run, now, wait).await;
+    }
     let job = render_job(&manifest_text, branch, &packet, &mode)?;
     let job = hand_edit_level(&job, edit_level_answer(&http).await.as_ref());
     let job = match &trial {
@@ -6652,9 +7072,14 @@ pub async fn run(
     let at = now
         + chrono::Duration::from_std(verb_started.elapsed())
             .unwrap_or_else(|_| chrono::Duration::zero());
-    let (intent, _bytes) =
-        reservation::prepare(&http, &packet, namespace, &sha, &mode, &job, at).await?;
-    let receipt = reservation::submit(&http, &intent, &Value::Object(patch)).await?;
+    let (intent, _bytes) = reservation::prepare(&http, &packet, namespace, &sha, &mode, &job, at)
+        .await
+        .with_context(|| format!("preparing submission for the existing gate-run {packet}"))?;
+    let receipt = reservation::submit(&http, &intent, &Value::Object(patch))
+        .await
+        .with_context(|| {
+            format!("submission for gate-run {packet} was not confirmed; follow it with boss gate {packet} --wait")
+        })?;
     // THE HAND-OFF (backlogs a99dd722 and 0c55e31d): the run's slot
     // and its worker are given up here, at the accepted submission,
     // in one call.
@@ -6679,6 +7104,51 @@ pub async fn run(
     );
     if wait {
         reservation::observe(&http, &packet).await
+    } else {
+        Ok(())
+    }
+}
+
+/// PURE: the run this process gates for, when the request on `row` was made
+/// for that same run. Another run's request is never handed over here.
+fn asked_by_this_run<'a>(row: &Value, run: Option<&'a Value>) -> Option<&'a Value> {
+    run.filter(|run| run.get(AGENT_RUN_KEY) == row.pointer("/metadata/agent_run"))
+}
+
+/// The second half of `--ask`: wait for the conductor's submission, then
+/// give the run's slot and worker up at it, as an ordinary gate does.
+#[allow(clippy::too_many_arguments)]
+async fn finish_ask(
+    http: &crate::machine_http::MachineClient,
+    packet: &str,
+    branch: &str,
+    sha: &str,
+    park: &ParkIntent,
+    agent_run: Option<&Value>,
+    now: chrono::DateTime<chrono::Utc>,
+    wait: bool,
+) -> Result<()> {
+    let Some(receipt) = reservation::answered(http, packet).await? else {
+        eprintln!(
+            "boss gate: the conductor has not taken gate-run {packet} yet. The request stands; go \
+             on waiting with boss gate {branch} --ask"
+        );
+        std::process::exit(reservation::NOT_TAKEN_EXIT);
+    };
+    hand_to_gate(
+        &crate::dispatch_worker::Published,
+        http,
+        &jobs_base()?,
+        agent_run,
+        &receipt,
+        identity::sign(&reqwest::Method::PATCH, "/api/jobs"),
+    )
+    .await;
+    car_into_gate(branch, packet, sha, park, agent_run, now).await;
+    let accepted = receipt.applied_at.to_string();
+    println!("{}", accepted_line(packet, &accepted, &receipt.actor, None));
+    if wait {
+        reservation::observe(http, packet).await
     } else {
         Ok(())
     }
@@ -9416,10 +9886,64 @@ mod tests {
         assert!(landing(&unknown, &[], "fix/boot", "a56b4a9").is_none());
     }
 
+    /// Review 6d40afb6 F1: an open gate-run nobody submitted, holding the
+    /// intent an earlier launch saved, picked up again by a bare command
+    /// while its car waits at the Testing station.
+    #[test]
+    fn a_bare_resume_may_not_test_a_waiting_car_on_the_packets_saved_intent() {
+        let (branch, sha) = ("feat/tested", "0123456789abcdef0123456789abcdef01234567");
+        let mut metadata = park_full().metadata_patch().unwrap();
+        metadata["branch"] = json!(branch);
+        metadata["sha"] = json!(sha);
+        let saved = json!({"id": "gate-run", "kind": "gate-run", "status": "open",
+            "metadata": metadata, "steps": []});
+        assert_eq!(
+            reusable_packet(std::slice::from_ref(&saved), branch, sha).as_deref(),
+            Some("gate-run"),
+            "the bare command picks this packet up"
+        );
+        assert!(boss_jobs::stranded::park_intent(&saved["metadata"]));
+
+        // What the gate would be handed: every saved key deleted.
+        let bare = ParkIntent::default();
+        let sent = submitted_park(&bare.metadata_patch().unwrap());
+        for key in park_full()
+            .metadata_patch()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            assert_eq!(sent.get(key), Some(&Value::Null), "{key}");
+        }
+
+        let car = |test: &str| {
+            [
+                json!({"id": "car", "kind": "ship-a-change", "status": "open",
+            "metadata": {"branch": branch},
+            "steps": [{"id": "t", "spec_slug": "test", "status": test, "sort_order": 9,
+                "metadata": {"fulfilled_by": "gate-run"}}]}),
+            ]
+        };
+        let why = unstated_test_refusal(&bare, &car("ready"), branch).expect("refused");
+        assert!(why.contains("--park-file"), "{why}");
+        // Stated on the command, it is what the gate is handed too.
+        let stated = park_full();
+        assert_eq!(unstated_test_refusal(&stated, &car("ready"), branch), None);
+        let sent = submitted_park(&stated.metadata_patch().unwrap());
+        assert!(boss_jobs::stranded::park_intent(&Value::Object(sent)));
+        // No car waiting there: gated bare as before.
+        assert_eq!(
+            unstated_test_refusal(&bare, &car("completed"), branch),
+            None
+        );
+        assert_eq!(unstated_test_refusal(&bare, &[], branch), None);
+    }
+
     #[test]
     fn clearing_stale_intent_nulls_every_park_key() {
         let p = ParkIntent::clear_patch();
-        let stamped = park_full().metadata_patch();
+        let stamped = park_full().metadata_patch().unwrap();
         for k in stamped.as_object().unwrap().keys() {
             assert!(p[k].is_null(), "{k} must be nulled so the door deletes it");
         }
@@ -9439,6 +9963,7 @@ mod tests {
             verified: Some("seen working".into()),
             backlog_item: Some("7c9e376d".into()),
             partial_item: Some("cf0f5e2d".into()),
+            item_waits: true,
             no_item: Some("asked in chat".into()),
             // Stamps NOTHING — `--park-design` is resolved to
             // `backlog_item` at launch and never reaches the gate-run
@@ -9459,6 +9984,7 @@ mod tests {
         };
         let mut stampable: std::collections::BTreeSet<String> = everything
             .metadata_patch()
+            .unwrap()
             .as_object()
             .unwrap()
             .keys()
@@ -9497,7 +10023,7 @@ mod tests {
         p.probe = Some(probe.into());
         p.expect = Some("PARK_PROBE_OK".into());
         assert!(p.require_complete().is_ok());
-        let m = p.metadata_patch();
+        let m = p.metadata_patch().unwrap();
         assert_eq!(m[PARK_PROBE], probe);
         assert_eq!(m[PARK_EXPECT], "PARK_PROBE_OK");
         assert!(m.get(PARK_PROOF_EVENT).is_none());
@@ -9621,7 +10147,7 @@ mod tests {
         };
         assert!(p.require_complete().is_ok());
         assert_eq!(
-            p.metadata_patch()[PARK_WAITS_ON],
+            p.metadata_patch().unwrap()[PARK_WAITS_ON],
             json!({
                 "on": "a new Stripe sponsorship charge", "seen": "true",
                 "owner": "world", "max_wait_hours": 336,
@@ -9678,7 +10204,10 @@ mod tests {
         let e = p.require_complete().unwrap_err().to_string();
         assert!(e.contains("kubectl"), "{e}");
         assert!(e.contains("FORGE HOST"), "{e}");
-        assert!(e.contains("--park-proof-event"), "{e}");
+        // It names a road that is open. It used to say `prove it by hand`,
+        // which the hand door refuses to everyone (backlog 5e88f096).
+        assert!(e.contains(boss_jobs::car_qualification::PROOF_ROADS), "{e}");
+        assert!(!e.contains("by hand"), "{e}");
         assert!(e.contains("host-absent-tools.txt"), "{e}");
     }
 
@@ -10045,12 +10574,11 @@ if [ "$bad" -gt 0 ]; then echo "FAILED: $bad would-refuse fact(s)"; exit 1; fi
             e.contains(boss_jobs::probe::GATE_LOG_ALONE_EVIDENCE),
             "quotes the one evidence text, which carries the live reading: {e}"
         );
-        // A PRESENCE claim has a way through, and it is named whole.
-        assert!(e.contains("--park-proof-event"), "{e}");
-        assert!(
-            e.contains(&boss_jobs::probe::hand_proof_command("<car>")),
-            "{e}"
-        );
+        // A PRESENCE claim has a way through, and an event is not it: the
+        // worker that judges one cannot read the log (backlog 97170a36).
+        assert!(e.contains("it is still a probe"), "{e}");
+        assert!(e.contains("--park-proof-event is no way round"), "{e}");
+        assert!(!e.contains("--qualify"), "{e}");
         // The rule the predicate is the unattended door's own.
         assert!(e.contains(boss_jobs::probe::GATE_LOG_ALONE_RULE), "{e}");
         // The probe the same-head re-gate (ac6706d3) carried — the live
@@ -10236,7 +10764,8 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         };
         let admitted = at("let queued = match admission(");
         let reread = at("reusable_packet(&filed_meanwhile, branch, &sha)");
-        let post = at("reqwest::Method::POST, \"/api/jobs\"");
+        let post = at("file_gate_packet(&http, body)");
+        assert!(at("reservation::capability(&http).await?") < post);
         assert!(
             admitted < reread,
             "the re-read is the last read before filing"
@@ -10247,6 +10776,131 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(line.contains("fix/x@4123437a0738"), "{line}");
         assert!(line.contains("not filing a second"), "{line}");
         assert!(line.contains("boss gate 6f84f4f2-aaaa --wait"), "{line}");
+    }
+
+    #[test]
+    fn a_stale_filing_refuses_dropped_flags_with_its_settle_or_withdraw_door() {
+        let row = json!({"status": "open", "opened_at": "2000-01-01T00:00:00Z",
+            "metadata": {gate_admission::FILING_PENDING: true}});
+        let error = gate_attachment_refusal("gate-one", &["--rebase"], None, &row).unwrap();
+        for want in [
+            "--rebase",
+            "settle",
+            "boss gate --withdraw gate-one --reason",
+        ] {
+            assert!(error.contains(want), "{error}");
+        }
+        assert!(!error.contains("--wait"), "{error}");
+        let bare = gate_attachment_refusal("gate-one", &[], None, &row).unwrap();
+        assert!(bare.contains("still owns this head"), "{bare}");
+    }
+
+    #[test]
+    fn a_stale_filing_requires_an_expired_readable_stamp_and_no_protected_outcome() {
+        use UnsubmittedFiling::{Expired, Pending, Unknown};
+        use boss_jobs::gate_reservation as model;
+
+        let expires_at = at("2026-12-24T10:05:00Z");
+        let expired_at = expires_at + chrono::Duration::seconds(1);
+        let filed = json!({"status": "open", "opened_at": "2026-12-24T10:00:00Z",
+            "metadata": {gate_admission::FILING_PENDING: true}});
+        assert_eq!(unsubmitted_filing(&filed, expires_at), Some(Pending));
+        assert_eq!(unsubmitted_filing(&filed, expired_at), Some(Expired));
+
+        let mut renewed = filed.clone();
+        renewed["metadata"][model::KEY] = json!({
+            "contract_version": 1, "generation": "42863f60-c100-461c-aca7-c77d55dbb75b",
+            "queued_at": "2026-12-24T10:00:00Z", "heartbeat_at": "2026-12-24T10:05:00Z",
+            "consumed": false,
+        });
+        assert_eq!(unsubmitted_filing(&renewed, expired_at), Some(Pending));
+        assert_eq!(
+            unsubmitted_filing(&renewed, at("2026-12-24T10:10:00Z")),
+            Some(Pending)
+        );
+        assert_eq!(
+            unsubmitted_filing(&renewed, at("2026-12-24T10:10:01Z")),
+            Some(Expired)
+        );
+        renewed["metadata"][model::KEY]["consumed"] = json!(true);
+        assert_eq!(unsubmitted_filing(&renewed, expired_at), None);
+        renewed["metadata"][model::KEY] = Value::Null;
+        assert_eq!(unsubmitted_filing(&renewed, expired_at), Some(Unknown));
+
+        let mut missing = filed.clone();
+        missing.as_object_mut().unwrap().remove("opened_at");
+        assert_eq!(unsubmitted_filing(&missing, expired_at), Some(Unknown));
+        for key in [
+            model::SUBMISSION,
+            model::INTENT,
+            model::OBSERVATION,
+            LAUNCHED_AT,
+        ] {
+            let mut protected = filed.clone();
+            protected["metadata"][key] = Value::Null;
+            assert_eq!(unsubmitted_filing(&protected, expired_at), None, "{key}");
+        }
+        let mut terminal = filed.clone();
+        terminal["steps"] = json!([{ "spec_slug": "record-verdict", "status": "completed",
+            "metadata": { "verdict": "lost" } }]);
+        assert_eq!(unsubmitted_filing(&terminal, expired_at), None);
+        terminal["steps"] = json!([]);
+        terminal["status"] = json!("closed");
+        assert_eq!(unsubmitted_filing(&terminal, expired_at), None);
+    }
+
+    #[test]
+    fn gate_attachment_names_every_launch_flag_it_cannot_carry() {
+        let flags = ["--park-*", "--hold", "--force-regate", "--mode"];
+        let error = gate_attachment_refusal("gate-one", &flags, None, &json!({}));
+        let error = error.unwrap();
+        for flag in flags {
+            assert!(error.contains(flag), "{error}");
+        }
+        assert!(error.contains("boss gate gate-one --wait"), "{error}");
+        assert!(gate_attachment_refusal("gate-one", &[], None, &json!({})).is_none());
+        let accepted = json!({"metadata": {"gate_submission": {"intent": {"mode":"auto"}}}});
+        assert!(gate_attachment_refusal("gate-one", &[], Some("auto"), &accepted).is_none());
+        assert!(
+            gate_attachment_refusal("gate-one", &[], Some("full"), &accepted)
+                .unwrap()
+                .contains("--mode")
+        );
+    }
+
+    #[test]
+    fn only_the_typed_gate_admission_conflict_can_supply_an_attachment() {
+        use reqwest::StatusCode;
+
+        let winner = "51d012dd-d1f7-4c85-8ca6-0c1db52dc999";
+        let typed = json!({"code": gate_admission::CONFLICT_CODE, "packet": winner}).to_string();
+        assert_eq!(
+            occupied_gate_packet(StatusCode::CONFLICT, typed.as_bytes())
+                .unwrap()
+                .as_deref(),
+            Some(winner)
+        );
+        assert!(
+            occupied_gate_packet(StatusCode::FORBIDDEN, typed.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            occupied_gate_packet(StatusCode::CONFLICT, br#"{"code":"different-conflict"}"#)
+                .unwrap()
+                .is_none()
+        );
+        let malformed =
+            json!({"code": gate_admission::CONFLICT_CODE, "packet": "prefix"}).to_string();
+        assert!(occupied_gate_packet(StatusCode::CONFLICT, malformed.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn incomplete_park_wait_is_refused_at_serialization() {
+        let mut park = park_full();
+        park.waits_on.on = Some(" ".into());
+        let error = park.metadata_patch().unwrap_err();
+        assert!(format!("{error:#}").contains("--on names nothing"));
     }
 
     /// A REMOVAL PROBE DEFEATED BY THE CAR'S OWN COMMENT, said at the
@@ -10492,7 +11146,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         p.boards_after = Some("a1b2c3d4".into());
         p.require_complete().expect("a full receipt");
         p.require_item_answer().expect("an item answer");
-        let m = p.metadata_patch();
+        let m = p.metadata_patch().unwrap();
         assert_eq!(m[PARK_BOARDS_AFTER], "a1b2c3d4");
         assert_eq!(
             PARK_BOARDS_AFTER,
@@ -10509,7 +11163,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let mut p = park_full();
         p.no_item = Some("asked in chat".into());
         assert!(
-            p.metadata_patch().get(PARK_BOARDS_AFTER).is_none(),
+            p.metadata_patch().unwrap().get(PARK_BOARDS_AFTER).is_none(),
             "absent, not blank: a blank would read as an edge the dock cannot see"
         );
     }
@@ -10570,7 +11224,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         p.proof_event = Some("event-bound — the next yard-button cancel".into());
         assert!(p.require_complete().is_ok());
         assert_eq!(
-            p.metadata_patch()[PARK_PROOF_EVENT],
+            p.metadata_patch().unwrap()[PARK_PROOF_EVENT],
             "event-bound — the next yard-button cancel"
         );
 
@@ -10580,12 +11234,37 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(e.contains("Pick one"), "{e}");
     }
 
+    /// Car ef74fcf6's event told its reader to run `kubectl` from the dev
+    /// pod, and the proof door refuses that to everyone. Refused at park,
+    /// where the author can still choose a road that is open.
+    #[test]
+    fn a_proof_event_no_qualification_can_read_is_refused_at_park() {
+        let mut p = park_full();
+        p.probe = None;
+        p.expect = None;
+        for (event, place) in [
+            (
+                "run from the dev pod: kubectl get pods -n boss",
+                "the cluster",
+            ),
+            ("boss-api GET /api/yard/status", "the system of record"),
+        ] {
+            p.proof_event = Some(event.into());
+            let e = p.require_complete().unwrap_err().to_string();
+            assert!(e.starts_with("--park-proof-event asks its reader"), "{e}");
+            assert!(e.contains(&format!("cannot read {place}")), "{e}");
+            for road in ["--qualify", "boss-sor-read", "exits 75", "pod-logs"] {
+                assert!(e.contains(road), "{road} is not named: {e}");
+            }
+        }
+    }
+
     #[test]
     fn a_plain_gate_carries_no_park_intent() {
         let p = ParkIntent::default();
         assert!(p.is_empty());
         assert!(p.require_complete().is_ok());
-        assert_eq!(p.metadata_patch(), serde_json::json!({}));
+        assert_eq!(p.metadata_patch().unwrap(), serde_json::json!({}));
     }
 
     #[test]
@@ -10594,7 +11273,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(!p.is_empty());
         assert!(p.require_complete().is_ok());
         assert_eq!(
-            p.metadata_patch(),
+            p.metadata_patch().unwrap(),
             serde_json::json!({
                 "park_summary": "does a thing. and more.",
                 "park_excludes": "not that",
@@ -10629,7 +11308,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let mut p = park_full();
         p.backlog_item = Some("7c9e376d".into());
         assert!(p.require_complete().is_ok());
-        assert_eq!(p.metadata_patch()["park_backlog_item"], "7c9e376d");
+        assert_eq!(p.metadata_patch().unwrap()["park_backlog_item"], "7c9e376d");
     }
 
     /// A DESIGN'S CAR NAMES ITS ITEM THROUGH THE DESIGN (de6f28d6).
@@ -10727,7 +11406,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let mut p = park_full();
         p.design = Some("0524fc95".into());
         assert!(!p.is_empty(), "a lone --park-design is park intent");
-        let m = p.metadata_patch();
+        let m = p.metadata_patch().unwrap();
         assert!(m.get("park_design").is_none(), "{m}");
         assert!(
             m.get(PARK_BACKLOG_ITEM).is_none(),
@@ -10740,7 +11419,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         p.backlog_item = Some("e38693d2-b0fc-4bea-ac06-101059ccf586".into());
         p.design = None;
         assert_eq!(
-            p.metadata_patch()[PARK_BACKLOG_ITEM],
+            p.metadata_patch().unwrap()[PARK_BACKLOG_ITEM],
             "e38693d2-b0fc-4bea-ac06-101059ccf586"
         );
     }
@@ -10796,7 +11475,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         p.backlog_item = Some("d4698bc2".into());
         p.require_item_answer().expect("beside the closing edge");
         assert_eq!(
-            p.metadata_patch()[PARK_ALSO_ANSWERS],
+            p.metadata_patch().unwrap()[PARK_ALSO_ANSWERS],
             json!(["5994de6d", "cab50f4c"])
         );
         assert_eq!(
@@ -10826,6 +11505,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert!(
             ParkIntent::default()
                 .metadata_patch()
+                .unwrap()
                 .get(PARK_ALSO_ANSWERS)
                 .is_none()
         );
@@ -11031,7 +11711,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         assert_eq!(bundle_closure_refusal(&whole, None, &read), None);
         assert!(whole.require_item_answer().is_ok());
         // The leave reaches the gate-run as the list auto-park copies.
-        let patch = whole.metadata_patch();
+        let patch = whole.metadata_patch().unwrap();
         assert_eq!(
             patch[PARK_BUNDLE_LEAVES],
             json!([{ "member": B, "reason": WHY }]),
@@ -11068,7 +11748,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             also_answers: vec![A.to_string(), B.to_string()],
             ..Default::default()
         };
-        let patch = all_answered.metadata_patch();
+        let patch = all_answered.metadata_patch().unwrap();
         assert_eq!(patch[PARK_BUNDLE_LEAVES], json!([]), "{patch}");
 
         // No member declared: no replacement statement, no key.
@@ -11076,7 +11756,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             backlog_item: Some(P.into()),
             ..Default::default()
         };
-        let patch = legacy.metadata_patch();
+        let patch = legacy.metadata_patch().unwrap();
         assert!(patch.get(PARK_BUNDLE_LEAVES).is_none(), "{patch}");
     }
 
@@ -11375,7 +12055,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
             "436a2e91-06e3-4d98-953d-d813745dbf9f".into(),
         );
         assert_eq!(
-            p.metadata_patch()["park_backlog_item"],
+            p.metadata_patch().unwrap()["park_backlog_item"],
             "436a2e91-06e3-4d98-953d-d813745dbf9f"
         );
         p.set_named_ref("--park-after", "0123456789abcdef0123456789abcdef".into());
@@ -11393,7 +12073,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let mut p = park_full();
         p.backlog_item = Some("7c9e376d".into());
         assert!(p.require_item_answer().is_ok());
-        assert_eq!(p.metadata_patch()["park_backlog_item"], "7c9e376d");
+        assert_eq!(p.metadata_patch().unwrap()["park_backlog_item"], "7c9e376d");
     }
 
     /// ANSWER (2) — no item, and WHY. Item-less cars legitimately exist
@@ -11408,7 +12088,7 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         p.no_item = Some("David asked for this in conversation".into());
         assert!(p.require_item_answer().is_ok());
         assert_eq!(
-            p.metadata_patch()[PARK_NO_ITEM],
+            p.metadata_patch().unwrap()[PARK_NO_ITEM],
             "David asked for this in conversation"
         );
 
@@ -11438,12 +12118,24 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let mut p = park_full();
         p.partial_item = Some("cf0f5e2d".into());
         assert!(p.require_item_answer().is_ok());
-        let m = p.metadata_patch();
+        let m = p.metadata_patch().unwrap();
         assert_eq!(m[PARK_PARTIAL_ITEM], "cf0f5e2d");
         assert!(
             m.get("park_backlog_item").is_none(),
             "a partial edge must not stamp the key the arrival rule follows: {m}"
         );
+        assert!(
+            m.get(PARK_ITEM_WAITS).is_none(),
+            "said only when asked: {m}"
+        );
+        p.item_waits = true;
+        assert!(p.require_item_answer().is_ok());
+        assert_eq!(p.metadata_patch().unwrap()[PARK_ITEM_WAITS], true);
+        // A closing car leaves nothing on its item to wait.
+        p.partial_item = None;
+        p.backlog_item = Some("cf0f5e2d".into());
+        let why = p.require_item_answer().unwrap_err().to_string();
+        assert!(why.contains("--park-partial-item"), "{why}");
     }
 
     /// TWO ANSWERS ARE NO ANSWER. Whether the item closes on arrival is
@@ -11970,10 +12662,8 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
     }
 
     /// THE RECOVERY MUST NOT COST THE PARK INTENT, which is why the
-    /// report names whether there is one. The intent is already stamped
-    /// on the packet (that is why a killed waiter costs nothing once a
-    /// run has LAUNCHED — 464309ee), so a re-gate that reuses the packet
-    /// inherits it.
+    /// report names whether there is one: a re-gate that reuses the packet
+    /// deletes it unless the command states it again (backlog 94b19ac0).
     #[test]
     fn an_abandoned_place_says_whether_a_car_is_owed() {
         let now = at("2026-09-08T20:00:00Z");
@@ -11983,27 +12673,29 @@ case ${live:-empty} in unreadable|empty|*[!0-9]*) echo 'not yet: the live tally 
         let found = abandoned_places(&[with_intent, plain], now, QUEUE_PLACE_TTL_SECS);
         let owed: std::collections::BTreeMap<&str, bool> = found
             .iter()
-            .map(|p| (p.packet.as_str(), p.park_intent))
+            .map(|p| (p.packet.as_str(), p.owed_car.is_some()))
             .collect();
         assert!(owed["owed"], "this strand is also an unfiled car");
         assert!(!owed["plain"]);
     }
 
-    /// AND THE RECOVERY IS THE BARE VERB. A reused packet keeps its
-    /// `park_*` keys because an EMPTY intent stamps nothing at all — the
-    /// `clear_patch` that nulls them runs only for a branch that has
-    /// LANDED (610537b2). Pinned here because `boss orient` tells an
-    /// operator so in as many words.
+    /// A BARE RE-GATE SUBMITS NO CAR TEXT, whatever the packet it picks up
+    /// had saved: the submission's own patch deletes every key this
+    /// command does not state (backlog 94b19ac0). This test used to read
+    /// `metadata_patch` alone, which is empty, and called the saved text
+    /// kept. `boss orient` tells an operator to state it again.
     #[test]
-    fn a_bare_regate_stamps_nothing_so_a_reused_packets_intent_survives() {
+    fn a_bare_regate_deletes_the_car_text_a_reused_packet_had_saved() {
         let bare = ParkIntent::default();
-        assert!(bare.is_empty());
-        assert!(bare.require_complete().is_ok());
-        assert_eq!(
-            bare.metadata_patch().as_object().map(serde_json::Map::len),
-            Some(0),
-            "an empty intent must have no keys to overwrite a reused packet's with"
-        );
+        assert!(bare.is_empty() && bare.require_complete().is_ok());
+        let mut packet = park_full().metadata_patch().unwrap();
+        assert!(boss_jobs::stranded::park_intent(&packet));
+        for (key, value) in submitted_park(&bare.metadata_patch().unwrap()) {
+            // The metadata door's merge: a null deletes the key.
+            assert!(value.is_null(), "{key}");
+            packet.as_object_mut().unwrap().remove(&key);
+        }
+        assert_eq!(packet, json!({}), "nothing saved reaches the gate");
     }
 
     /// D3 OF DESIGN 42279fb2 (backlog 4890165b): a parked car the dock is
@@ -13100,7 +13792,7 @@ kind: Job\n\
         let open = vec![json!({
             "id": "de17a000-1850",
             "metadata": {"branch": "fix/x", "sha": "deadbeef",
-                         DOCK_DELTA: {"car": "car-x", "head": "deadbeef"}}
+                         gate_admission::DOCK_DELTA: {"car": "car-x", "head": "deadbeef"}}
         })];
         assert_eq!(reusable_packet(&open, "fix/x", "deadbeef"), None);
     }
@@ -13379,6 +14071,37 @@ kind: Job\n\
             format!("- {{name: {EDIT_LEVEL_BASE_ENV}, value: '{base}'}}")
         );
         assert_eq!(bound.replace(&format!("{base_line}\n"), ""), handed);
+    }
+
+    #[test]
+    fn the_handed_edit_level_round_trips_yaml_line_separators() {
+        let manifest = include_str!("../../../../infra/gate-runner/gate-runner.yaml");
+        let job = render_job(manifest, "feat/x", "pkt", "--auto").expect("renders");
+        for (separator, escape) in [
+            ('\u{0085}', r"\u0085"),
+            ('\u{2028}', r"\u2028"),
+            ('\u{2029}', r"\u2029"),
+        ] {
+            let answer =
+                json!({"edit_level": "data", "manifest": format!("té'nant{separator}name")});
+            let rendered = hand_edit_level(&job, Some(&answer));
+            let parsed: Value = yaml_serde::from_str(&rendered).expect("valid gate manifest");
+            let handed = parsed["spec"]["template"]["spec"]["initContainers"]
+                .as_array()
+                .expect("the Job has init containers")
+                .iter()
+                .find(|container| container["name"] == "gate")
+                .expect("the Job has a gate container")["env"]
+                .as_array()
+                .expect("the gate has environment entries")
+                .iter()
+                .find(|entry| entry["name"] == EDIT_LEVEL_ENV)
+                .expect("the gate has the handed edit level")["value"]
+                .as_str()
+                .expect("the environment value is a JSON string");
+            assert_eq!(serde_json::from_str::<Value>(handed).unwrap(), answer);
+            assert!(handed.contains(escape), "missing JSON escape {escape}");
+        }
     }
 
     /// Every launcher hands it, on the Job it is about to create — held
@@ -14113,7 +14836,7 @@ mod agent_run_tests {
             .find("born_with_run(")
             .expect("run births with the run");
         let post = body
-            .find("api(&http, reqwest::Method::POST, \"/api/jobs\", Some(body))")
+            .find("file_gate_packet(&http, body)")
             .expect("the create");
         assert!(born < post, "the run is in the body before it is POSTed");
     }

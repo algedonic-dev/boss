@@ -42,6 +42,8 @@ fn pools() -> Vec<PoolSpec> {
 /// its shares and loses only the declaration: the port judges that against
 /// the Workflow registry, which these tests do not need, while the gates'
 /// shares of w-1 and w-4 are part of the books they do judge (4d416279).
+/// Those stand as they did on 2026-12-15 too: w-4 has had a second bay
+/// since (c5bb354b), out of a larger share of Engineering's.
 fn tree(version: i32, engineering: &[(&str, i32)], checks: &[(&str, i32)]) -> Vec<StationSpec> {
     let mut rows = load_stations(platform_stations_path()).expect("the bundle parses");
     for s in &mut rows {
@@ -49,6 +51,10 @@ fn tree(version: i32, engineering: &[(&str, i32)], checks: &[(&str, i32)]) -> Ve
         let shares = match s.name.as_str() {
             "engineering" => engineering,
             "checks" => checks,
+            "gates" => {
+                s.allocation.insert("host:w-4".into(), Quantity::from(5));
+                continue;
+            }
             _ => continue,
         };
         s.version = version;

@@ -289,7 +289,7 @@ impl Handler for StationQueueGrowth {
                     "kind": "backlog-item",
                     "title": format!("Queue growing at {station} while fewer cars merge"),
                     "subject": {"subject_kind":"custom","id":format!("{station}:queue-growth")},
-                    "owner_id": owner, "priority":"urgent", "status":"open", "tags":[],
+                    "owner_id": owner, "priority":"critical", "status":"open", "tags":[],
                     "metadata": {
                         "input_channel":lane_label(InputChannel::Telemetry), "area":"dispatcher",
                         (STATION_KEY):station, "description":evidence, "reporter":HANDLER,

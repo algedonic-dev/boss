@@ -79,8 +79,8 @@
 # GET /api/stations): `feeds`, the constraints this station's runs in
 # progress count against. A build's car enters the gates' line, so a run
 # building is work already in the gates' feed (gates.toml v10, its
-# `feed_limit`). Nothing counts it yet (f8ae2894) and no claim is refused
-# by it (22d20e93). Nothing else changed.
+# `feed_limit`). The server counts it (f8ae2894) and the claim door refuses
+# a new build on a full one (22d20e93). Nothing else changed.
 #
 # Version 7 (David 2026-12-08 22:40Z, cockpit proposal
 # robot-limits-by-account-usage item 1; bumped from the LIVE newest, v6):

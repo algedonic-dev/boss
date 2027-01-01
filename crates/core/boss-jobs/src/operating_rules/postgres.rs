@@ -109,7 +109,9 @@ pub(crate) async fn write(
     let prior = published_row(&mut tx, name, None).await?;
     let (row, reverted_from) = match mutation {
         Prepared::Publish(row) => {
-            if row.version != next {
+            // An empty lineage has nothing to follow: any version may be its
+            // first, as in the sibling registries (backlog 599745b4).
+            if newest != 0 && row.version != next {
                 return Err(conflict(newest, format!("{name} must declare v{next}")));
             }
             (row, None)

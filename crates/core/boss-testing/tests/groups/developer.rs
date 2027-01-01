@@ -1,4 +1,6 @@
 // Membership is the module declaration itself; the gate reads these same paths.
+#[path = "../a_preflight_frees_what_it_will_not_read.rs"]
+mod a_preflight_frees_what_it_will_not_read;
 #[path = "../a_test_that_signals_a_child_starts_it_with_default_signals.rs"]
 mod a_test_that_signals_a_child_starts_it_with_default_signals;
 #[path = "../a_worktree_checks_into_its_own_target.rs"]

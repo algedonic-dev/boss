@@ -4,11 +4,11 @@
 // can find the decision it would be overturning.
 //
 //   839a7f0f  the eyebrow says IT, not "System Model" — and the three
-//             other IT headers that still said it (/engineering/design's
+//             other IT headers that still said it (/engineering/architecture's
 //             fallback, the System atlas, Observability)
 //   846f0b51  the breadcrumb names the page's parent, /it
 //   200d474c  the jump-nav link that lands on /engineering/registry says Registry
-//   d133ebf0  the OUT third is reachable: a link to /engineering/design
+//   d133ebf0  the OUT third is reachable: a link to /engineering/architecture
 //   6ff3c347  §2 names CLAUDE.md's three supporting concepts, no Composite
 //   b8d1b453  §3 says one example tenant
 //   34717528  §4 draws the quickstart and links this instance's estate
@@ -51,7 +51,7 @@ test.describe('/engineering/kb — the words the audit decided', () => {
     await open(page);
     const nav = page.getByRole('navigation', { name: 'Knowledge Base jump nav' });
     await expect(nav.getByRole('link', { name: 'Registry ↗' })).toHaveAttribute('href', '/engineering/registry');
-    await expect(nav.getByRole('link', { name: 'Design decisions ↗' })).toHaveAttribute('href', '/engineering/design');
+    await expect(nav.getByRole('link', { name: 'Design decisions ↗' })).toHaveAttribute('href', '/engineering/architecture');
     await expect(nav.getByRole('link', { name: 'Workflows ↗' })).toHaveCount(0);
   });
 

@@ -13,6 +13,7 @@ use boss_core::primitives::ClassRef;
 use boss_policy_client::{CurrentUser, controls};
 
 use super::InventoryApiState;
+use super::orders::require_purchase_order_read;
 use crate::port::{InventoryError, InventoryRepository};
 use crate::procurement::signer::{Claimed, Claims, signed_write};
 use crate::types::{Vendor, VendorBehavior};
@@ -54,7 +55,11 @@ async fn check_vendor_class(
 
 pub(super) async fn list_vendors<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     match state.inventory.all_vendors().await {
         Ok(vendors) => Json(vendors).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

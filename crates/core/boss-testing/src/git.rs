@@ -23,6 +23,7 @@
 //! the real checkout, and a child script that needs its own slot appends
 //! after `GIT_CONFIG_COUNT`, which this sets to 0.
 
+use std::path::Path;
 use std::process::Command;
 
 /// Close every channel git reads `safe.directory` from: the system and
@@ -34,6 +35,37 @@ pub fn git_config_isolated(cmd: &mut Command) -> &mut Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_COUNT", "0")
         .env_remove("GIT_CONFIG_PARAMETERS")
+}
+
+/// Commit every file under `root` and make that commit `main` and
+/// `origin/main`, so `root` can stand for the forge as well as for a
+/// checkout that has just fetched it. `root` becomes a repository of its
+/// own on the first call; a later call lands what has changed since.
+pub fn land_on_main(root: &Path) {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(root).args(args);
+        // A hook's or a caller's repository is never this one.
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            cmd.env_remove(name);
+        }
+        for who in ["AUTHOR", "COMMITTER"] {
+            cmd.env(format!("GIT_{who}_NAME"), "fixture")
+                .env(format!("GIT_{who}_EMAIL"), "fixture@example.invalid");
+        }
+        let out = git_config_isolated(&mut cmd).output().expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    if !root.join(".git").exists() {
+        git(&["init", "-q", "-b", "main"]);
+    }
+    git(&["add", "--all"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "fixture"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
 }
 
 #[cfg(test)]

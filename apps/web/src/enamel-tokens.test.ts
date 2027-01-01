@@ -942,7 +942,9 @@ describe('one focus, one face', () => {
     const raw = readFileSync(f, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     // The faces are DEFINED at :root (the tokens) and in @font-face (which
     // must name the family it loads); everything else reads them.
-    return [f.slice(f.indexOf('/src/') + 1), raw.replace(ROOT_BLOCK, '').replace(/@font-face\s*\{[^}]*\}/g, '')] as const;
+    // The LAST src/: the checkout itself may stand in a folder of that
+    // name, as the shared check lane's does (backlog 635b1d50).
+    return [f.slice(f.lastIndexOf('/src/') + 1), raw.replace(ROOT_BLOCK, '').replace(/@font-face\s*\{[^}]*\}/g, '')] as const;
   });
   /** Left for the brand call on 9230dfe4, by name: the landing page's
    *  reading serif is a decision Enamel has not made. */

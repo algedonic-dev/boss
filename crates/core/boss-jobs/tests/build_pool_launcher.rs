@@ -58,6 +58,7 @@ impl Fixture {
             format!("{pool} {account} {agent} claude /fixture/home on\n"),
         )
         .unwrap();
+        boss_testing::git::land_on_main(root.path());
         std::fs::create_dir(root.path().join("ledger")).unwrap();
         let fixture = Self { root };
         RobotLauncher::create(&fixture.ledger(), OWNER).unwrap();
@@ -69,7 +70,7 @@ impl Fixture {
     }
 
     fn runner(&self) -> Runner {
-        Runner::from_checkout(self.root.path(), OWNER.pool).unwrap()
+        Runner::from_checkout_of(self.root.path(), self.root.path(), OWNER.pool).unwrap()
     }
 
     /// A launcher as a runner that has just started opens it.
@@ -119,13 +120,24 @@ impl Fixture {
         self.ledger().join("robots/1-1/process.json")
     }
 
-    /// Rewrite one field of the only robot's process record.
-    fn rewrite(&self, field: &str, value: serde_json::Value) {
+    /// Rewrite one field of the only robot's process record, and give what
+    /// stood there.
+    fn rewrite(&self, field: &str, value: serde_json::Value) -> serde_json::Value {
         let path = self.process_record();
         let mut record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        record[field] = value;
+        let stood = std::mem::replace(&mut record[field], value);
         std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        stood
+    }
+
+    /// Let the robot end, its record's `field` put back first. While a
+    /// record cannot be read, an end is told only where the environment of
+    /// every process on the host can be: not beside another user's, as on
+    /// GitHub's runner (item 713b1abd).
+    fn release_with(&self, field: &str, stood: serde_json::Value) {
+        self.rewrite(field, stood);
+        self.release();
     }
 }
 
@@ -149,22 +161,26 @@ fn wait_for(what: &str, mut seen: impl FnMut() -> bool) {
     }
 }
 
-/// Survey until `attempt`'s robot has ended.
+/// Survey until `attempt`'s robot has ended. One that does not is quoted as
+/// the launcher last saw it: on the mirror's runner four of these said only
+/// that they had waited (backlog 317074a4).
 fn ending(launcher: &mut RobotLauncher, attempt: u64) -> Ending {
-    let mut ended = None;
-    wait_for("the robot ended", || {
-        ended = launcher
+    let began = Instant::now();
+    loop {
+        let robot = launcher
             .survey()
             .unwrap()
             .into_iter()
-            .find(|robot| robot.attempt == attempt)
-            .and_then(|robot| match robot.state {
-                RobotState::Ended { ending, .. } => Some(ending),
-                _ => None,
-            });
-        ended.is_some()
-    });
-    ended.unwrap()
+            .find(|robot| robot.attempt == attempt);
+        if let Some(RobotState::Ended { ending, .. }) = robot.as_ref().map(|robot| &robot.state) {
+            return ending.clone();
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "never: the robot ended; the launcher sees {robot:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The ending of attempt 1's start `start`, once it has one.
@@ -180,6 +196,69 @@ fn only(launcher: &mut RobotLauncher) -> Robot {
         panic!("one robot, not {robots:?}");
     };
     robot.clone()
+}
+
+fn write_pre_marker_start(dir: &std::path::Path) {
+    std::fs::create_dir(dir).unwrap();
+    let record = serde_json::json!({
+        "attempt": 1,
+        "request": REQUEST,
+        "pull": ["true"],
+        "run": ["true"],
+        "env_names": ["BOSS_ACTOR"],
+        "at": "2026-12-16T12:00:00Z",
+        "deadline": {"seconds": 60, "grace": 60}
+    });
+    std::fs::write(dir.join("start.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[test]
+fn pre_marker_retired_starts_keep_their_end_evidence() {
+    let fixture = Fixture::new();
+    let retired = fixture.ledger().join("ended/1-1");
+    write_pre_marker_start(&retired);
+    std::fs::write(
+        retired.join("ending.json"),
+        br#"{"ending":"finished","at":"2026-12-16T12:00:20Z"}"#,
+    )
+    .unwrap();
+
+    let mut launcher = fixture.open().unwrap();
+    assert_eq!(launcher.end_evidence(1, REQUEST).unwrap(), 1);
+    assert!(launcher.end_evidence(1, Uuid::from_u128(8)).is_err());
+    assert!(launcher.survey().unwrap().is_empty());
+    assert!(launcher.exited().is_empty());
+}
+
+#[test]
+fn pre_marker_active_starts_keep_their_request_and_need_end_evidence() {
+    let fixture = Fixture::new();
+    let active = fixture.ledger().join("robots/1-1");
+    write_pre_marker_start(&active);
+    let process = Process {
+        pid: 1,
+        start_ticks: 1,
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .into(),
+        pid_namespace: 1,
+    };
+    std::fs::write(
+        active.join("process.json"),
+        serde_json::to_vec(&process).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(active.join("robot.lock"), b"").unwrap();
+    std::fs::write(active.join("pull.exit"), b"1\n").unwrap();
+
+    let mut launcher = fixture.open().unwrap();
+    let start = only(&mut launcher);
+    assert_eq!(start.request, Some(REQUEST));
+    assert!(matches!(start.state, RobotState::Unknown { .. }));
+    assert!(launcher.end_evidence(1, REQUEST).is_err());
+    assert!(launcher.exited().is_empty());
+    assert!(!active.join("ending.json").exists());
 }
 
 fn running(launcher: &mut RobotLauncher) -> Process {
@@ -401,9 +480,8 @@ fn an_oversized_turn_that_exited_ends_with_its_limit_unread() {
         assert_eq!((exits.len(), exits[0].limit), (1, AccountLimit::Unread));
         assert!(!launcher.running(1));
         assert_eq!(launcher.known_ended(1, REQUEST), Some(1));
-        launcher
-            .launch(&fixture.robot(1, "printf brief", "true"))
-            .unwrap();
+        let again = fixture.robot(1, "printf brief", "true");
+        past_its_unread_stop(&fixture, &mut launcher, &again);
         assert_eq!(ending_of_start(&mut launcher, 2), Ending::Finished);
     }
 
@@ -567,6 +645,217 @@ fn an_exited_turn_is_alive_while_a_command_it_left_holds_the_lock() {
     }
 }
 
+/// A CLI hands its tool commands no descriptor, so one in a session of its
+/// own holds no lock. It is found by the marker it inherited, named, and
+/// holds its attempt until it ends, whether the turn exited or its
+/// deadline stopped it; the turn's limit is the account's meanwhile (item
+/// 79a3f319).
+#[test]
+fn a_command_left_without_the_lock_is_seen_and_holds_its_attempt() {
+    let limited = |code| Ending::Limited {
+        code,
+        resets: vec![],
+    };
+    let timed_out = |seconds| Ending::TimedOut {
+        seconds,
+        limit_unread: None,
+    };
+    let limit = "echo 'Claude AI usage limit reached'";
+    // The deadline runs from the launch, and a busy host may take seconds to
+    // start the turn's shells: a turn that exits has a minute, and one its
+    // deadline stops has long enough to say its limit first (item 5370b52d).
+    for (seconds, last, want) in [
+        (60, "exit 0".to_string(), Ending::Finished),
+        (60, "exit 3".into(), Ending::Crashed { code: Some(3) }),
+        (60, format!("{limit}; exit 1"), limited(Some(1))),
+        (5, "sleep 60".into(), timed_out(5)),
+        (5, format!("{limit}; sleep 60"), limited(None)),
+    ] {
+        let fixture = Fixture::new();
+        let mut launcher = fixture.open_with(deadline(seconds, 1)).unwrap();
+        // Its parent is gone and it leads a session: nothing but the
+        // marker ties it to the robot.
+        let turn = format!(
+            "(setsid sh -c 'echo $$ >left; {HELD}' 8>&- 9>&- &); \
+             until [ -e starts ]; do sleep 0.02; done; {last}"
+        );
+        let robot = fixture.robot(1, "printf brief", &turn);
+        launcher.launch(&robot).unwrap();
+        let leader = running(&mut launcher).pid;
+        wait_for("its leader is gone", || leader_gone(leader));
+        let lock = std::fs::File::open(fixture.ledger().join("robots/1-1/robot.lock")).unwrap();
+        wait_for("its lock is free", || lock.try_lock().is_ok());
+        lock.unlock().unwrap();
+
+        let left = std::fs::read_to_string(fixture.root.path().join("left")).unwrap();
+        let why = alive(&mut launcher);
+        assert!(
+            why.contains(&format!("pid {} (sh)", left.trim())),
+            "{last}: {why}"
+        );
+        assert!(launcher.running(1), "{last}");
+        assert_eq!(launcher.seen_running(1), Ok(true), "{last}");
+        assert_eq!(launcher.known_ended(1, REQUEST), None, "{last}");
+        assert!(launcher.exited().is_empty(), "{last}");
+        // A launcher opened since sees it as well.
+        let mut launcher = fixture.open().unwrap();
+        assert!(launcher.launch(&robot).is_err(), "{last}");
+        let limited = matches!(want, Ending::Limited { .. });
+        let next = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+        match launcher.launch(&next) {
+            Err(why) => assert!(
+                limited && why.contains("reached its limit"),
+                "{last}: {why}"
+            ),
+            Ok(()) => assert!(!limited, "{last}"),
+        }
+
+        fixture.release();
+        assert_eq!(ending(&mut launcher, 1), want, "{last}");
+        assert_eq!(fixture.starts(), 1, "{last}");
+    }
+}
+
+/// Another robot's command is not this one's, though both carry a marker.
+#[test]
+fn a_robot_is_not_held_by_another_robots_command() {
+    let fixture = Fixture::new();
+    let mut launcher = fixture.open().unwrap();
+    let turn = format!("(setsid sh -c '{HELD}' 8>&- 9>&- &); exit 0");
+    launcher
+        .launch(&fixture.robot(1, "printf brief", &turn))
+        .unwrap();
+    wait_for("its command started", || fixture.starts() == 1);
+    let other = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+    launcher.launch(&other).unwrap();
+    assert_eq!(ending(&mut launcher, 2), Ending::Finished);
+    alive(&mut launcher);
+    fixture.release();
+    assert_eq!(ending(&mut launcher, 1), Ending::Finished);
+}
+
+/// A robot held by its lock alone names who holds it (item 79a3f319).
+#[test]
+fn a_hold_by_its_lock_alone_names_the_holder() {
+    let fixture = Fixture::new();
+    let mut launcher = fixture.open_with(deadline(1, 1)).unwrap();
+    let turn = format!("exec setsid sh -c 'echo $$ >left; {HELD}'");
+    launcher
+        .launch(&fixture.robot(1, "printf brief", &turn))
+        .unwrap();
+    let leader = running(&mut launcher).pid;
+    wait_for("its leader is gone", || leader_gone(leader));
+    wait_for("the turn started", || fixture.starts() == 1);
+    let left = std::fs::read_to_string(fixture.root.path().join("left")).unwrap();
+    let named = format!("lock is still held by pid {} (sh)", left.trim());
+    wait_for(
+        "the holder is named",
+        || matches!(only(&mut launcher).state, RobotState::Alive { why } if why.contains(&named)),
+    );
+    // A process that started since, and has the file open without its lock.
+    let open = std::fs::File::open(fixture.ledger().join("robots/1-1/robot.lock")).unwrap();
+    let mut reader = Command::new("sleep").arg("60").stdin(open).spawn().unwrap();
+    let why = alive(&mut launcher);
+    reader.kill().unwrap();
+    reader.wait().unwrap();
+    assert!(why.contains(&named), "{why}");
+    let other = format!("pid {} ", reader.id());
+    assert!(!why.contains(&other), "{why}");
+    fixture.release();
+    assert_eq!(ending(&mut launcher, 1), TIMED_OUT);
+}
+
+/// Output that cannot be read for a limit stops the account for a bound
+/// that is written when the stop begins, and its passing is written too.
+/// The robot's own attempt is held past it (item 79a3f319).
+#[test]
+fn a_stop_by_unread_output_ends_at_the_bound_on_its_record() {
+    let fixture = Fixture::new();
+    let mut launcher = fixture.open_with(deadline(90, 40)).unwrap();
+    let size = MAX_TURN_BYTES + 1;
+    let turn = format!("truncate -s {size} ledger/robots/1-1/turn.out; exec setsid sh -c '{HELD}'");
+    let robot = fixture.robot(1, "printf brief", &turn);
+    launcher.launch(&robot).unwrap();
+    let leader = running(&mut launcher).pid;
+    wait_for("the turn started", || fixture.starts() == 1);
+    kill(format!("-{leader}"));
+    wait_for("its leader is gone", || leader_gone(leader));
+    wait_for(
+        "only its lock is left",
+        || matches!(only(&mut launcher).state, RobotState::Alive { why } if why.contains("lock")),
+    );
+
+    // As long again as this robot was given, counted from the first
+    // refusal. Its own watcher is all that ends it, by the bound in its
+    // start.json, so a later launcher's makes its stop no shorter and no
+    // longer (review 631f9af2 A1).
+    let next = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+    let path = fixture.ledger().join("robots/1-1/stop.json");
+    let mut launcher = fixture.open_with(deadline(1, 1)).unwrap();
+    launcher.launch(&next).unwrap_err();
+    let stop = json(path.clone());
+    assert_eq!(
+        (time(&stop, "until") - time(&stop, "at")).num_seconds(),
+        130
+    );
+    std::fs::remove_file(&path).unwrap();
+    let mut launcher = fixture.open_with(deadline(600, 60)).unwrap();
+    let first = launcher.launch(&next).unwrap_err();
+    let stop = json(path.clone());
+    assert_eq!(
+        (time(&stop, "until") - time(&stop, "at")).num_seconds(),
+        130
+    );
+    assert!(stop["why"].as_str().unwrap().contains("too long to read"));
+    assert_eq!(stop["passed"], serde_json::Value::Null);
+    let until = format!("until {}", time(&stop, "until"));
+    assert!(first.contains(&until), "{first}");
+    let mut launcher = fixture.open().unwrap();
+    let again = launcher.launch(&next).unwrap_err();
+    assert!(again.contains(&until), "{again}");
+    assert_eq!(json(path.clone()), stop);
+
+    let mut over = stop.clone();
+    over["until"] = stop["at"].clone();
+    std::fs::write(&path, serde_json::to_vec(&over).unwrap()).unwrap();
+    launcher.launch(&next).unwrap();
+    assert!(json(path)["passed"].is_string());
+    let refused = launcher.launch(&robot).unwrap_err();
+    assert!(refused.contains("still alive"), "{refused}");
+    assert!(launcher.running(1));
+    wait_for("the next robot ended", || {
+        launcher.known_ended(2, Uuid::from_u128(8)) == Some(1)
+    });
+
+    fixture.release();
+    ending(&mut launcher, 1);
+    assert_eq!(fixture.starts(), 1);
+}
+
+/// A robot that cannot be told to have ended is asked for its account's
+/// limit too, before another attempt starts (item 79a3f319).
+#[test]
+fn an_unknown_robot_at_its_limit_stops_the_pool() {
+    for (said, limited) in [("Claude AI usage limit reached", true), ("nothing", false)] {
+        let fixture = Fixture::new();
+        let mut launcher = fixture.open().unwrap();
+        let turn = format!("echo '{said}'; {HELD}");
+        launcher
+            .launch(&fixture.robot(1, "printf brief", &turn))
+            .unwrap();
+        wait_for("the turn started", || fixture.starts() == 1);
+        let stood = fixture.rewrite("start_ticks", "unreadable".into());
+        unknown(&mut launcher);
+        let next = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+        match launcher.launch(&next) {
+            Err(why) => assert!(limited && why.contains("reached its limit"), "{why}"),
+            Ok(()) => assert!(!limited),
+        }
+        fixture.release_with("start_ticks", stood);
+        ending(&mut launcher, 1);
+    }
+}
+
 /// A turn its deadline stopped has ended, however much it printed, so its
 /// attempt may start again. Output past the classifier's bound is unread,
 /// and the ending says so: it is not "no limit" (review 4c21d97f A2).
@@ -595,17 +884,146 @@ fn an_oversized_turn_its_deadline_killed_reads_timed_out() {
     assert_eq!(launcher.known_ended(1, REQUEST), Some(1));
 
     fixture.release();
-    launcher
-        .launch(&fixture.robot(1, "printf brief", "true"))
-        .unwrap();
+    // Its bound of 3 s may pass on a busy host before the next start is
+    // asked for, so the case puts a longer one on the start's record.
+    let start = fixture.ledger().join("ended/1-1/start.json");
+    let mut record = json(start.clone());
+    record["deadline"]["seconds"] = 600.into();
+    std::fs::write(start, serde_json::to_vec(&record).unwrap()).unwrap();
+    let again = fixture.robot(1, "printf brief", "true");
+    past_its_unread_stop(&fixture, &mut launcher, &again);
     wait_for("its attempt ran again", || !launcher.running(1));
     assert_eq!(launcher.known_ended(1, REQUEST), Some(2));
 }
 
-/// Killed by anything else after printing as much, it stays unknown: no
-/// mark says what ended it.
+/// Killed by anything else after printing as much, it has ended too: its
+/// process is recorded, nothing of it is left, and no mark says its
+/// deadline stopped it. A mark begun and not finished does not say which
+/// it was, so that one stays unknown and holds its attempt (item 79a3f319,
+/// point (6)).
 #[test]
-fn an_oversized_turn_killed_before_its_deadline_stays_unknown() {
+fn an_oversized_turn_killed_before_its_deadline_ends_with_its_limit_unread() {
+    for mark in [None, Some(""), Some("60")] {
+        let fixture = Fixture::new();
+        let mut launcher = fixture.open().unwrap();
+        let size = MAX_TURN_BYTES + 1;
+        let turn = format!("truncate -s {size} ledger/robots/1-1/turn.out; {HELD}");
+        launcher
+            .launch(&fixture.robot(1, "printf brief", &turn))
+            .unwrap();
+        wait_for("the turn started", || fixture.starts() == 1);
+        let leader = running(&mut launcher).pid;
+        if let Some(begun) = mark {
+            std::fs::write(fixture.ledger().join("robots/1-1/timed-out"), begun).unwrap();
+        }
+        kill(format!("-{leader}"));
+        wait_for("nothing of it is left", || {
+            !matches!(
+                only(&mut launcher).state,
+                RobotState::Running(_) | RobotState::Alive { .. }
+            )
+        });
+        let again = fixture.robot(1, "printf brief", "true");
+        if mark.is_some() {
+            let why = unknown(&mut launcher);
+            assert!(why.contains("timed-out"), "{why}");
+            assert!(why.contains("input bound"), "{why}");
+            assert!(launcher.running(1));
+            assert_eq!(launcher.known_ended(1, REQUEST), None);
+            // Past its account's stop, its own attempt is held.
+            launcher.launch(&again).unwrap_err();
+            expire(&fixture.ledger().join("robots/1-1/stop.json"));
+            let refused = launcher.launch(&again).unwrap_err();
+            assert!(refused.contains("cannot be told"), "{refused}");
+            continue;
+        }
+        let ending = json(fixture.ledger().join("ended/1-1/ending.json"));
+        assert_eq!(
+            (&ending["ending"], &ending["code"]),
+            (&"limit-unread".into(), &serde_json::Value::Null)
+        );
+        let why = ending["why"].as_str().unwrap();
+        assert!(why.contains("could not be read"), "{why}");
+        // Not "no limit": the runner rests its account on it.
+        let exits = launcher.exited();
+        assert_eq!((exits.len(), exits[0].limit), (1, AccountLimit::Unread));
+        assert_eq!(launcher.known_ended(1, REQUEST), Some(1));
+        past_its_unread_stop(&fixture, &mut launcher, &again);
+        assert_eq!(ending_of_start(&mut launcher, 2), Ending::Finished);
+    }
+}
+
+/// `next` is refused by the unread limit attempt 1's first start ended
+/// with, and starts once that stop is over.
+fn past_its_unread_stop(fixture: &Fixture, launcher: &mut RobotLauncher, next: &RobotCommand) {
+    let refused = launcher.launch(next).unwrap_err();
+    assert!(refused.contains("too long to read"), "{refused}");
+    assert!(refused.contains("that robot has ended"), "{refused}");
+    expire(&fixture.ledger().join("ended/1-1/stop.json"));
+    launcher.launch(next).unwrap();
+}
+
+/// That a robot ended does not say its account's limit was read. The first
+/// frees its attempt; the second stops the account for one bound from the
+/// end, and every later launcher reads it off the ledger, though the start
+/// is retired and the runner that was told is gone (review 3d30a075 F1).
+#[test]
+fn an_unread_limit_stops_the_account_after_its_start_is_retired_and_a_restart() {
+    let fixture = Fixture::new();
+    let mut launcher = fixture.open_with(deadline(90, 40)).unwrap();
+    let size = MAX_TURN_BYTES + 1;
+    let turn = format!("truncate -s {size} ledger/robots/1-1/turn.out; {HELD}");
+    launcher
+        .launch(&fixture.robot(1, "printf brief", &turn))
+        .unwrap();
+    wait_for("the turn started", || fixture.starts() == 1);
+    let leader = running(&mut launcher).pid;
+    kill(format!("-{leader}"));
+    let retired = fixture.ledger().join("ended/1-1");
+    wait_for("its start is retired", || {
+        launcher.survey().unwrap();
+        retired.join("ending.json").exists()
+    });
+    // The runner stops before anything acted on the exit it was told of.
+    drop(launcher);
+
+    let mut launcher = fixture.open_with(deadline(1, 1)).unwrap();
+    assert_eq!(launcher.survey().unwrap(), []);
+    assert!(launcher.exited().is_empty(), "nothing tells the new runner");
+    assert!(!launcher.running(1));
+    assert_eq!(launcher.known_ended(1, REQUEST), Some(1));
+    let next = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+    let refused = launcher.launch(&next).unwrap_err();
+    assert!(refused.contains("too long to read"), "{refused}");
+    assert!(refused.contains("that robot has ended"), "{refused}");
+    let ended = json(retired.join("ending.json"));
+    let stop = json(retired.join("stop.json"));
+    assert_eq!(time(&stop, "at"), time(&ended, "at"));
+    let until = time(&stop, "until");
+    assert_eq!((until - time(&stop, "at")).num_seconds(), 130);
+    assert!(refused.contains(&format!("until {until}")), "{refused}");
+
+    // The same stop to the launcher after that one, for its own attempt too.
+    let mut launcher = fixture.open_with(deadline(600, 60)).unwrap();
+    assert_eq!(launcher.launch(&next).unwrap_err(), refused);
+    let again = fixture.robot(1, "printf brief", "true");
+    assert_eq!(launcher.launch(&again).unwrap_err(), refused);
+    assert_eq!(json(retired.join("stop.json")), stop);
+
+    // Past it the account may start again, and it does not begin again.
+    expire(&retired.join("stop.json"));
+    launcher.launch(&next).unwrap();
+    assert!(json(retired.join("stop.json"))["passed"].is_string());
+    assert_eq!(ending(&mut launcher, 2), Ending::Finished);
+    let mut launcher = fixture.open().unwrap();
+    launcher.launch(&again).unwrap();
+    assert_eq!(ending_of_start(&mut launcher, 2), Ending::Finished);
+}
+
+/// A stop begun while the robot still ran goes with its start: its end
+/// neither lifts it nor begins another.
+#[test]
+fn a_stop_begun_before_the_end_stands_after_it() {
     let fixture = Fixture::new();
     let mut launcher = fixture.open().unwrap();
     let size = MAX_TURN_BYTES + 1;
@@ -614,16 +1032,125 @@ fn an_oversized_turn_killed_before_its_deadline_stays_unknown() {
         .launch(&fixture.robot(1, "printf brief", &turn))
         .unwrap();
     wait_for("the turn started", || fixture.starts() == 1);
-    kill(format!("-{}", running(&mut launcher).pid));
-    wait_for("nothing of it is left", || {
-        !matches!(
-            only(&mut launcher).state,
-            RobotState::Running(_) | RobotState::Alive { .. }
-        )
-    });
-    let why = unknown(&mut launcher);
-    assert!(why.contains("input bound"), "{why}");
-    assert!(launcher.running(1));
+    let next = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+    let refused = launcher.launch(&next).unwrap_err();
+    assert!(refused.contains("still runs as pid"), "{refused}");
+    let stop = json(fixture.ledger().join("robots/1-1/stop.json"));
+    fixture.release();
+    assert!(matches!(
+        ending(&mut launcher, 1),
+        Ending::LimitUnread { code: Some(0), .. }
+    ));
+    let mut launcher = fixture.open().unwrap();
+    let refused = launcher.launch(&next).unwrap_err();
+    assert!(refused.contains("that robot has ended"), "{refused}");
+    let path = fixture.ledger().join("ended/1-1/stop.json");
+    assert_eq!(json(path.clone()), stop);
+    expire(&path);
+    launcher.launch(&next).unwrap();
+}
+
+/// Attempt 1's retired start, with `ending` for its ending.json.
+fn retired_with(fixture: &Fixture, ending: Option<&str>) -> PathBuf {
+    let dir = fixture.ledger().join("ended/1-1");
+    write_pre_marker_start(&dir);
+    if let Some(ending) = ending {
+        std::fs::write(dir.join("ending.json"), ending).unwrap();
+    }
+    dir
+}
+
+/// What a retired start's ending says of the limit decides whether it
+/// stops the account, and one that cannot be read does not say "none". The
+/// bound runs from the end, or from now where the clock was ahead of it.
+#[test]
+fn a_retired_start_stops_its_account_only_while_its_limit_may_be_unread() {
+    let unread = |ago: i64| {
+        let at = chrono::Utc::now() - chrono::TimeDelta::seconds(ago);
+        format!(r#"{{"ending":"limit-unread","code":null,"why":"long","at":"{at:?}"}}"#)
+    };
+    let timed_out = |limit: &str| {
+        let at = chrono::Utc::now();
+        format!(r#"{{"ending":"timed-out","seconds":60{limit},"at":"{at:?}"}}"#)
+    };
+    let known = |ending: &str| format!(r#"{{{ending},"resets":[],"at":"2026-12-25T06:00:00Z"}}"#);
+    // How long ago the stop began, or `None` where nothing is stopped.
+    for (ending, begun) in [
+        (Some(unread(50)), Some(50)),
+        (Some(unread(-3600)), Some(0)),
+        (Some(unread(500)), None),
+        (Some(timed_out(r#","limit_unread":"long""#)), Some(0)),
+        (Some(timed_out("")), None),
+        (Some(known(r#""ending":"finished""#)), None),
+        (Some(known(r#""ending":"crashed","code":3"#)), None),
+        // Retired because it is on the account's record.
+        (Some(known(r#""ending":"limited","code":1"#)), None),
+        (Some(r#"{"ending":"limit-un"#.into()), Some(0)),
+        (Some(known(r#""ending":"of a later build""#)), Some(0)),
+        (None, Some(0)),
+    ] {
+        let fixture = Fixture::new();
+        let dir = retired_with(&fixture, ending.as_deref());
+        let next = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+        let now = chrono::Utc::now();
+        let mut launcher = fixture.open().unwrap();
+        if let Some(begun) = begun {
+            let refused = launcher.launch(&next).unwrap_err();
+            assert!(
+                refused.contains("cannot be told from attempt 1"),
+                "{refused}"
+            );
+            let stop = json(dir.join("stop.json"));
+            let late = (time(&stop, "at") - now).num_seconds() + begun;
+            assert!((-5..30).contains(&late), "{ending:?}: {stop}");
+            assert_eq!(
+                (time(&stop, "until") - time(&stop, "at")).num_seconds(),
+                120
+            );
+            let mut launcher = fixture.open().unwrap();
+            assert_eq!(launcher.launch(&next).unwrap_err(), refused);
+            expire(&dir.join("stop.json"));
+        }
+        let mut launcher = fixture.open().unwrap();
+        launcher
+            .launch(&next)
+            .unwrap_or_else(|why| panic!("{ending:?}: {why}"));
+    }
+}
+
+/// The bound is one robot's unread limit's alone. A limit its CLI named
+/// waits for its record past it, and that record does not lift it.
+#[test]
+fn an_unread_stop_and_a_named_limit_do_not_end_each_other() {
+    for expired_first in [true, false] {
+        let fixture = Fixture::new();
+        let mut launcher = fixture.open().unwrap();
+        let turn = format!("echo '{LIMIT}'; exit 1");
+        let named = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", &turn);
+        launcher.launch(&named).unwrap();
+        assert!(matches!(ending(&mut launcher, 2), Ending::Limited { .. }));
+        let at = chrono::Utc::now();
+        let ending = format!(r#"{{"ending":"limit-unread","code":3,"why":"long","at":"{at:?}"}}"#);
+        let stop = retired_with(&fixture, Some(&ending)).join("stop.json");
+
+        let mut launcher = fixture.open().unwrap();
+        let next = fixture.robot_for(3, Uuid::from_u128(9), "printf brief", "true");
+        let refused = launcher.launch(&next).unwrap_err();
+        assert!(refused.contains("not recorded yet"), "{refused}");
+        if expired_first {
+            expire(&stop);
+            let refused = launcher.launch(&next).unwrap_err();
+            assert!(refused.contains("not recorded yet"), "{refused}");
+        }
+        let recorded = put_on_record(&fixture, &mut launcher, 2);
+        launcher.limit_recorded(&recorded).unwrap();
+        if !expired_first {
+            let refused = launcher.launch(&next).unwrap_err();
+            assert!(refused.contains("that robot has ended"), "{refused}");
+            expire(&stop);
+        }
+        launcher.launch(&next).unwrap();
+    }
 }
 
 /// No signal to the robot's group that can be ignored ends its watcher:
@@ -643,8 +1170,13 @@ fn a_signal_to_the_group_does_not_disarm_the_deadline() {
             .unwrap();
         let began = Instant::now();
         wait_for("the deadline stopped the robot", || {
-            assert!(began.elapsed() < Duration::from_secs(10), "{signal}");
-            !launcher.running(1)
+            let running = launcher.running(1);
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "{signal}: the launcher sees {:?}",
+                launcher.survey()
+            );
+            !running
         });
         // Nor does one bring the deadline forward.
         assert!(began.elapsed() > Duration::from_secs(1), "{signal}");
@@ -961,7 +1493,7 @@ fn a_process_that_cannot_be_identified_is_never_read_as_stopped() {
         let robot = fixture.robot(1, "printf brief", HELD);
         let mut launcher = fixture.open().unwrap();
         launcher.launch(&robot).unwrap();
-        fixture.rewrite(field, value);
+        let stood = fixture.rewrite(field, value);
         let mut launcher = fixture.open().unwrap();
         let why = if seen {
             alive(&mut launcher)
@@ -978,7 +1510,11 @@ fn a_process_that_cannot_be_identified_is_never_read_as_stopped() {
         assert!(refused.contains(says), "{refused}");
 
         // Its own exit status still settles it, on any boot.
-        fixture.release();
+        if seen {
+            fixture.release();
+        } else {
+            fixture.release_with(field, stood);
+        }
         assert_eq!(ending(&mut launcher, 1), Ending::Finished);
     }
 }
@@ -1225,4 +1761,398 @@ fn a_ledger_is_started_once_and_is_one_accounts() {
     assert!(fixture.open().is_err());
     assert!(launcher.running(1));
     assert_eq!(fixture.starts(), 0);
+}
+
+const LIMIT: &str = "Claude AI usage limit reached";
+const OTHER_BOOT: &str = "00000000-0000-4000-8000-000000000000";
+
+/// A time a stop's record holds.
+fn time(stop: &serde_json::Value, field: &str) -> chrono::DateTime<chrono::Utc> {
+    stop[field].as_str().unwrap().parse().unwrap()
+}
+
+/// End the account's stop that a case's robot began, as time would.
+fn expire(stop: &std::path::Path) {
+    let mut over = json(stop.into());
+    over["until"] = over["at"].clone();
+    std::fs::write(stop, serde_json::to_vec(&over).unwrap()).unwrap();
+}
+
+/// A robot that has not ended stops its account for one bound, whatever
+/// is known of it: one still running too, and one alive whose limit had
+/// no end before (item 79a3f319, point (a) and F3 of review 1b0d5780).
+/// Its own attempt is held past it.
+#[test]
+fn a_robot_at_its_limit_that_has_not_ended_stops_the_account_for_one_bound() {
+    for (seen, rewritten) in [
+        ("still runs as pid", None),
+        ("is still alive", Some(("boot_id", OTHER_BOOT))),
+        ("cannot be told", Some(("start_ticks", "unreadable"))),
+    ] {
+        let fixture = Fixture::new();
+        let mut launcher = fixture.open().unwrap();
+        let turn = format!("echo '{LIMIT}'; {HELD}");
+        let robot = fixture.robot(1, "printf brief", &turn);
+        launcher.launch(&robot).unwrap();
+        wait_for("the turn started", || fixture.starts() == 1);
+        let stood = rewritten.map(|(field, value)| (field, fixture.rewrite(field, value.into())));
+
+        let next = fixture.robot_for(2, Uuid::from_u128(8), "printf brief", "true");
+        let refused = launcher.launch(&next).unwrap_err();
+        assert!(refused.contains("reached its limit"), "{seen}: {refused}");
+        assert!(refused.contains(seen), "{seen}: {refused}");
+        let path = fixture.ledger().join("robots/1-1/stop.json");
+        let stop = json(path.clone());
+        let until = time(&stop, "until");
+        assert_eq!((until - time(&stop, "at")).num_seconds(), 120, "{seen}");
+        assert!(refused.contains(&format!("until {until}")), "{refused}");
+
+        expire(&path);
+        launcher.launch(&next).unwrap();
+        assert!(launcher.launch(&robot).is_err(), "{seen}: its own attempt");
+        match stood {
+            Some((field, stood)) => fixture.release_with(field, stood),
+            None => fixture.release(),
+        }
+        ending(&mut launcher, 1);
+        assert_eq!(fixture.starts(), 1, "{seen}");
+    }
+}
+
+/// Attempt 1's robot, lost under another boot, having printed `said`.
+fn lost_saying(said: &str) -> Fixture {
+    let fixture = Fixture::new();
+    taken_with_its_pod(&fixture, "boot_id", OTHER_BOOT.into());
+    let start = fixture.ledger().join("robots/1-1");
+    let held = std::fs::File::open(start.join("robot.lock")).unwrap();
+    wait_for("the robot let go of its lock", || held.try_lock().is_ok());
+    held.unlock().unwrap();
+    std::fs::write(start.join("turn.out"), said).unwrap();
+    fixture
+}
+
+/// One reboot that lost several robots at the limit stops their account
+/// once: every stop is begun by the first refusal, whatever that refusal
+/// is for, and the account waits for the latest (review 0841a8d9 A1).
+#[test]
+fn the_stops_of_several_robots_run_together() {
+    let fixture = lost_saying(LIMIT);
+    let robots = fixture.ledger().join("robots");
+    for attempt in [2_u32, 3] {
+        let to = robots.join(format!("{attempt}-1"));
+        std::fs::create_dir(&to).unwrap();
+        for file in std::fs::read_dir(robots.join("1-1")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+        let mut start = json(to.join("start.json"));
+        start["attempt"] = attempt.into();
+        start["request"] = Uuid::from_u128(10 + u128::from(attempt)).to_string().into();
+        std::fs::write(to.join("start.json"), serde_json::to_vec(&start).unwrap()).unwrap();
+    }
+    let stop = |attempt: u64| robots.join(format!("{attempt}-1/stop.json"));
+    let begun = || [1, 2, 3].map(|attempt| stop(attempt).exists());
+    let mut launcher = fixture.open().unwrap();
+    let next = fixture.robot_for(4, Uuid::from_u128(14), "printf brief", "true");
+
+    // A limit still to be recorded has no end, so it is what the refusal
+    // names, and the two stops with one run meanwhile.
+    let ending_of_3 = robots.join("3-1/ending.json");
+    std::fs::write(
+        &ending_of_3,
+        br#"{"ending":"limited","code":1,"resets":[],"at":"2026-12-25T06:00:00Z"}"#,
+    )
+    .unwrap();
+    let refused = launcher.launch(&next).unwrap_err();
+    assert!(refused.contains("not recorded yet"), "{refused}");
+    assert_eq!(begun(), [true, true, false]);
+
+    // Lost as the others are, its stop begins last and is the one named.
+    std::fs::remove_file(&ending_of_3).unwrap();
+    let refused = launcher.launch(&next).unwrap_err();
+    assert_eq!(begun(), [true, true, true]);
+    assert!(refused.contains("in attempt 3"), "{refused}");
+    // A later robot whose stop is over does not hide an earlier one's.
+    expire(&stop(3));
+    let refused = launcher.launch(&next).unwrap_err();
+    assert!(refused.contains("in attempt 2"), "{refused}");
+    expire(&stop(1));
+    expire(&stop(2));
+    launcher.launch(&next).unwrap();
+}
+
+/// A wrong clock may shorten a stop and never lengthens one: a stop once
+/// passed is over when the clock goes back, and one dated ahead of the
+/// clock begins now (review 0841a8d9 A2, 1b0d5780 F2).
+#[test]
+fn a_clock_that_went_back_does_not_lengthen_a_stop() {
+    let fixture = lost_saying(LIMIT);
+    let mut launcher = fixture.open().unwrap();
+    let again = fixture.robot(1, "printf brief", "true");
+    let path = fixture.ledger().join("robots/1-1/stop.json");
+    let put = |passed: Option<&str>| {
+        let stop = serde_json::json!({"at": "2136-01-01T00:00:00Z",
+            "until": "2136-01-01T00:02:00Z", "why": "a clock ahead", "passed": passed});
+        std::fs::write(&path, serde_json::to_vec(&stop).unwrap()).unwrap();
+    };
+
+    put(None);
+    let before = chrono::Utc::now();
+    let refused = launcher.launch(&again).unwrap_err();
+    let stop = json(path.clone());
+    let until = time(&stop, "until");
+    assert!(refused.contains(&format!("until {until}")), "{refused}");
+    let bound = (until - before).num_seconds();
+    assert!((120..180).contains(&bound), "{bound} s, not 120");
+    // Begun again once, not at every refusal.
+    launcher.launch(&again).unwrap_err();
+    assert_eq!(json(path.clone()), stop);
+
+    put(Some("2136-01-01T00:01:00Z"));
+    launcher.launch(&again).unwrap();
+}
+
+/// The robot's own bound is the one its watcher keeps. Where its start
+/// records none, or one no watcher could keep, the launcher's stands in.
+#[test]
+fn a_stop_takes_the_launchers_bound_only_where_the_robots_is_not_told() {
+    let too_long = MAX_DEADLINE_SECONDS + 1;
+    for (recorded, bound) in [
+        (serde_json::json!({"seconds": 60, "grace": 60}), 120),
+        (serde_json::Value::Null, 110),
+        (serde_json::json!({"seconds": too_long, "grace": 60}), 110),
+        (serde_json::json!({"seconds": 60, "grace": u64::MAX}), 110),
+    ] {
+        let fixture = lost_saying(LIMIT);
+        let start = fixture.ledger().join("robots/1-1");
+        let mut record = json(start.join("start.json"));
+        record["deadline"] = recorded.clone();
+        std::fs::write(
+            start.join("start.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let mut launcher = fixture.open_with(deadline(100, 10)).unwrap();
+        let again = fixture.robot(1, "printf brief", "true");
+        launcher.launch(&again).unwrap_err();
+        let stop = json(start.join("stop.json"));
+        let given = (time(&stop, "until") - time(&stop, "at")).num_seconds();
+        assert_eq!(given, bound, "{recorded}");
+    }
+}
+
+/// A stop whose record cannot be parsed is still a stop, and still one
+/// bound: from the file's own time, or from now where that time cannot be
+/// its writing. Every refusal names the file, and its bytes are kept
+/// (review 631f9af2 A2).
+#[test]
+fn a_stop_that_cannot_be_parsed_stops_the_account_for_one_bound() {
+    let again = |fixture: &Fixture| fixture.robot(1, "printf brief", "true");
+    // The robot started 1000 s ago; the file is `written` s old.
+    for (written, begins) in [
+        (30, Some(30)),
+        (-3600, Some(0)),
+        (5000, Some(0)),
+        (500, None),
+    ] {
+        for bytes in ["", "{\"at\": \"2026-12", "[]"] {
+            let fixture = lost_saying(LIMIT);
+            let dir = fixture.ledger().join("robots/1-1");
+            let now = chrono::Utc::now();
+            let ago = |seconds: i64| now - chrono::TimeDelta::seconds(seconds);
+            let mut start = json(dir.join("start.json"));
+            start["at"] = ago(1000).to_rfc3339().into();
+            std::fs::write(dir.join("start.json"), serde_json::to_vec(&start).unwrap()).unwrap();
+            let path = dir.join("stop.json");
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(ago(written).into()).unwrap();
+
+            let mut launcher = fixture.open().unwrap();
+            let case = format!("{written} s old: {bytes:?}");
+            if let Some(begins) = begins {
+                let refused = launcher.launch(&again(&fixture)).unwrap_err();
+                let stop = json(path.clone());
+                let late = (time(&stop, "at") - ago(begins)).num_seconds();
+                assert!((0..30).contains(&late), "{case}: {stop}");
+                let until = time(&stop, "until");
+                assert_eq!((until - time(&stop, "at")).num_seconds(), 120, "{case}");
+                assert!(refused.contains(&format!("until {until}")), "{refused}");
+                assert!(refused.contains(path.to_str().unwrap()), "{refused}");
+                // The same stop to a later launcher, the file named again.
+                let mut launcher = fixture.open().unwrap();
+                assert_eq!(launcher.launch(&again(&fixture)).unwrap_err(), refused);
+                assert_eq!(json(path.clone()), stop, "{case}");
+                expire(&path);
+            }
+            launcher.launch(&again(&fixture)).unwrap();
+            assert!(json(path)["passed"].is_string(), "{case}");
+            let kept = std::fs::read_to_string(dir.join("stop.json.unparsed")).unwrap();
+            assert_eq!(kept, bytes, "{case}");
+        }
+    }
+
+    // Each is kept: a later one takes no earlier one's place (review
+    // 3d30a075 F2).
+    let fixture = lost_saying(LIMIT);
+    let dir = fixture.ledger().join("robots/1-1");
+    let mut launcher = fixture.open().unwrap();
+    let names = [
+        "stop.json.unparsed",
+        "stop.json.unparsed.2",
+        "stop.json.unparsed.3",
+    ];
+    for name in names {
+        std::fs::write(dir.join("stop.json"), format!("not {name}")).unwrap();
+        let refused = launcher.launch(&again(&fixture)).unwrap_err();
+        assert!(refused.contains(&format!("kept as {name}: ")), "{refused}");
+    }
+    for name in names {
+        let kept = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(kept, format!("not {name}"));
+    }
+
+    // One that cannot be read at all says nothing of when it was written.
+    let fixture = lost_saying(LIMIT);
+    let path = fixture.ledger().join("robots/1-1/stop.json");
+    std::fs::create_dir(&path).unwrap();
+    let mut launcher = fixture.open().unwrap();
+    let refused = launcher.launch(&again(&fixture)).unwrap_err();
+    assert!(refused.contains("until when cannot be told"), "{refused}");
+    // Refused for that read, and not begun again as where there is none.
+    let read = format!("reading {}", path.display());
+    assert!(refused.contains(&read), "{refused}");
+}
+
+#[test]
+fn a_bad_account_stop_names_its_record_once_per_observation_episode() {
+    for issue in ["malformed", "unreadable"] {
+        let fixture = lost_saying(LIMIT);
+        let path = fixture.ledger().join("robots/1-1/stop.json");
+        match issue {
+            "malformed" => std::fs::write(&path, "{").unwrap(),
+            _ => std::fs::create_dir(&path).unwrap(),
+        }
+
+        let mut launcher = fixture.open().unwrap();
+        let ((), log) = boss_testing::log_capture::capture(tracing::Level::WARN, || {
+            for _ in 0..2 {
+                let refused = launcher
+                    .launch(&fixture.robot(1, "printf brief", "true"))
+                    .unwrap_err();
+                assert!(refused.contains(path.to_str().unwrap()), "{refused}");
+            }
+        });
+
+        let diagnostics: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("pool launcher account stop record needs attention"))
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "{issue}: {log}");
+        assert!(diagnostics[0].contains(path.to_str().unwrap()), "{log}");
+        assert!(diagnostics[0].contains(issue), "{log}");
+    }
+}
+
+/// The ledger keeps the starts of the last 200 attempts, so it does not
+/// grow without end (item 79a3f319, point 5). One that may still run is
+/// kept however old it is.
+#[test]
+fn a_start_is_cleared_once_its_attempt_is_old_and_only_if_it_is_over() {
+    let fixture = lost_saying("");
+    let mut launcher = fixture.open().unwrap();
+    let robot = |attempt: u64, turn: &str| {
+        fixture.robot_for(
+            attempt,
+            Uuid::from_u128(1000 + u128::from(attempt)),
+            "printf brief",
+            turn,
+        )
+    };
+    let stands = |start: &str| fixture.ledger().join(start).exists();
+    launcher.launch(&robot(2, "true")).unwrap();
+    assert_eq!(ending(&mut launcher, 2), Ending::Finished);
+    launcher.launch(&robot(3, HELD)).unwrap();
+
+    // What a launcher that died while it cleared left behind.
+    std::fs::create_dir_all(fixture.ledger().join("cleared/0-1")).unwrap();
+    for (attempt, lost, ended) in [
+        (201, true, true),
+        (202, false, true),
+        (203, false, false),
+        (204, false, false),
+    ] {
+        launcher.launch(&robot(attempt, "true")).unwrap();
+        assert_eq!(ending(&mut launcher, attempt), Ending::Finished);
+        assert_eq!(stands("robots/1-1"), lost, "{attempt}");
+        assert_eq!(stands("ended/2-1"), ended, "{attempt}");
+        assert!(stands("robots/3-1"), "{attempt}");
+        assert!(!stands("cleared"), "{attempt}");
+    }
+    assert!(launcher.running(3));
+    assert_eq!(launcher.known_ended(201, Uuid::from_u128(1201)), Some(1));
+
+    fixture.release();
+    assert_eq!(ending(&mut launcher, 3), Ending::Finished);
+}
+
+#[test]
+fn old_alive_and_unknown_starts_survive_clearing() {
+    for (field, value, expected) in [
+        ("pid_namespace", 1.into(), "alive"),
+        ("start_ticks", "unreadable".into(), "unknown"),
+    ] {
+        let fixture = Fixture::new();
+        let mut launcher = fixture.open().unwrap();
+        launcher
+            .launch(&fixture.robot(1, "printf brief", HELD))
+            .unwrap();
+        wait_for("the old turn started", || fixture.starts() == 1);
+        let stood = fixture.rewrite(field, value);
+        let prior = only(&mut launcher);
+        if expected == "alive" {
+            assert!(matches!(prior.state, RobotState::Alive { .. }));
+        } else {
+            assert!(matches!(prior.state, RobotState::Unknown { .. }));
+        }
+
+        let next = fixture.robot_for(202, Uuid::from_u128(8), "printf brief", "true");
+        launcher.launch(&next).unwrap();
+        assert_eq!(ending(&mut launcher, 202), Ending::Finished);
+        let old = launcher
+            .survey()
+            .unwrap()
+            .into_iter()
+            .find(|robot| robot.attempt == 1)
+            .expect("cleanup kept the old start");
+        assert_eq!(old.start, prior.start);
+        assert_eq!(old.request, prior.request);
+        assert_eq!(
+            std::mem::discriminant(&old.state),
+            std::mem::discriminant(&prior.state),
+            "{old:?}"
+        );
+        assert!(fixture.ledger().join("robots/1-1/start.json").is_file());
+
+        fixture.release_with(field, stood);
+        assert_eq!(ending(&mut launcher, 1), Ending::Finished);
+    }
+}
+
+#[test]
+fn a_failed_clear_still_launches_the_next_robot() {
+    let fixture = Fixture::new();
+    let mut launcher = fixture.open().unwrap();
+    launcher
+        .launch(&fixture.robot(1, "printf brief", "true"))
+        .unwrap();
+    assert_eq!(ending(&mut launcher, 1), Ending::Finished);
+
+    let cleared = fixture.ledger().join("cleared");
+    std::fs::write(&cleared, "not a directory").unwrap();
+    let next = fixture.robot_for(202, Uuid::from_u128(8), "printf brief", "true");
+    launcher.launch(&next).unwrap();
+    assert_eq!(ending(&mut launcher, 202), Ending::Finished);
+    assert!(fixture.ledger().join("ended/1-1/start.json").is_file());
+    assert_eq!(std::fs::read_to_string(cleared).unwrap(), "not a directory");
 }

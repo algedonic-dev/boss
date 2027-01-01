@@ -275,6 +275,8 @@ fn every_stock_reclaimer_names_the_kind_its_runs_file() {
     for pool in pools
         .iter()
         .filter(|p| p.kind == boss_jobs::pools::PoolKind::Stock)
+        // A provider renews its own grant, so no script here does (ba92070d Q1).
+        .filter(|p| p.provider_grant.is_none())
     {
         stocks += 1;
         let name = &pool.name;

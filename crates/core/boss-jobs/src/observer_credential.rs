@@ -466,6 +466,8 @@ mod tests {
         assert_eq!(none, json!({ "resolved": false, "header": HEADER }));
     }
 
+    // crate pin — it reads the jobs binary's source, so an edit there can
+    // red it (backlog 9cda1e26)
     #[test]
     fn the_jobs_binary_admits_the_observers_identity_read_at_the_machine_gate() {
         let binary = include_str!("bin/boss_jobs_api.rs");

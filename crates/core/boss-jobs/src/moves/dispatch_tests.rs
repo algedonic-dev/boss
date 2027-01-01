@@ -154,6 +154,101 @@ fn forged_unregistered_human_only_and_refused_originals_do_not_pass() {
     }
 }
 
+/// A builder step on a packet that names a tenant's repository runs as the
+/// tenant builder, and no other profile stands in for a step's own (runs
+/// 13efd365, a75e4d60 and 0c39840a, 2026-12-31).
+#[test]
+fn a_tenant_run_is_judged_by_the_profile_the_door_files_it_under() {
+    let judge = |tenant: bool, contract: &str, ran: &str| {
+        let (mut run, run_steps, mut parent, mut parent_steps, specs) = original();
+        let active = specs.iter().find(|s| s.kind == parent.kind).unwrap();
+        if tenant {
+            parent.metadata["tenant_repo"] = json!("david/algedonic-llc");
+        }
+        parent_steps
+            .iter_mut()
+            .find(|s| s.spec_slug.as_deref() == Some("landed-review"))
+            .unwrap()
+            .metadata["agent_profile"] = json!(contract);
+        run.metadata["profile"] = json!(ran);
+        matches!(
+            dispatch_context(&run, &run_steps, &parent, &parent_steps, Some(active)),
+            Some(DispatchContext::Registered { .. })
+        )
+    };
+    assert!(judge(true, "builder", "tenant-builder"));
+    assert!(judge(false, "builder", "builder"));
+    assert!(!judge(false, "builder", "tenant-builder"));
+    assert!(!judge(true, "builder", "builder"));
+    assert!(!judge(true, "reviewer", "tenant-builder"));
+}
+
+/// Where the reading puts the run when `change` has been made to its rows.
+fn run_stands(change: impl Fn(&mut Job, &mut Vec<Step>, &mut Vec<Step>)) -> crate::moves::Where {
+    let (mut run, mut run_steps, parent, mut parent_steps, specs) = original();
+    change(&mut run, &mut run_steps, &mut parent_steps);
+    let id = run.id.to_string();
+    snapshot(run, run_steps, parent, parent_steps, &specs).place(&id)
+}
+
+fn slug<'a>(steps: &'a mut [Step], slug: &str) -> &'a mut Step {
+    steps
+        .iter_mut()
+        .find(|s| s.spec_slug.as_deref() == Some(slug))
+        .unwrap()
+}
+
+/// A RUN BETWEEN TWO WRITES KEEPS THE PLACE IT HAD: filed and not yet named
+/// by its step, or its ending recorded and the packet still open. Once
+/// somebody has started it, it is placed whatever its step says.
+#[test]
+fn a_run_read_between_two_writes_of_its_dispatch_is_not_placed_yet() {
+    use crate::moves::Where;
+    let unnamed = |parent: &mut Vec<Step>| {
+        slug(parent, "landed-review")
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("agent_run");
+    };
+    let floor = Where::At("shop-floor");
+    assert_eq!(run_stands(|_, _, _| ()), floor);
+    assert_eq!(
+        run_stands(|_, run, parent| {
+            slug(run, "building").status = StepStatus::Ready;
+            unnamed(parent);
+        }),
+        Where::Unknown
+    );
+    assert_eq!(
+        run_stands(|_, run, _| slug(run, "building").status = StepStatus::Ready),
+        floor,
+        "named and not started: it stands on the floor"
+    );
+    assert_eq!(
+        run_stands(|_, _, parent| unnamed(parent)),
+        floor,
+        "started and never named: placed, and its dispatch is refused"
+    );
+    assert_eq!(
+        run_stands(|_, run, _| slug(run, "refused").status = StepStatus::Completed),
+        Where::Unknown
+    );
+}
+
+/// The open list and the closed list are two reads, and a run that closes
+/// between them is in both.
+#[test]
+fn a_run_in_the_open_and_the_closed_list_is_closing() {
+    let (run, steps, ..) = original();
+    let mut closed = run.clone();
+    closed.status = JobStatus::Closed;
+    let (open, closed) = ((run, steps), (closed, Vec::new()));
+    assert!(half_written(&[&open, &closed], Some(true)));
+    assert!(!half_written(&[&open], Some(true)));
+    assert!(!half_written(&[&closed], None));
+}
+
 #[test]
 fn missing_historical_context_and_unwalked_versions_are_unknown() {
     let (m, map) = native_move();
@@ -257,4 +352,31 @@ async fn original_context_survives_storage_grouping_and_replay_without_blessing_
     );
     assert!(store.record(&[misbound]).await.is_err());
     assert_eq!(store.latest_seq().await.unwrap(), 3);
+}
+
+/// Only an OPEN car with its proof RECORDED is between the two writes,
+/// and the reading itself says so.
+#[test]
+fn the_reading_names_the_cars_whose_closing_is_half_written() {
+    use crate::moves::Where;
+    use boss_core::job::{JobStatus, Priority, Step, StepStatus, Subject};
+    let place = |status: JobStatus, proven: StepStatus| {
+        let new = |kind: &str| {
+            let on = time().date_naive();
+            let subject = Subject::new("custom", "s");
+            Job::new(kind, subject, "a car", "agent-test", Priority::Standard, on)
+        };
+        let mut car = new("ship-a-change");
+        car.status = status;
+        let mut step = Step::new(car.id, "task", "Proven in production", 0);
+        step.spec_slug = Some("proven".into());
+        step.status = proven;
+        let id = car.id.to_string();
+        snapshot(new("agent-run"), vec![], car, vec![step], &[]).place(&id)
+    };
+    let (open, closed) = (JobStatus::Open, JobStatus::Closed);
+    assert_eq!(place(open, StepStatus::Ready), Where::At("shed"));
+    assert_eq!(place(open, StepStatus::Completed), Where::Unknown);
+    assert_eq!(place(closed, StepStatus::Completed), Where::Off);
+    assert_eq!(place(open, StepStatus::Pending), Where::Off);
 }

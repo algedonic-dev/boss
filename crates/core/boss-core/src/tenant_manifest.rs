@@ -64,6 +64,81 @@ pub struct TenantGateway {
     /// manifest that says nothing asks for nothing.
     #[serde(default)]
     pub public_reads: Vec<String>,
+    /// `passkey_apps` — the Apple app ids that may ask for a passkey of
+    /// this instance's name, each `<prefix>.<bundle id>`. The gateway
+    /// publishes them, to anyone, as the `webcredentials` of
+    /// `/.well-known/apple-app-site-association`, which is where Apple
+    /// reads whether a site knows an app (backlog 3d42567d). Absent is
+    /// none, and then the file is not there: 404.
+    #[serde(default)]
+    pub passkey_apps: Vec<String>,
+}
+
+/// The declared app ids, each once and in the order written, or the
+/// first that is not one, named. The form is Apple's: "<Application
+/// Identifier Prefix>.<Bundle Identifier>" (Supporting associated
+/// domains, read 2026-12-30). A prefix is ten capitals or digits; a
+/// bundle id is letters, digits, dots and hyphens, so no wildcard
+/// passes.
+pub fn resolve_passkey_apps(declared: &[String]) -> Result<Vec<String>, String> {
+    let is_app_id = |id: &str| {
+        id.split_once('.').is_some_and(|(prefix, bundle)| {
+            prefix.len() == 10
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && bundle.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        })
+    };
+    let mut resolved: Vec<String> = Vec::new();
+    for id in declared {
+        if !is_app_id(id) {
+            return Err(format!(
+                "[gateway] passkey_apps names `{id}`, which is not an Apple app id: ten \
+                 capitals or digits, a dot, then the bundle id (ABCDE12345.com.example.app)"
+            ));
+        }
+        if !resolved.contains(id) {
+            resolved.push(id.clone());
+        }
+    }
+    Ok(resolved)
+}
+
+/// Paths a tenant may declare under `[gateway] public_reads`. A gateway
+/// test pins these to its route table, which also holds the mount details.
+pub const DECLARABLE_PUBLIC_READS: &[&str] = &[
+    "/api/workflows",
+    "/api/jobs/live",
+    "/api/events/public-tail",
+];
+
+/// Resolve the declaration in first-occurrence order, naming the first
+/// path the gateway cannot serve without a session.
+pub fn resolve_public_reads(declared: &[String]) -> Result<Vec<&'static str>, String> {
+    let mut resolved = Vec::new();
+    for path in declared {
+        let trimmed = path.trim();
+        let Some(declarable) = DECLARABLE_PUBLIC_READS
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == trimmed)
+        else {
+            let allowed = DECLARABLE_PUBLIC_READS.join(", ");
+            return Err(format!(
+                "[gateway] public_reads names `{path}`, which is not a read the gateway \
+                 can answer without a session; the declarable reads are: {allowed}. A \
+                 declaration chooses among these; it cannot open a new door or make a \
+                 write public."
+            ));
+        };
+        if !resolved.contains(&declarable) {
+            resolved.push(declarable);
+        }
+    }
+    Ok(resolved)
 }
 
 /// The whole file as the platform reads it. Every section is
@@ -81,7 +156,8 @@ pub struct TenantToml {
     /// category list, for one).
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
-    /// `[gateway]` — the sessionless read set, and nothing else yet.
+    /// `[gateway]` — what the front door answers without a session: the
+    /// declared reads, and the apps that may ask for a passkey.
     #[serde(default)]
     pub gateway: TenantGateway,
     /// Optional declaration data only. Existing manifests remain valid;
@@ -170,6 +246,44 @@ mod tests {
         assert!(none.gateway.public_reads.is_empty());
         let empty_section = TenantToml::parse("[gateway]\n").unwrap();
         assert!(empty_section.gateway.public_reads.is_empty());
+    }
+
+    /// The apps a tenant names are Apple app ids, each once; what is not
+    /// one is refused by name, and saying nothing names none (backlog
+    /// 3d42567d).
+    #[test]
+    fn passkey_apps_are_apple_app_ids_and_default_to_none() {
+        let t = TenantToml::parse(
+            "[gateway]\npasskey_apps = [\"ABCDE12345.test.a.app\", \"ABCDE12345.test.b-app\", \
+             \"ABCDE12345.test.a.app\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_passkey_apps(&t.gateway.passkey_apps).unwrap(),
+            ["ABCDE12345.test.a.app", "ABCDE12345.test.b-app"]
+        );
+        assert!(
+            TenantToml::parse("[gateway]\n")
+                .unwrap()
+                .gateway
+                .passkey_apps
+                .is_empty()
+        );
+        for bad in [
+            "",
+            "ABCDE12345",
+            "ABCDE12345.",
+            "ABCDE1234.test.app",
+            "abcde12345.test.app",
+            "ABCDE12345.*",
+            "ABCDE12345.test..app",
+            " ABCDE12345.test.app",
+            "ABCDE12345.test.app\"",
+        ] {
+            let why =
+                resolve_passkey_apps(&["ABCDE12345.test.app".into(), bad.into()]).expect_err(bad);
+            assert!(why.contains(&format!("`{bad}`")), "{why}");
+        }
     }
 
     /// The hosting edit level (a479faf7; design 01c3cc3f reader 3) is

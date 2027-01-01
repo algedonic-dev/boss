@@ -137,29 +137,58 @@ pub(crate) fn gateway_declaring(
 }
 
 /// A proxied route as the table registers it: the probe path to send,
-/// and whether the matcher takes every method (`any`) or GET alone.
+/// and the one method its matcher takes, or `None` for `any`.
 #[derive(Debug)]
 struct Proxied {
     path: String,
-    every_method: bool,
+    only: Option<Method>,
+}
+
+impl Proxied {
+    fn takes(&self, method: &Method) -> bool {
+        // axum answers HEAD on a GET route.
+        self.only
+            .as_ref()
+            .is_none_or(|only| only == method || (*only == Method::GET && *method == Method::HEAD))
+    }
 }
 
 /// Every proxied route in the table, read out of main.rs and the
 /// `public_reads` family table. `{*rest}` is probed with one segment.
 fn proxied_routes() -> Vec<Proxied> {
-    let lines: Vec<&str> = include_str!("main.rs").lines().collect();
-    let from_main = lines.windows(2).filter_map(|pair| {
-        let matcher = pair[0].trim();
-        let handler = pair[1].trim();
-        let path = matcher.strip_prefix('"')?.strip_suffix("\",")?;
-        let proxied = handler.contains("proxy::handle(") || handler.contains("proxy::handle_app(");
-        let every_method = handler.starts_with("axum::routing::any(");
-        let get_only = handler.starts_with("axum::routing::get(");
-        (path.starts_with('/') && proxied && (every_method || get_only)).then(|| Proxied {
-            path: path.to_string(),
-            every_method,
+    let table = include_str!("main.rs");
+    // The inline test modules below the table build routers of their own.
+    let (table, _) = table
+        .split_once("#[cfg(test)]\nmod tests {")
+        .expect("main.rs ends in its inline tests");
+    let proxied =
+        |line: &str| line.contains("proxy::handle(") || line.contains("proxy::handle_app(");
+    let lines: Vec<&str> = table.lines().map(str::trim).collect();
+    let from_main: Vec<Proxied> = lines
+        .windows(2)
+        .filter(|pair| proxied(pair[1]) && !pair[1].starts_with("//"))
+        .map(|pair| {
+            // A shape this cannot read is a route no write is tried on.
+            let read = || {
+                let path = pair[0].strip_prefix('"')?.strip_suffix("\",")?;
+                let matcher = pair[1].strip_prefix("axum::routing::")?;
+                let only = match matcher.split_once('(')?.0 {
+                    "any" => None,
+                    "get" => Some(Method::GET),
+                    "put" => Some(Method::PUT),
+                    "post" => Some(Method::POST),
+                    "patch" => Some(Method::PATCH),
+                    "delete" => Some(Method::DELETE),
+                    _ => return None,
+                };
+                path.starts_with('/').then(|| Proxied {
+                    path: path.to_string(),
+                    only,
+                })
+            };
+            read().unwrap_or_else(|| panic!("a proxied route the sweep cannot read: {pair:?}"))
         })
-    });
+        .collect();
     // Undeclared (the default this gateway is built with), each family
     // matcher is `any(proxy::handle)`; declared, its writes still chain
     // through `proxy::handle` — public_reads.rs `mount`.
@@ -168,9 +197,10 @@ fn proxied_routes() -> Vec<Proxied> {
         .flat_map(|read| read.matchers.iter())
         .map(|m| Proxied {
             path: m.to_string(),
-            every_method: true,
+            only: None,
         });
     from_main
+        .into_iter()
         .chain(from_public_reads)
         .map(|p| Proxied {
             path: p.path.replace("{*rest}", "probe"),
@@ -249,13 +279,13 @@ pub(crate) fn hits_of(hits: &Hits) -> Vec<String> {
 /// THE DEFECT. A guest-minted session — the basic `visitor` AND the
 /// system-audit `audit-readonly`, each minted by the guest door in its
 /// own mode — sends POST, PUT, PATCH and DELETE to every proxied route:
-/// each `any` route answers the named 403, each GET-only route its 405,
+/// a method the route takes answers the named 403, any other its 405,
 /// and the upstream records NOTHING.
 #[tokio::test]
 async fn a_guest_session_cannot_write_to_any_upstream() {
     let routes = proxied_routes();
     assert!(
-        routes.iter().filter(|r| r.every_method).count() >= 55,
+        routes.iter().filter(|r| r.only.is_none()).count() >= 55,
         "the scan found only {} proxied routes — main.rs's route shape moved or the \
          scan broke: {routes:?}",
         routes.len()
@@ -270,7 +300,7 @@ async fn a_guest_session_cannot_write_to_any_upstream() {
             for method in WRITES {
                 let (status, body) =
                     send(app.clone(), method.clone(), &route.path, Some(&guest)).await;
-                let refused = if route.every_method {
+                let refused = if route.takes(&method) {
                     status == StatusCode::FORBIDDEN && body.contains(proxy::READ_ONLY_REFUSAL)
                 } else {
                     status == StatusCode::METHOD_NOT_ALLOWED
@@ -310,6 +340,9 @@ async fn a_guest_session_still_reads_every_upstream() {
         let guest = guest_cookie(app.clone(), mode).await;
         for route in &routes {
             for method in [Method::GET, Method::HEAD] {
+                if !route.takes(&method) {
+                    continue;
+                }
                 let (status, _) =
                     send(app.clone(), method.clone(), &route.path, Some(&guest)).await;
                 assert_eq!(
@@ -323,7 +356,7 @@ async fn a_guest_session_still_reads_every_upstream() {
         let seen = hits_of(&hits);
         assert_eq!(
             seen.len(),
-            routes.len() * 2,
+            routes.iter().filter(|r| r.takes(&Method::GET)).count() * 2,
             "one forward per {mode:?} read: {seen:?}"
         );
         assert!(
@@ -375,12 +408,11 @@ async fn a_platform_admin_session_still_writes_through() {
         Some(boss_core::roles::PLATFORM_ADMIN_ROLE),
         Some("emp-admin"),
     );
-    let routes: Vec<Proxied> = proxied_routes()
-        .into_iter()
-        .filter(|r| r.every_method)
-        .collect();
+    let routes = proxied_routes();
+    let mut sent = 0;
     for route in &routes {
-        for method in WRITES {
+        for method in WRITES.into_iter().filter(|method| route.takes(method)) {
+            sent += 1;
             let (status, body) = send(app.clone(), method.clone(), &route.path, Some(&admin)).await;
             assert_eq!(
                 (status, body.as_str()),
@@ -391,7 +423,13 @@ async fn a_platform_admin_session_still_writes_through() {
         }
     }
     let seen = hits_of(&hits);
-    assert_eq!(seen.len(), routes.len() * WRITES.len(), "{seen:?}");
+    assert_eq!(seen.len(), sent, "{seen:?}");
+    assert!(
+        seen.iter().any(|h| h.starts_with("PUT ")
+            && h.contains("/api/agents/")
+            && h.ends_with("/stations")),
+        "the one route that takes PUT alone is swept too: {seen:?}"
+    );
     for method in WRITES {
         assert!(
             seen.iter().any(|h| h.starts_with(&format!("{method} "))),

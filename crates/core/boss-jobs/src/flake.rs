@@ -222,12 +222,17 @@ pub enum Prior {
 /// (CLAUDE.md §Doors: a wrong target answers instead of erroring), and a
 /// re-gate stamped against another branch's red would count a flake
 /// that never happened.
+///
+/// A MEASUREMENT IS NOT A PRIOR (review a364d8bb F1): it was no gate of the
+/// change, so its red is nothing a re-gate answers, and its green does not
+/// stand between a red and the re-gate.
 pub fn prior(runs: &[Value], branch: &str, sha: &str) -> Option<Prior> {
     let newest = runs
         .iter()
         .filter(|r| r.get("status").and_then(Value::as_str) == Some("closed"))
         .filter(|r| md_str(r, "branch") == Some(branch))
         .filter(|r| md_str(r, "sha") == Some(sha))
+        .filter(|r| !crate::stranded::is_measurement(&r["metadata"]))
         .fold(None::<(&Value, String)>, |best, r| {
             let key = opened_key(r);
             match best {
@@ -356,10 +361,16 @@ pub fn green_note(gate_run_metadata: &Value) -> Option<String> {
 /// THE COUNT: how many times each check went red then green at one
 /// head, over gate-runs carrying [`FLAKE_OF`]. A flake whose prior
 /// named no check counts under [`NO_CHECK_NAMED`], so a lost run or a
-/// refusal is a number too rather than a row that vanishes.
+/// refusal is a number too rather than a row that vanishes. A measurement
+/// is left out: the change's own green answers the same red, and one red
+/// is one flake.
 pub fn tally(gate_runs: &[Value]) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
-    for md in gate_runs.iter().filter_map(|r| r.get("metadata")) {
+    for md in gate_runs
+        .iter()
+        .filter_map(|r| r.get("metadata"))
+        .filter(|md| !crate::stranded::is_measurement(md))
+    {
         if md
             .get(FLAKE_OF)
             .and_then(Value::as_str)
@@ -467,6 +478,53 @@ mod tests {
             line.contains("a green here records it as a flake"),
             "{line}"
         );
+    }
+
+    /// A measurement is no gate of the change (review a364d8bb F1): its red
+    /// is nothing to re-gate, its green hides no red before it, and what it
+    /// stamped is not counted beside the change's own flake.
+    #[test]
+    fn a_measurement_is_no_prior_and_no_flake() {
+        const HEAD: &str = "27c40331b9d6af5eced6c2d1a024cb4665d63b08";
+        let at = |id: &str, hour: &str, verdict: &str, receipt: Option<&str>| {
+            let opened = format!("2026-09-18T{hour}:00:00Z");
+            run(id, "closed", "fix/x", HEAD, &opened, Some(verdict), receipt)
+        };
+        let measured = |hour: &str, verdict: &str| {
+            let mut row = at("mmmm9999", hour, verdict, Some(RED));
+            row["metadata"] = crate::stranded::tests::resident_green(json!({
+                "branch": "fix/x",
+                "measurement_only": crate::stranded::measurement_declaration("Time it").unwrap(),
+            }));
+            row["metadata"]["opened_at"] = json!(format!("2026-09-18T{hour}:00:00Z"));
+            row
+        };
+        for reading in ["failed", "lost"] {
+            assert!(prior(&[measured("10", reading)], "fix/x", HEAD).is_none());
+        }
+        let red = at("aaaa1111", "10", "failed", Some(RED));
+        for rows in [
+            [red.clone(), measured("12", "green")],
+            [measured("12", "green"), red],
+        ] {
+            let Some(Prior::Red(found)) = prior(&rows, "fix/x", HEAD) else {
+                panic!("the change's red stands behind the measurement")
+            };
+            assert_eq!(found.id, "aaaa1111");
+        }
+
+        let stamp = json!({ FLAKE_OF: "aaaa1111", FLAKY_CHECKS: ["test"] });
+        let stamped = |mut row: Value| {
+            for (k, v) in stamp.as_object().unwrap() {
+                row["metadata"][k] = v.clone();
+            }
+            row
+        };
+        let rows = [
+            stamped(at("cccc3333", "13", "green", None)),
+            stamped(measured("12", "green")),
+        ];
+        assert_eq!(tally(&rows), BTreeMap::from([("test".to_string(), 1)]));
     }
 
     /// A different sha is the author's fix, not a re-gate; a different

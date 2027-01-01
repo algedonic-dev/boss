@@ -327,10 +327,30 @@ pub const RELEASER_CORRECTION: &str = "releaser_correction";
 /// Only an explicit authorized release clears it. Any present shape is a
 /// brake; the supported writer records `true` and the merge door deletes null.
 pub const OPERATOR_STOP: &str = "operator_stop";
+/// Last audited lift of the separate Release's car-level stop. The
+/// immutable event records earlier lifts, so this projection stays bounded.
+pub const OPERATOR_STOP_LIFTED: &str = "operator_stop_lifted";
+pub const CAR_OPERATOR_STOP_KEYS: [&str; 2] = [OPERATOR_STOP, OPERATOR_STOP_LIFTED];
 
 /// Recognize the brake independently of its prose; an unread shape is not release permission.
 pub fn has_operator_stop(review_md: &Value) -> bool {
     review_md.get(OPERATOR_STOP).is_some()
+}
+
+/// The stop on the car itself, said once for the boarding check and the
+/// dock: who placed it and why, as the stop door records them. A shape that
+/// says neither is a stop all the same.
+pub fn car_stop(car_md: &Value) -> Option<String> {
+    let stop = car_md.get(OPERATOR_STOP)?;
+    let said = |value: &Value| {
+        let words = value.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(words.to_owned())
+    };
+    let by = said(&stop["by"]).map_or(String::new(), |by| format!(" ({by})"));
+    let why = said(stop)
+        .or_else(|| said(&stop["reason"]))
+        .map_or(String::new(), |why| format!(": {why}"));
+    Some(format!("car is stopped by an operator{by}{why}"))
 }
 
 /// The review-step key the release rule records why it LEFT a held car
@@ -669,7 +689,7 @@ pub fn step_id_for(car: &Value, slug: &str, title: &str) -> Option<String> {
 /// is frozen — the step API refuses a metadata write to one and its 409
 /// names the job-metadata door instead — so every writer below skips it
 /// rather than discovering that at the wire.
-pub(crate) fn already_done(step: &Value) -> bool {
+pub fn already_done(step: &Value) -> bool {
     matches!(
         step.get("status").and_then(Value::as_str),
         Some("completed" | "skipped")
@@ -1152,20 +1172,66 @@ pub fn green_gate_writes(
             after.insert(k.to_string(), json!(v));
         }
     }
+    judged_pair(car_id, gate, body, expect.clone(), after)
+}
+
+/// A completion's evidence merge judged on `expect`, then its status PUT
+/// judged on `after`, the state the merge made.
+fn judged_pair(
+    car_id: &str,
+    step: &StepWrite,
+    body: Value,
+    expect: serde_json::Map<String, Value>,
+    after: serde_json::Map<String, Value>,
+) -> [JudgedWrite; 2] {
     [
         JudgedWrite {
             method: "PATCH",
-            path: gate.merge_path(car_id),
+            path: step.merge_path(car_id),
             body,
-            expect: expect.clone(),
+            expect,
         },
         JudgedWrite {
             method: "PUT",
-            path: gate.status_path(car_id),
-            body: gate.status_body.clone(),
+            path: step.status_path(car_id),
+            body: step.status_body.clone(),
             expect: after,
         },
     ]
+}
+
+/// PURE: the two judged writes that finish a car's own `gate` step with a
+/// green earned at the Testing station (backlog 4d416279), from
+/// [`finish_writes`]' gate entry.
+///
+/// Whose green it is was judged on the frame, where the launch stamped it
+/// ([`crate::testing_frame::next_answer`]), so a gate-run the car's own step
+/// still names, from before the car went to the station, is overtaken and not
+/// asked. The step then names the run and the head its receipt vouches for.
+/// It is judged as it was read, so a launch on the step itself since then
+/// keeps it.
+pub fn station_green_writes(
+    car: &Value,
+    gate: &StepWrite,
+    gate_run: &str,
+    head: &str,
+) -> [JudgedWrite; 2] {
+    let held = find_step(car, GATE_SLUG, GATE).and_then(|s| s.get("metadata"));
+    let as_read = |key: &str| {
+        let value = held.and_then(|m| m.get(key)).cloned();
+        (key.to_string(), value.unwrap_or(Value::Null))
+    };
+    let expect = serde_json::Map::from_iter([as_read(GATE_RUN), as_read("gated_head")]);
+    let after = serde_json::Map::from_iter([
+        (GATE_RUN.to_string(), json!(gate_run)),
+        ("gated_head".to_string(), json!(head)),
+    ]);
+    let mut body = gate.metadata.clone();
+    if let Some(m) = body.as_object_mut() {
+        m.extend(after.clone());
+    }
+    let car_id = car.get("id").and_then(Value::as_str).unwrap_or_default();
+    judged_pair(car_id, gate, body, expect, after)
 }
 
 /// The holder an OPEN gate step names: its [`GATE_RUN`], when the step
@@ -2697,6 +2763,15 @@ pub fn build_packet(car: &Value) -> Option<&str> {
 /// arrival completion rule ignores it and leaves the item open.
 pub const PARTIAL_ITEM: &str = "partial_item";
 
+/// Whether the item a car is one piece of WAITS for that car: `true` when
+/// its builder said nothing more can be built on the item until the car
+/// lands. Absent means there is more to build now, which is what a
+/// partial car says by default. The station pull reads it and passes the
+/// item over until the car lands, is sent back or leaves the open cars
+/// (backlog 88ae3d3c: in one day 90 of 188 builder runs were offered work
+/// with nothing to build).
+pub const ITEM_WAITS: &str = "item_waits";
+
 /// EVERY OTHER ITEM A CAR ANSWERS, AND AUTHORISES THE CLOSE OF.
 ///
 /// A `job_id_list` edge beside [`BACKLOG_ITEM`], followed on merge by
@@ -2710,7 +2785,12 @@ pub const ALSO_ANSWERS: &str = "also_answers";
 
 /// Additional closing item edges declared on this car.
 pub fn additional_answers(car: &Value) -> impl Iterator<Item = &str> {
-    car["metadata"][ALSO_ANSWERS]
+    answered_beside(&car["metadata"])
+}
+
+/// [`additional_answers`], of a reader that holds the car's metadata.
+pub(crate) fn answered_beside(metadata: &Value) -> impl Iterator<Item = &str> {
+    metadata[ALSO_ANSWERS]
         .as_array()
         .into_iter()
         .flatten()
@@ -2814,6 +2894,20 @@ pub const PARK_EXPECT: &str = "park_expect";
 pub const PARK_PROOF_EVENT: &str = "park_proof_event";
 pub const PARK_NO_ITEM: &str = "park_no_item";
 pub const PARK_PARTIAL_ITEM: &str = "park_partial_item";
+/// `boss gate --park-item-waits`, `true` beside [`PARK_PARTIAL_ITEM`]:
+/// carried onto the car as [`ITEM_WAITS`] by [`item_waits`].
+pub const PARK_ITEM_WAITS: &str = "park_item_waits";
+
+/// The [`ITEM_WAITS`] answer a gate stamped, for the car. `true` is
+/// carried; anything else is omitted, never written as `false`, so the key
+/// is on a car only when its builder said so.
+pub fn item_waits(stamped: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    if stamped == Some(&Value::Bool(true)) {
+        m.insert(ITEM_WAITS.to_string(), Value::Bool(true));
+    }
+    m
+}
 /// `boss gate --park-waits-on` (backlog e9b164a1 piece 3): the car's
 /// declared wait as the builder states it at park — an object carrying
 /// only the [`WAITS_ON`] fields given. The auto-park handler MERGES it

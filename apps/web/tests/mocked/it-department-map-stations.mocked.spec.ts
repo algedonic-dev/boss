@@ -18,6 +18,7 @@ import { nextFrame, openedRequests, recordPageRequests } from './_helpers';
 import { RETIRED_ROUTES } from './_routes';
 import { EMPLOYEE_DETAIL, YARD_REGIONS, YARD_STATUS, installSmokeMocks, signInWithPolicy } from './_smokeMocks';
 import { notFoundBack } from '../../src/router';
+import { onwardOf } from '../../src/it/yard/panel';
 import { HELD_CARS_HREF, needHref } from '../../src/it/yard/human-needs';
 
 const json = (r: Route, b: unknown, status = 200): Promise<void> =>
@@ -148,7 +149,7 @@ test.describe('the retired pages', () => {
     });
   }
 
-  test('Operations keeps its desk work and the design station its reviews — as sidebar rows, no tab strip', async ({ page }) => {
+  test('Operations keeps its desk work and the Architecture station its reviews — as sidebar rows, no tab strip', async ({ page }) => {
     // The IT tab strip drew these as tabs until backlog 92bfcb04; each
     // is a row of the station that hosts it now.
     await mocks(page);
@@ -156,8 +157,8 @@ test.describe('the retired pages', () => {
     await signInWithPolicy(page);
     await page.goto('/operations/perf');
     await expect(page.locator('.shell-sidebar a.shell-nav-item')).toHaveText(['Audit Log', 'Performance']);
-    await page.goto('/engineering/design');
-    await expect(page.locator('.shell-sidebar a.shell-nav-item')).toHaveText(['Design']);
+    await page.goto('/engineering/architecture');
+    await expect(page.locator('.shell-sidebar a.shell-nav-item')).toHaveText(['Architecture']);
   });
 });
 
@@ -292,6 +293,35 @@ test.describe('the boards that hold the release and cancel controls', () => {
     await expect(status.locator('.ys-section')).toHaveText(['STRANDED GREENS', 'HELD GREENS']);
     await expect(status).toContainText('fix/green-with-no-car');
     await expect(status).toContainText('waiting on the migration');
+  });
+
+  // Design ad3989ff (feedback 2b713c5d): a row nobody can open leaves the
+  // reader searching for its packet, where the doors are.
+  test('every packet a station panel lists links to its page', async ({ page }) => {
+    await mocks(page);
+    const status = {
+      ...STATUS,
+      release_phase: [{ id: 'car-7', title: 'Release me', branch: 'fix/release-me', reasons: ['waits'] }],
+      stranded: [
+        { branch: 'fix/green-with-no-car', packet_id: 'gate-1', sha: 'abcdef0123456789', since: '2026-09-18' },
+        { branch: 'fix/unnamed-green', since: '2026-09-18' },
+      ],
+      held: [{ ...STATUS.held[0], packet_id: 'gate-2', sha: '0123456789abcdef' }],
+    };
+    await page.route(YARD_STATUS, (r) => json(r, status));
+    const lanes = { track: ['train-1', 'train-0'], dock: ['car-1111', 'car-7', 'car-9'], garage: ['gate-1', 'gate-2'] };
+    for (const [station, ids] of Object.entries(lanes)) {
+      await page.goto(`/alarms?at=${station}`);
+      const links = board(page, 'yard-status').locator('a.ys-packet');
+      await expect(links).toHaveCount(ids.length);
+      const hrefs = await links.evaluateAll((all) => all.map((a) => a.getAttribute('href')));
+      expect(hrefs).toEqual(ids.map((id) => `/ux/jobs/${id}`));
+    }
+    // The garage's greens carry their short head, and a green whose packet
+    // the server did not name says so.
+    const garage = board(page, 'yard-status');
+    await expect(garage).toContainText('abcdef01');
+    await expect(garage.locator('.ys-stranded li').nth(1)).toContainText('fix/unnamed-green (no packet named)');
   });
 
   test('a held-car deep link focuses the exact row when the yard read arrives', async ({ page }) => {
@@ -521,12 +551,37 @@ test.describe('the boards that hold the release and cancel controls', () => {
     }
   });
 
-  for (const station of ['gates', 'shed', 'arrivals', 'receiving', 'marshalling', 'shop-floor', 'sensors']) {
-    test(`${station}'s boards went with the map, and its panel says so`, async ({ page }) => {
+  for (const station of ['gates', 'shed', 'arrivals', 'receiving', 'marshalling', 'shop-floor', 'publish', 'sensors']) {
+    test(`${station} has no board here, and its panel leads on or says why not`, async ({ page }) => {
       await mocks(page);
       await page.goto(`/alarms?at=${station}`);
       await expect(page.locator(`${PANEL} [data-station-board]`)).toHaveCount(0);
       await expect(page.locator(`${PANEL} [data-no-boards]`)).toBeVisible();
+      const on = onwardOf(station);
+      const link = page.locator(`${PANEL} [data-onward]`);
+      if (on.kind === 'none') {
+        await expect(link).toHaveCount(0);
+        await expect(page.locator(`${PANEL} [data-no-way-on]`)).toHaveText(on.why);
+        return;
+      }
+      await expect(link).toHaveText(on.label);
+      await link.click();
+      await expect(page.locator(PANEL)).toHaveCount(0);
+      await expect(page.getByRole('heading', { level: 1 })).not.toHaveText('No page at this address');
     });
   }
+
+  test('an alarm for a region this page does not know is text with its reason, never a link back to the board', async ({ page }) => {
+    await mocks(page);
+    await page.route(YARD_REGIONS, (r) => json(r, {
+      ...REGIONS,
+      regions: [...REGIONS.regions, { name: 'siding', count: 1, state: 'troubled', why: 'a wagon stands here', trend: trend('x', 'hours') }],
+    }));
+    await page.goto('/alarms');
+    const alarm = page.locator('[data-alarm="siding"]');
+    await expect(alarm).toContainText('a wagon stands here');
+    await expect(alarm.locator('[data-no-way-on]')).toBeVisible();
+    await expect(page.locator('a[data-alarm="siding"]')).toHaveCount(0);
+    await expect(page.locator('a[data-alarm="sensors"]')).toHaveCount(1);
+  });
 });

@@ -14,13 +14,17 @@
 
 use boss_core::actor::ActorId;
 use boss_core::job::{JobId, StepId};
-use boss_core::publisher::EventStamp;
+use boss_core::publisher::{DomainPublisher, EventStamp};
 use boss_dispatcher::rules::expr::{NoHelpers, Value};
+use boss_dispatcher::rules::handler::{Handler, InvocationContext};
+use boss_dispatcher::rules::jobs_spawn::JobsSpawn;
 use boss_dispatcher::rules::registry::match_event;
 use boss_jobs::alarm_items::ALARM_LANES;
 use boss_jobs::events::{STATION_FRAME_POPPED, STATION_FRAME_PUSHED};
 use boss_jobs::station_frames::{FrameParentRoute, FramePopped};
 use boss_jobs::station_routes::ReturnRoute;
+use boss_jobs::{InMemoryJobs, JobFilter, JobsRepository};
+use std::sync::Arc;
 use uuid::Uuid;
 
 mod common;
@@ -70,7 +74,7 @@ fn spawns(topic: &str, payload: &serde_json::Value) -> Vec<Vec<(String, Value)>>
 }
 
 #[test]
-fn an_unrouted_return_files_one_urgent_alarm_naming_the_outcome_and_its_parent() {
+fn an_unrouted_return_files_one_critical_alarm_naming_the_outcome_and_its_parent() {
     let (topic, payload) = pop(Some(ReturnRoute::Unrouted));
     assert_eq!(topic, STATION_FRAME_POPPED);
     let fired = spawns(&topic, &payload);
@@ -86,12 +90,12 @@ fn an_unrouted_return_files_one_urgent_alarm_naming_the_outcome_and_its_parent()
     let step = StepId::from_uuid(Uuid::from_u128(2)).to_string();
     for (name, expected) in [
         ("kind", "backlog-item"),
-        ("priority", "urgent"),
+        ("priority", "critical"),
         ("subject_kind", "custom"),
         ("subject", job.as_str()),
         ("metadata.job_id", job.as_str()),
         ("metadata.step_id", step.as_str()),
-        ("metadata.outcome", "refused"),
+        ("metadata.returned_outcome", "refused"),
         ("metadata.parent_station", PARENT),
         ("metadata.frame_id", &FRAME.to_string()),
         ("metadata.publication", &PUBLICATION.to_string()),
@@ -109,6 +113,84 @@ fn an_unrouted_return_files_one_urgent_alarm_naming_the_outcome_and_its_parent()
         panic!("the lane is a string");
     };
     assert!(ALARM_LANES.iter().any(|alarm| alarm.label() == lane));
+}
+
+/// The rule names its band, and the jobs API stores the band's number
+/// (backlog 9ca42fe5, design 67f17da0 D4). A pop delivered twice is one
+/// item.
+///
+/// THE WHOLE ITEM IS SENT, metadata and all, through the real create door.
+/// Until version 3 the rule named the outcome `outcome`, and that door
+/// refuses a packet admitted with one (570e72bd), so the alarm could never
+/// file (backlog 6c394e59).
+#[tokio::test]
+async fn the_whole_alarm_is_admitted_at_the_number_urgent_was() {
+    let jobs = Arc::new(InMemoryJobs::new());
+    let bus = boss_testing::RecordingEventBus::new();
+    let app = boss_jobs::http::router(boss_jobs::http::JobsApiState::minimal(
+        jobs.clone(),
+        bus.clone(),
+        DomainPublisher::new(bus, "jobs"),
+        Arc::new(
+            boss_policy_client::FakePolicyClient::builder()
+                .allow(
+                    "platform-admin",
+                    boss_policy_client::Action::Create,
+                    boss_policy_client::Resource::job(),
+                    boss_policy_client::Scope::All,
+                )
+                .build(),
+        ),
+        Arc::new(boss_clock_client::WallClockClient),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (topic, payload) = pop(Some(ReturnRoute::Unrouted));
+    let filed = spawns(&topic, &payload).remove(0);
+    let spawn = JobsSpawn::new(base);
+    let ctx = InvocationContext {
+        event_timestamp: None,
+        rule_name: RULE.into(),
+        triggering_event_id: "the-pop".into(),
+        triggering_topic: topic,
+        event_payload: payload,
+    };
+    for args in [&filed, &filed] {
+        spawn.invoke(args, &ctx).await.expect("the door takes it");
+    }
+    let (items, total) = jobs.list_jobs(&JobFilter::default(), 10, 0).await.unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(items[0].priority.number(), 800);
+    assert_eq!(items[0].metadata["returned_outcome"], "refused");
+}
+
+/// The create door refuses every packet admitted with an `outcome`, so a
+/// rule that spawns one files nothing, and says so only in a dead letter.
+#[test]
+fn no_rule_opens_a_packet_with_an_outcome() {
+    let rules = boss_testing::repo_root().join("infra/dispatcher/rules");
+    let (mut read, mut wrong) = (0, Vec::new());
+    for file in std::fs::read_dir(&rules).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|x| x != "toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        read += usize::from(text.contains("\"metadata."));
+        wrong.extend(
+            text.lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter(|line| line.contains("\"metadata.outcome\""))
+                .map(|_| path.display().to_string()),
+        );
+    }
+    assert!(
+        read > 10,
+        "only {read} rules with packet metadata were read"
+    );
+    assert!(wrong.is_empty(), "name it another key: {wrong:?}");
 }
 
 /// The returns that are NOT the stranded case: a route to a sibling, a

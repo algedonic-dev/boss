@@ -12,14 +12,97 @@
 //! review deferred agent-written code precisely because *that* needs
 //! infrastructure for running user code safely; this does not.
 
-use boss_expr::{Context, Expr, NoHelpers, Value};
+use boss_expr::{BinaryOp, Context, Expr, NoHelpers, Value};
 
 use crate::error::ViewsError;
+use crate::pushdown::flip;
+use crate::types::ViewSource;
+
+/// Refuse a filter its author should fix now, before it is saved: one
+/// that does not parse, or one comparing a Job's priority with text that
+/// names no priority, which would match nothing and look like an empty
+/// queue. A View saved before this rule still opens.
+pub fn check(filter: &str, source: ViewSource) -> Result<(), ViewsError> {
+    fn unnamed(expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::BinaryOp(BinaryOp::And | BinaryOp::Or, l, r) => unnamed(l).or_else(|| unnamed(r)),
+            Expr::BinaryOp(op, l, r) => priority_text(*op, l, r)
+                .map(|(_, text)| text)
+                .filter(|text| boss_core::priority::numbers_named(text).is_none()),
+            Expr::UnaryOp(_, inner) => unnamed(inner),
+            _ => None,
+        }
+    }
+    let compiled = compile(filter)?;
+    match compiled.as_ref().and_then(unnamed) {
+        Some(text) if source == ViewSource::Jobs => Err(ViewsError::InvalidFilter(format!(
+            "`{text}` names no priority: compare it with a number from 0 to {} or a band's name",
+            boss_core::priority::MAX
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// [`compile`], as `source` is asked it. A Job's priority is a number, so
+/// text compared with it becomes the numbers it names (backlog 9ca42fe5,
+/// design 67f17da0 D7): `priority = "high"` is the High band, and a View
+/// saved with an old word finds the packets that word was stored for.
+pub fn compile_for(filter: &str, source: ViewSource) -> Result<Option<Expr>, ViewsError> {
+    let compiled = compile(filter)?;
+    Ok(match source {
+        ViewSource::Jobs => compiled.map(priority_as_numbers),
+        ViewSource::Subjects | ViewSource::Steps | ViewSource::Events => compiled,
+    })
+}
+
+/// `priority <op> "<text>"` in either order, read from priority's side.
+fn priority_text<'a>(op: BinaryOp, l: &'a Expr, r: &'a Expr) -> Option<(BinaryOp, &'a str)> {
+    let is_priority = |path: &[String]| matches!(path, [name] if name == "priority");
+    match (l, r) {
+        (Expr::Identifier(p), Expr::Literal(Value::String(s))) if is_priority(p) => Some((op, s)),
+        (Expr::Literal(Value::String(s)), Expr::Identifier(p)) if is_priority(p) => {
+            Some((flip(op), s))
+        }
+        _ => None,
+    }
+}
+
+fn priority_as_numbers(expr: Expr) -> Expr {
+    let to = |op, n: u16| {
+        Expr::BinaryOp(
+            op,
+            Box::new(Expr::Identifier(vec!["priority".into()])),
+            Box::new(Expr::Literal(Value::Int(n.into()))),
+        )
+    };
+    let both = |op, l, r| Expr::BinaryOp(op, Box::new(l), Box::new(r));
+    match expr {
+        Expr::BinaryOp(op @ (BinaryOp::And | BinaryOp::Or), l, r) => {
+            both(op, priority_as_numbers(*l), priority_as_numbers(*r))
+        }
+        Expr::UnaryOp(op, inner) => Expr::UnaryOp(op, Box::new(priority_as_numbers(*inner))),
+        Expr::BinaryOp(op, l, r) => {
+            let named = priority_text(op, &l, &r)
+                .and_then(|(op, s)| Some((op, boss_core::priority::numbers_named(s)?)));
+            match named {
+                Some((BinaryOp::Eq, (low, high))) => both(
+                    BinaryOp::And,
+                    to(BinaryOp::Gte, low),
+                    to(BinaryOp::Lte, high),
+                ),
+                Some((BinaryOp::Neq, (low, high))) => {
+                    both(BinaryOp::Or, to(BinaryOp::Lt, low), to(BinaryOp::Gt, high))
+                }
+                Some((op @ (BinaryOp::Gte | BinaryOp::Lt), (low, _))) => to(op, low),
+                Some((op @ (BinaryOp::Gt | BinaryOp::Lte), (_, high))) => to(op, high),
+                _ => Expr::BinaryOp(op, l, r),
+            }
+        }
+        other => other,
+    }
+}
 
 /// Parse a filter, rejecting anything malformed.
-///
-/// Called on save so a bad expression fails for its author, at the
-/// moment they wrote it — not later, for whoever opens the View.
 pub fn compile(filter: &str) -> Result<Option<Expr>, ViewsError> {
     let trimmed = filter.trim();
     if trimmed.is_empty() {
@@ -79,6 +162,59 @@ mod tests {
             .unwrap();
         assert!(matches(&e, &json!({"status": "open", "priority": "high"})));
         assert!(!matches(&e, &json!({"status": "open", "priority": "low"})));
+    }
+
+    /// Text compared with a Job's priority is the numbers it names, on
+    /// either side and under every operator; the other sources' `priority`
+    /// is theirs.
+    #[test]
+    fn a_text_priority_is_read_as_the_numbers_it_names() {
+        for (filter, holds, not) in [
+            (
+                "priority = \"high\"",
+                vec![400, 500, 699],
+                vec![200, 399, 700],
+            ),
+            ("priority != \"high\"", vec![0, 399, 700], vec![400, 699]),
+            ("priority = \"urgent\"", vec![800, 899], vec![700, 900]),
+            ("priority = \"emergency\"", vec![900, 1000], vec![899]),
+            ("priority >= \"high\"", vec![400, 1000], vec![399]),
+            ("priority > \"high\"", vec![700], vec![699]),
+            ("\"high\" > priority", vec![399], vec![400]),
+            ("priority <= \"high\"", vec![0, 699], vec![700]),
+            ("NOT (priority = \"high\")", vec![700], vec![500]),
+            (
+                "priority = 500 OR priority = \"critical\"",
+                vec![500, 700],
+                vec![501],
+            ),
+        ] {
+            let e = compile_for(filter, ViewSource::Jobs).unwrap().unwrap();
+            for n in holds {
+                assert!(matches(&e, &json!({"priority": n})), "{filter}: {n}");
+            }
+            for n in not {
+                assert!(!matches(&e, &json!({"priority": n})), "{filter}: {n}");
+            }
+        }
+        let theirs = "priority = \"high\"";
+        assert_eq!(
+            compile_for(theirs, ViewSource::Events).unwrap(),
+            compile(theirs).unwrap()
+        );
+    }
+
+    #[test]
+    fn text_that_names_no_priority_is_refused_on_save_and_still_opens() {
+        let bad = "status = \"open\" AND NOT (priority = \"someday\")";
+        let err = check(bad, ViewSource::Jobs).unwrap_err().to_string();
+        assert!(err.contains("`someday` names no priority"), "{err}");
+        assert!(compile_for(bad, ViewSource::Jobs).is_ok());
+        assert!(check(bad, ViewSource::Events).is_ok());
+        for good in ["priority = \"high\"", "priority >= 700", "kind = \"x\"", ""] {
+            check(good, ViewSource::Jobs).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        assert!(check("status =", ViewSource::Events).is_err());
     }
 
     #[test]

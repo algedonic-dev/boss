@@ -7,11 +7,9 @@
 //! The Postgres jobs adapter ignored `JobFilter::priority` while the
 //! in-memory adapter honoured it (backlog 74569e94), so a listing
 //! filtered by priority answered every packet — and every test of the
-//! filter ran against the in-memory adapter, which was right. Three
-//! earlier files already ran one generic body against both adapters
-//! (`the_adapters_agree_on_*_pg.rs` in boss-jobs), each wiring its own
-//! pair of `#[tokio::test]`s by hand. This macro is that wiring, written
-//! once, so a port's suite is its cases and nothing else.
+//! filter ran against the in-memory adapter, which was right. This
+//! macro is the wiring that runs one body against both, written once, so
+//! a port's suite is its cases and nothing else.
 //!
 //! # Shape
 //!

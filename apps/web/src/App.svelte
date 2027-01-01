@@ -286,9 +286,9 @@
   <PerspectiveTabs active={perspective} searchAppKinds={appKinds}>{#snippet nav()}<StationTrail {trail} home={viewing.kind === 'home'} simulator={moduleEnabled('sim')} />{/snippet}</PerspectiveTabs>
 <AppShell {activeSection} {viewing}>
   {#if requiredModule && manifest.value.kind === 'loading'}
-    <p role="status">Loading tenant manifest…</p>
+    <div class="theme-exec" role="status">Loading tenant manifest…</div>
   {:else if requiredModule && manifest.value.kind === 'error'}
-    <section aria-label="Tenant manifest unavailable">
+    <section class="theme-exec" aria-label="Tenant manifest unavailable">
       <p role="alert">Couldn't load tenant manifest. Module availability is unknown.</p>
       <button onclick={() => loadManifest()}>Retry tenant manifest</button>
     </section>
@@ -298,7 +298,7 @@
       <!-- A path only the station tree can place, asked before its read
            answered (backlog 0bc2eb68). Never a guessed page: it re-parses
            when the tree lands. -->
-      <p role="status" data-resolving>Finding the station that hosts <code>{route.path}</code>…</p>
+      <div class="theme-exec" role="status" data-resolving>Finding the station that hosts <code>{route.path}</code>…</div>
   {:else if route.kind === 'home'}
       <LandingPage />
     {:else if route.kind === 'notFound'}
@@ -373,9 +373,6 @@
     {:else if route.kind === 'systemDesign'}
       <DesignReviewPage />
     {:else if route.kind === 'systemYard'}
-      {#if flights.on === null}
-        <p role="status" data-flights-unread data-retrying={flights.retrying}>Flights unread, retrying</p>
-      {/if}
       <!-- What stays of the Department Map after step 1 of design
            01fa5bdf: the alarms board, and the board holding the release
            and cancel controls under a selection, until the station page

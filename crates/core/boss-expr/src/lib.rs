@@ -2,7 +2,7 @@
 //!
 //! Operators:
 //!   AND OR NOT
-//!   =  !=  <  <=  >  >=
+//!   = (also ==)  !=  <  <=  >  >=
 //!
 //! AND and OR SHORT-CIRCUIT. `cheap_conjunct AND expensive_helper(...)`
 //! calls the helper only on the events whose cheap conjunct holds, so a
@@ -417,7 +417,7 @@ impl<'a> Parser<'a> {
             Some(BinaryOp::Lt)
         } else if self.match_punct(">") {
             Some(BinaryOp::Gt)
-        } else if self.match_punct("=") {
+        } else if self.match_punct("==") || self.match_punct("=") {
             Some(BinaryOp::Eq)
         } else {
             None

@@ -97,6 +97,8 @@ fail() { echo "$ME: FAILED — $*" >&2; exit 1; }
 . "$HERE/cluster-deploy-lib.sh"
 # shellcheck source=infra/lib/sor.sh
 . "$HERE/../lib/sor.sh"
+# shellcheck source=infra/lib/jq.sh
+. "$HERE/../lib/jq.sh"
 
 PLAN=0
 if [ "${1-}" = "--plan" ]; then PLAN=1; shift; fi
@@ -298,6 +300,37 @@ render > "$WORK/plan" || exit $?
 # render ran in this shell (a redirected function is not a subshell), so
 # LIVE_STATUS is the set of rows the plan's bytes show not the same live.
 BEFORE="$LIVE_STATUS"
+
+# --- a row the door will refuse is named before anyone signs --------------------
+# Backlog 6c9e0a57. On 2026-12-30 David signed a plan whose take carried
+# reopen-a-period. The server refuses an unsigned publish over a live row
+# that asks for a passkey, so the publish failed half way, after his
+# signature. Each differing protocol of a take is asked about here, of
+# the server, which holds the one rule (boss_jobs::publish_passkey), and
+# a take that holds a protected one is refused with that row's own road.
+refuse_protected() {
+    local file row kind code user hdr="" named=""
+    [[ ",$TAKE," = *,workflows,* ]] || return 0
+    user="{\"id\":\"${BOSS_ACTOR:-automation:ops-runner}\",\"role\":\"platform-admin\",\"access_tier\":\"operator\",\"territory_account_ids\":[],\"direct_report_ids\":[],\"department\":\"platform\"}"
+    if declare -F machine_token_header >/dev/null; then
+        machine_token_header hdr "$DOOR" || hdr=""
+    fi
+    while IFS=$'\t' read -r file row _; do
+        [ "$file" = seeds/workflows.toml ] || continue
+        [[ $row =~ \[kind=([a-z0-9-]+)\]$ ]] \
+            || fail "the comparison names a protocol row '$row' with no kind in it, so whether the door takes it cannot be asked"
+        kind="${BASH_REMATCH[1]}"
+        code=$(curl -q -sS -m 20 -o "$WORK/passkey.json" -w '%{http_code}' -H "x-boss-user: $user" \
+            ${hdr:+-H "$hdr"} "$DOOR/api/workflows/$kind/passkey" 2>"$WORK/passkey.err")
+        if [ "$code" != 200 ] || ! jq_doc_file "$WORK/passkey.json" \
+            || ! jq -e '(.protected | type) == "boolean"' "$WORK/passkey.json" >/dev/null 2>&1; then
+            fail "whether live $kind asks for a passkey could not be read from $DOOR (HTTP ${code:-000}: $(head -c 200 "$WORK/passkey.err" | tr '\n' ' ')) — an unread answer is not a no, so there is no plan"
+        fi
+        if [ "$(jq -r .protected "$WORK/passkey.json")" = true ]; then named+="${named:+, }$kind"; fi
+    done <<< "$BEFORE"
+    [ -z "$named" ] || refuse "this take holds protocols whose live row asks for a passkey, and this road is refused for them: $named. Nothing was published and there is nothing to sign here. Ask for each with \`boss workflow request <kind> seeds/workflows.toml\` from the tenant's checkout; once it is live, the rest of this take can be planned"
+}
+refuse_protected
 HASH=$(sha256sum "$WORK/plan" | cut -d' ' -f1) || fail "cannot hash the plan"
 
 if [ "$PLAN" -eq 1 ]; then cat "$WORK/plan"; echo "plan-sha256: $HASH" >&2; exit 0; fi

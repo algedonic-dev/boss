@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 
-use crate::types::{PolicyRule, UserOverride};
+use crate::types::{Action, PolicyRule, UserOverride};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
@@ -66,6 +66,60 @@ pub fn id_taken(ov: &UserOverride, owner: &UserOverride) -> PolicyError {
 /// reconcile, a seeded test fixture — which has no caller to judge.
 pub fn unjudged<T>(_: Option<&T>) -> Result<(), String> {
     Ok(())
+}
+
+/// One judged write, as data: what [`PolicyRepository::write_for_packet`]
+/// makes in one transaction with the record of the packet it is made for.
+pub enum JudgedWrite<'a> {
+    Rule(&'a PolicyRule, Judge<'a, PolicyRule>),
+    RetireRule(&'a str, Judge<'a, PolicyRule>),
+    Override(&'a UserOverride, Judge<'a, UserOverride>),
+    RetireOverride(&'a str, Judge<'a, UserOverride>),
+}
+
+/// A row a packet's change rests on and does not write: the signer was
+/// told what the change does with this row as it stood. The adapter reads
+/// it inside the write's transaction, where no other policy write can
+/// change it before the commit (review 50496262 F1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestsOn {
+    /// The rule under this id is this row, or there is none.
+    Rule { id: String, row: Option<PolicyRule> },
+    /// What this person holds, live, on `job`, which answers before a
+    /// grant on one kind of job.
+    EveryKind {
+        user_id: String,
+        action: Action,
+        row: Option<UserOverride>,
+    },
+}
+
+impl RestsOn {
+    /// The refusal of a write whose signed words no longer hold.
+    pub fn moved(&self) -> PolicyError {
+        let what = match self {
+            Self::Rule { id, .. } => format!("rule {id}"),
+            Self::EveryKind { user_id, .. } => {
+                format!("what {user_id} holds on every kind of job")
+            }
+        };
+        PolicyError::Conflict(format!(
+            "{what} has changed since this change was signed, so its words no longer say what is \
+             allowed; nothing was written, and it needs a packet of its own"
+        ))
+    }
+}
+
+/// The `policy_rule_audit` row a committed write left.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Written {
+    pub audit_row: i64,
+    /// Who it is recorded as made by.
+    pub changed_by: String,
+    /// The row as it stood inside the write, `null` when there was none.
+    pub before: serde_json::Value,
+    /// The row the write left, `null` for a retirement.
+    pub after: serde_json::Value,
 }
 
 #[async_trait]
@@ -177,6 +231,31 @@ pub trait PolicyRepository: Send + Sync {
     ) -> Result<(), PolicyError> {
         self.deactivate_user_override_judged(id, changed_by, &unjudged::<UserOverride>)
             .await
+    }
+
+    /// Make one judged write for `packet`, at most once. The audit row
+    /// carries the packet's id, unique, in the write's own transaction. A
+    /// packet that already wrote is answered with the row it left: nothing
+    /// is judged and nothing is written again. Each of `rests_on` is read
+    /// in that transaction and holds until it commits; one that differs is
+    /// a `Conflict` and nothing is written.
+    async fn write_for_packet(
+        &self,
+        _packet: &str,
+        _changed_by: &str,
+        _rests_on: &[RestsOn],
+        _write: JudgedWrite<'_>,
+    ) -> Result<Written, PolicyError> {
+        Err(PolicyError::Storage(
+            "this policy store makes no write for a packet".into(),
+        ))
+    }
+
+    /// What [`Self::write_for_packet`] left for `packet`, if it wrote.
+    async fn written_for_packet(&self, _packet: &str) -> Result<Option<Written>, PolicyError> {
+        Err(PolicyError::Storage(
+            "this policy store keeps no write by packet".into(),
+        ))
     }
 
     /// Reconcile the in-DB rules against a set of code-defined defaults.

@@ -24,8 +24,8 @@
 //! starts the record once, by a deliberate act; after it, a record that
 //! is missing, unreadable or another instance's is an error, and the
 //! runner starts nothing. The directory is the caller's to choose, on a
-//! volume that outlives the pod: nothing here names one, and nothing
-//! calls `create`.
+//! volume that outlives the pod: nothing here names one, and only
+//! [`crate::build_pool_records::start`] calls `create`.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -100,6 +100,21 @@ impl FileJournalStore {
             pool: owner.pool.into(),
             read: None,
         }
+    }
+
+    /// Whether `dir` holds a record, of any instance.
+    pub fn started(dir: &Path) -> Result<bool, StoreError> {
+        let path = dir.join(RECORD);
+        path.try_exists()
+            .map_err(|error| failed("reading", &path, &error))
+    }
+
+    /// This pool's journal, for a reader that decides nothing on it. It
+    /// takes no lock, so it never makes a runner's own read fail: a write
+    /// replaces the record whole.
+    pub fn peek(&self) -> Result<Option<PullJournal>, StoreError> {
+        let record = self.record()?;
+        Ok(self.own(&record)?.map(|at| record.journals[at].clone()))
     }
 
     fn owner(&self) -> PoolIdentity<'_> {

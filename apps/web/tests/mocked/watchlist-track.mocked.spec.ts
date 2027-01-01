@@ -22,7 +22,7 @@ const DATA = [
   J('w1', '/it', 'open'),
   J('w2', '/ux/jobs', 'open'),
   J('w3', '/shop', 'open'),
-  J('w4', '/engineering/design', 'closed', { outcome: 'completed' }),
+  J('w4', '/engineering/architecture', 'closed', { outcome: 'completed' }),
   J('w5', '/', 'closed', { outcome: 'declined' }),
 ];
 const STEPS: Record<string, unknown[]> = {
@@ -61,7 +61,7 @@ test('packets stand at the stop their steps say they reached', async ({ page }) 
   await expect(stop('Being read')).toContainText('/it');
   await expect(stop('Being worked out')).toContainText('/ux/jobs');
   await expect(stop('Being built')).toContainText('/shop');
-  await expect(stop('Done')).toContainText('/engineering/design');
+  await expect(stop('Done')).toContainText('/engineering/architecture');
   // Nothing has arrived un-triaged, and the stop says so rather than
   // borrowing a packet from further along.
   await expect(stop('Received')).toContainText('—');

@@ -29,6 +29,8 @@
 //! (review 97bb7698 finding 1, decided 2026-10-29 on 628dc540):
 //!   - it HOLDS work: an open agent-run naming it, or an ACTIVE step
 //!     assigned to it on a packet that is not a work-session or a run;
+//!     a held car whose linked reviewer run closed with a verdict on the
+//!     held head is waiting at the station (cded6b1b);
 //!   - its sessions are read: every OPEN work-session, or, when none is
 //!     open, its NEWEST work-session of any status. A holder with no open
 //!     session is itself the case: `work-session-ends-when-silent` ends a
@@ -151,7 +153,7 @@
 //! for about 8 h, because the restart loop covered only option 6 and the
 //! conductor had no verb to wake or start the factory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -163,10 +165,10 @@ use serde_json::{Value as Json, json};
 
 use super::alarm_item::{self, Occurrence, Raised};
 use super::common::{
-    Failures, Hold, api_client, complete_step, empty_roster_refusal, get_json, held_evidence, hold,
-    hold_end_note, hold_note, hold_priority, hold_window, jobs_where, jobs_where_slim,
-    owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner_keyed, told_recovered,
-    with_lane, with_note, withdrawal_fields, write_json,
+    Failures, Hold, api_client, complete_step, empty_roster_refusal, get_json, get_row,
+    held_evidence, hold, hold_end_note, hold_note, hold_priority, hold_window, jobs_where,
+    jobs_where_slim, owner_for_filing, recovery_note, retraction, rows_or_refuse, tell_owner_keyed,
+    told_recovered, with_lane, with_note, withdrawal_fields, write_json,
 };
 use super::jobs_idle_actor_watch::{Actor, actors, containment, own_rows, query};
 
@@ -409,6 +411,50 @@ pub fn claimed(rows: &[Json], actor: &Actor) -> Vec<Held> {
             })
         })
         .collect()
+}
+
+/// Only a current, marked hold on an active review can be waiting on the
+/// verdict the linked run already recorded.
+fn held_review_run(row: &Json, actor: &Actor) -> Option<uuid::Uuid> {
+    use boss_jobs::{car, car_release, stranded};
+
+    let step = row.get("step")?;
+    let metadata = step.get("metadata")?;
+    if text(row, "workflow") != "ship-a-change"
+        || text(step, "status") != "active"
+        || text(step, "spec_slug") != car::REVIEW_SLUG
+        || !actor.spellings.contains(text(step, "assignee_id"))
+    {
+        return None;
+    }
+    stranded::marked(metadata, "hold")?;
+    let held = text(metadata, car::HOLD_SHA);
+    if car_release::reviewed_head_matches(held, held) != Some(true) {
+        return None;
+    }
+    text(metadata, "agent_run").parse().ok()
+}
+
+fn review_is_settled(row: &Json, run: &Json, run_id: uuid::Uuid, actor: &Actor) -> bool {
+    use boss_jobs::{car, car_release};
+
+    let car_id = text(row, "job_id");
+    let partition = text(row, "partition").parse::<boss_core::partition::Partition>();
+    let metadata = &run["metadata"];
+    let review = &metadata[car_release::REVIEW_KEY];
+    let held = text(&row["step"]["metadata"], car::HOLD_SHA);
+    !car_id.is_empty()
+        && text(run, "id") == run_id.to_string()
+        && text(run, "kind") == RUN_KIND
+        && text(run, "status") == "closed"
+        && partition.is_ok_and(|partition| partition.as_str() == text(run, "partition"))
+        && text(metadata, "profile") == "reviewer"
+        && text(metadata, "packet") == car_id
+        && text(metadata, "step") == car::REVIEW_SLUG
+        && actor.spellings.contains(text(metadata, RUN_AGENT))
+        && text(review, "car") == car_id
+        && car_release::VERDICTS.contains(&text(review, "verdict"))
+        && car_release::reviewed_head_matches(held, text(review, "reviewed_sha")) == Some(true)
 }
 
 /// What one session's event window says about the actor's last write.
@@ -888,7 +934,7 @@ pub fn alarm_body(
         },
         "subject": {"subject_kind": "custom", "id": actor},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -958,6 +1004,38 @@ impl JobsSilentSessionWatch {
             );
         }
         Ok(rows)
+    }
+
+    async fn claimed_work(&self, actor: &Actor, rule: &str) -> Result<Vec<Held>, HandlerError> {
+        let rows = self.queue(actor, rule).await?;
+        let mut actionable = Vec::with_capacity(rows.len());
+        let mut runs = BTreeMap::new();
+        for row in rows {
+            if let Some(run_id) = held_review_run(&row, actor) {
+                let run = match runs.entry(run_id) {
+                    Entry::Occupied(slot) => slot.into_mut(),
+                    Entry::Vacant(slot) => {
+                        let url = format!("{}/api/jobs/{run_id}", self.base());
+                        let run = match get_row(&self.client, &url, rule).await {
+                            Ok(run) => Some(run),
+                            Err(error) => {
+                                tracing::warn!(%run_id, %error, "the held review run could not be verified");
+                                None
+                            }
+                        };
+                        slot.insert(run)
+                    }
+                };
+                if run
+                    .as_ref()
+                    .is_some_and(|run| review_is_settled(&row, run, run_id, actor))
+                {
+                    continue;
+                }
+            }
+            actionable.push(row);
+        }
+        Ok(claimed(&actionable, actor))
     }
 
     /// The sessions the actor is heard on, and whether they are open:
@@ -1317,7 +1395,7 @@ impl Handler for JobsSilentSessionWatch {
             let judged: Result<(), HandlerError> = async {
                 let alarm = alarms.get(&actor.id);
                 let mut held = runs_held(&open_runs, actor);
-                held.extend(claimed(&self.queue(actor, rule).await?, actor));
+                held.extend(self.claimed_work(actor, rule).await?);
                 if held.is_empty() && alarm.is_none() {
                     return Ok(());
                 }
@@ -1525,7 +1603,11 @@ mod tests {
     fn b() -> Bounds {
         Bounds {
             silent_minutes: 45,
-            ignore_key_prefixes: vec!["factory_restart_".into(), "factory_turn".into()],
+            ignore_key_prefixes: vec![
+                "factory_restart_".into(),
+                "factory_turn".into(),
+                "seat_act".into(),
+            ],
             restart_key_prefixes: vec!["factory_restart_".into()],
         }
     }
@@ -1710,6 +1792,20 @@ mod tests {
             "a supervisor's restart note is not the factory speaking"
         );
 
+        // `boss seat stop`, run by the cockpit as the same agent.
+        restarted["seat_act"] = json!({"act": "stop", "seat": "codex-factory"});
+        window.push(update(
+            CODEX_ALIAS,
+            "2026-10-28T22:20:00Z",
+            restarted.clone(),
+        ));
+        let r = vec![reading(SESSION, &window, &codex(), &b()).unwrap()];
+        assert_eq!(
+            judge(&r, &held(), None, false, Some(&alarm), now, &b()),
+            Act::Hold,
+            "a stop of the seat is not the factory speaking"
+        );
+
         // The factory's own note.
         let mut spoke = restarted;
         spoke["handoff_20261028_2245Z"] = json!({"by": CODEX});
@@ -1891,7 +1987,7 @@ mod tests {
             restarted: false,
         };
         let body = alarm_body(CODEX, heard, &held(), &b(), "emp-owner", now, "a-rule");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["owner_id"], "emp-owner");
         assert_eq!(body["metadata"][ACTOR_KEY], CODEX);
         assert_eq!(body["metadata"][SINCE_KEY], at(LAST_WRITE).to_rfc3339());
@@ -1955,7 +2051,7 @@ mod tests {
             ("silent_minutes".into(), Value::Int(45)),
             (
                 "ignore_key_prefixes".into(),
-                Value::String("factory_restart_,factory_turn".into()),
+                Value::String("factory_restart_,factory_turn,seat_act".into()),
             ),
         ]
     }
@@ -2368,7 +2464,7 @@ mod tests {
         assert_eq!(declared.silent_minutes, 45);
         assert_eq!(
             declared.ignore_key_prefixes,
-            vec!["factory_restart_", "factory_turn"]
+            vec!["factory_restart_", "factory_turn", "seat_act"]
         );
         assert_eq!(declared.restart_key_prefixes, vec!["factory_restart_"]);
         assert_eq!(
@@ -3212,6 +3308,73 @@ mod tests {
             .await
             .unwrap();
         filings(&stub)
+    }
+
+    #[tokio::test]
+    async fn only_an_exact_closed_review_verdict_ends_the_claim() {
+        const REVIEW_RUN: &str = "00000000-0000-4000-8000-000000000231";
+        const REVIEW_RUN_PATH: &str = "/api/jobs/00000000-0000-4000-8000-000000000231";
+        const CAR: &str = "00000000-0000-4000-8000-000000000232";
+        const NOW: &str = "2026-10-28T08:15:00Z";
+        let head = "a".repeat(40);
+        let review = json!({
+            "job_id": CAR, "workflow": "ship-a-change", "partition": "real",
+            "step": {"id":"review-1", "spec_slug":"review", "status":"active",
+                "assignee_id": CODEX, "metadata": {
+                    "agent_run": REVIEW_RUN, "hold": "await independent review", "hold_sha": head
+                }}
+        });
+        let closed = json!({
+            "id": REVIEW_RUN, "kind": "agent-run", "status": "closed", "partition": "real",
+            "metadata": {"agent": CODEX_ALIAS, "packet": CAR, "step": "review",
+                "profile": "reviewer", "review": {
+                    "car": CAR, "reviewed_sha": head, "verdict": "changes"
+                }}
+        });
+        let mut released = closed.clone();
+        released["metadata"]["review"]["verdict"] = json!("release");
+        let mut open = closed.clone();
+        open["status"] = json!("open");
+        let mut cases = vec![
+            ("closed changes", Some(closed.clone()), false),
+            ("closed release", Some(released), false),
+            ("open", Some(open), true),
+            ("unread", None, true),
+            ("malformed 200", Some(json!({"data": closed.clone()})), true),
+        ];
+        for (path, value) in [
+            ("/id", json!("00000000-0000-4000-8000-000000000239")),
+            ("/kind", json!("work-session")),
+            ("/metadata/review/reviewed_sha", json!("b".repeat(40))),
+            ("/metadata/agent", json!("agent-other")),
+            ("/partition", json!("simulated")),
+            ("/metadata/review/verdict", Json::Null),
+            ("/metadata/packet", json!("another-car")),
+            ("/metadata/step", json!("landed-review")),
+        ] {
+            let mut run = closed.clone();
+            *run.pointer_mut(path).unwrap() = value;
+            cases.push((path, Some(run), true));
+        }
+        for (case, run, alarms) in cases {
+            let mut routes = replay(
+                NOW,
+                MORNING_SESSION,
+                replayed(MORNING_SESSION, &MORNING),
+                vec![],
+                vec![],
+            );
+            routes
+                .iter_mut()
+                .find(|(key, _)| *key == "/api/jobs/assignments")
+                .unwrap()
+                .1 = listing(vec![review.clone()]);
+            if let Some(run) = run {
+                routes.push((REVIEW_RUN_PATH, run));
+            }
+            let sent = tick(routes, NOW).await;
+            assert_eq!(sent.len(), usize::from(alarms), "{case}: {sent:?}");
+        }
     }
 
     /// What a tick wrote to the JOBS API. The owner's inbox message

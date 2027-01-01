@@ -13,7 +13,9 @@
 //! one projection never interleave: a `pg_advisory_xact_lock` held by
 //! the rebuild's transaction for all but `event-facts`, which is windowed
 //! by design and so holds a session lock (`pg_advisory_lock`) for its
-//! whole run — the same lock its five-minute catch-up takes. Running the
+//! whole run — the same lock its five-minute catch-up takes — and
+//! `log-counts`, which takes the lock anew for each piece, so a catch-up
+//! between two of them only does part of the work. Running the
 //! steps in series,
 //! not in parallel, keeps the wipe + replay phase visible to a single
 //! observer. This said "each" while six steps took none (subject-kinds,
@@ -346,6 +348,12 @@ async fn main() -> Result<()> {
         "ledger-bank-settlements",
         boss_ledger::rebuild_bank_settlements(&pool)
     );
+
+    // The kept count of the log's own rows, by hour and kind (backlog
+    // aad6c5db). It reads nothing but audit_log. Not one transaction like
+    // the others: it counts in short pieces, each under the lock, and a
+    // reader takes what is not counted yet from the log.
+    step!("log-counts", boss_events::log_counts::rebuild(&pool));
 
     // event_facts near the end: it is a projection OF audit_log (and
     // resolves Subjects through `jobs`), so it needs the log and the

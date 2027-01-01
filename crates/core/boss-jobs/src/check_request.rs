@@ -8,20 +8,31 @@
 //! ([`Request`]), the write that files it ([`file`]) and the judgement of
 //! the program that answers ([`plan`]). It reads no cluster and no forge:
 //! what was read is handed in, and a read that failed is handed in as one.
-//! Nothing calls it yet. `boss check --ask` and the conductor's pass are
-//! the next car of 7bfa8db1.
+//! The conductor calls it (boss-cli's train/check_line.rs), and `boss check
+//! <branch> --ask` files a request and reads what became of it (boss-cli's
+//! check_ask.rs).
 //!
-//! WHAT A SEAT CHOOSES: a branch at one exact head, for its own run. The
-//! record carries those three, plus who asked and the command's id, which
-//! are how the server's receipt of the write is found. It has no field for
+//! WHAT A SEAT CHOOSES: a branch at one exact head, for its own run, and
+//! which of the two checks there are ([`Check`]). The record carries those,
+//! plus who asked and the command's id, which are how the server's receipt
+//! of the write is found. It has no field for
 //! a Job, an image, a command, a mount or an environment, and a record
 //! with any other field is refused, never trimmed ([`Request`] denies
 //! unknown fields). The crates are not asked for either: they are read off
 //! the branch's own diff ([`crates_changed`]).
 //!
+//! THE CHOICE IS LEFT OUT OF A RECORD THAT ASKS FOR TESTS. The verb and the
+//! conductor come out of one build and are not rolled in one act, and a
+//! conductor built before the choice refuses a field it does not know. So a
+//! request for tests stays the record it was, and that conductor answers
+//! it. One for a pre-flight it refuses, and runs nothing in its place.
+//!
 //! WHO ASKED IS THE SERVER'S WORD. The request is written through the
-//! conditional metadata door, which retains a receipt naming the actor it
-//! authenticated and the exact patch. [`plan`] believes the receipt and
+//! conditional metadata door, which retains a receipt of the exact patch
+//! and of the actor the server resolved for the caller. That actor is the
+//! `X-Boss-User` a caller holding the estate's machine token named, so the
+//! receipt says whom the write was signed as, and no credential of one
+//! seat's own stands behind it yet. [`plan`] believes the receipt and
 //! never the record: anyone who may update the run can write the key
 //! through the plain merge door, and such a record has no receipt. The run
 //! must be open with its `building` step active and held by that actor.
@@ -35,9 +46,37 @@
 //! once it is older than [`GOOD_FOR`], so a Job made for a request that can
 //! still be answered is always there to be seen.
 //!
+//! A CREATE IS ON RECORD BEFORE IT IS SENT, AND IS SENT ONCE (review
+//! d196f135 F1). [`attempt`] writes it down under an id made of the request
+//! ([`attempt_id`]), so the server lands one per request, and only the
+//! program whose own `sender` it holds may send. A request with an attempt
+//! and no answer is never created again: its Job is looked for, and once
+//! [`CREATE_SETTLES`] has passed with no Job there, its answer is
+//! [`CheckOutcome::Unknown`]. No refusal is claimed that nobody recorded.
+//!
+//! A BUILD MAY END BEFORE THE LANE GETS TO ITS REQUEST. That is
+//! [`CheckOutcome::Overtaken`], with the reason it waited, and no refusal:
+//! the seat was allowed to ask (a35c0906).
+//!
 //! AN UNREADABLE ANSWER CREATES NOTHING, and says so ([`Verdict::Wait`]);
-//! the next pass asks again. A refusal is final for that request and is
-//! written on it with its reason ([`Answer`]).
+//! the next pass asks again.
+//!
+//! AN ANSWER IS FINAL, AND THE RECORD THAT SAYS SO CANNOT BE EDITED
+//! (ac55aba2). [`Answer`] is written on the run, with a refusal's reason,
+//! for the seat to read, and whoever may update the run may null it or
+//! write over it. So it is written through the conditional door too
+//! ([`write`]), under an id made of the request itself ([`answer_id`]), and
+//! the server's receipt of that write outlives the answer. A request whose
+//! answer has a receipt is never judged again, and the door lands one
+//! answer per request however often it is sent. What can still be written
+//! by hand is a false answer. It stops a request the server's receipts
+//! say nothing of yet, and creates nothing; it does not stop the collection
+//! of a Job they say was created (review aed2a70c).
+//!
+//! WHAT IS STILL OWED IS READ OFF THE RECEIPTS TOO (review 3a36bbc6 F2).
+//! A request whose answer's receipt says its Job was created has that
+//! Job's result collected, and one whose end has a receipt ([`ended_id`])
+//! is done, whatever the run's copy says ([`kept`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,6 +95,17 @@ use crate::conditional_metadata::{Command, Expected, Receipt};
 pub const KEY: &str = "check_request";
 /// The run metadata key its [`Answer`] is written under, the same.
 pub const ANSWER_KEY: &str = "check_request_answer";
+/// The run metadata key the create of its Job is on record under, the
+/// same: written before the create is sent ([`attempt`]).
+pub const ATTEMPT_KEY: &str = "check_request_attempt";
+/// The first observed wait for the standing request. It is diagnostic only
+/// and never authorizes a create or counts as an answer.
+pub const WAIT_KEY: &str = "check_request_wait";
+/// The run metadata key the result of its Job is written under, the same. It
+/// is never `check_receipt`, which is the run's own `boss check`'s: a
+/// request's result may be written long after it was read, and would replace
+/// a newer one there (review b675eeba F4).
+pub const RESULT_KEY: &str = "check_request_result";
 /// The shape [`file`] writes.
 pub const SCHEMA: u32 = 1;
 /// A check Job's name is this prefix and a uuid's 32 digits, whoever
@@ -65,8 +115,53 @@ pub const JOB_PREFIX: &str = "check-lane-";
 /// the lane's longest checks. It must stay under the day an ended Job is
 /// kept, or an old request could be answered with a second Job.
 pub const GOOD_FOR: TimeDelta = TimeDelta::hours(6);
+/// How long after its [`attempt`] a create may still make its Job: past the
+/// four minutes a pass of the check line may take, the half minute its client
+/// may, and the minute the API server gives one write. A Job that is not
+/// there by then was not made, or is gone again.
+pub const CREATE_SETTLES: TimeDelta = TimeDelta::minutes(10);
+/// The longest actor the receipt read takes (`read_conditional_metadata_receipt`
+/// in http/jobs.rs reads this). A longer `asked_by` could never be vouched
+/// for, so it is refused and not waited on.
+pub const ACTOR_MAX: usize = 256;
 /// The longest reason written on a run. A parse error quotes the record.
 const WHY_MAX: usize = 600;
+
+/// Which check a request asks the lane for. [`Self::Tests`] is the one there
+/// was before there was a choice, so a request or a result that names none
+/// is that one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Check {
+    /// `cargo test -p` of each crate the branch changed.
+    #[default]
+    Tests,
+    /// `infra/gate.sh --lint` over the branch, the builder's pre-flight.
+    PreFlight,
+}
+
+impl Check {
+    /// Its one spelling: on the record, in the Job and in the result.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tests => "tests",
+            Self::PreFlight => "pre-flight",
+        }
+    }
+
+    /// Which check `result` says it is of, and `None` for one this does not
+    /// know. A lane built before the choice names none, and ran tests.
+    pub fn of(result: &Value) -> Option<Self> {
+        match result.get("check") {
+            None => Some(Self::Tests),
+            Some(named) => serde_json::from_value(named.clone()).ok(),
+        }
+    }
+
+    fn is_tests(&self) -> bool {
+        *self == Self::Tests
+    }
+}
 
 /// What a seat asks for. The whole of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +177,10 @@ pub struct Request {
     pub branch: String,
     /// The branch's head as the seat pushed it, all 40 digits.
     pub head: String,
+    /// Which check, written only when it is not the tests: a conductor
+    /// built before the choice refuses the field.
+    #[serde(default, skip_serializing_if = "Check::is_tests")]
+    pub check: Check,
 }
 
 impl Request {
@@ -89,7 +188,8 @@ impl Request {
     pub fn read(stored: &Value) -> Result<Self, String> {
         let request: Self = serde_json::from_value(stored.clone()).map_err(|error| {
             format!(
-                "a check request names a branch, its head and its run, and nothing else: {error}"
+                "a check request names a branch, its head, its run and which check, and nothing \
+                 else: {error}"
             )
         })?;
         request.validate()?;
@@ -105,6 +205,12 @@ impl Request {
         }
         if self.id.is_nil() || self.run.is_nil() || self.asked_by.trim().is_empty() {
             return Err("a check request names its id, its run and who asks".into());
+        }
+        if self.asked_by.len() > ACTOR_MAX {
+            return Err(format!(
+                "who asks is {} bytes, and the longest actor a receipt is read for is {ACTOR_MAX}",
+                self.asked_by.len()
+            ));
         }
         if !valid_branch(&self.branch) {
             return Err(format!(
@@ -130,17 +236,10 @@ impl Request {
 pub fn file(request: &Request, on: &Value) -> Result<Command, String> {
     request.validate()?;
     let value = serde_json::to_value(request).map_err(|error| error.to_string())?;
-    let stood = on.get(KEY);
     Ok(Command {
         contract_version: 2,
         idempotency_key: request.id,
-        expected: BTreeMap::from([(
-            KEY.to_string(),
-            Expected {
-                present: stood.is_some(),
-                value: stood.cloned().unwrap_or(Value::Null),
-            },
-        )]),
+        expected: BTreeMap::from([(KEY.to_string(), as_read(on, KEY))]),
         patch: Map::from_iter([(KEY.to_string(), value)]),
         immutable_keys: vec![],
         guarded_keys: vec![],
@@ -219,6 +318,9 @@ pub fn crates_changed(source: &Source) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenJob {
     pub name: String,
+    /// The cluster's id of this one Job. Its name can be given to another
+    /// once it is gone, and this cannot. Empty when the list named none.
+    pub uid: String,
     /// Not ended: it has the lane, or is waiting for it.
     pub live: bool,
     /// The run and branch its annotations name.
@@ -235,6 +337,12 @@ pub struct Asked {
     /// The server's receipt for the record's `asked_by` and `id`; `None`
     /// when the server answered that it holds none.
     pub receipt: Result<Option<Receipt>, String>,
+    /// The server's receipt of the answer already given to this request,
+    /// read under the answering program's own actor and [`answer_id`].
+    pub answered: Result<Option<Receipt>, String>,
+    /// The server's receipt of the create already on record for this
+    /// request, read before the Jobs were, the same way by [`attempt_id`].
+    pub attempted: Result<Option<Receipt>, String>,
     /// The branch at the forge; `None` when the forge has no such branch.
     pub source: Result<Option<Source>, String>,
 }
@@ -252,11 +360,27 @@ pub struct Answer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub enum CheckOutcome {
-    /// This Job is the request's.
+    /// This Job is the request's, and its result is still owed.
     Created {
         job: String,
     },
+    /// The Job ended and what it said is on the run, or it was withdrawn
+    /// with nothing judged and why is there.
+    Ended {
+        job: String,
+    },
     Refused {
+        why: String,
+    },
+    /// The asker's build ended while this request waited, so nothing was made
+    /// for it and nobody is left to use the result (a35c0906).
+    Overtaken {
+        why: String,
+    },
+    /// The create of this Job was on record as sent, what came of it was
+    /// not, and the Job is not there. It says neither made nor refused.
+    Unknown {
+        job: String,
         why: String,
     },
 }
@@ -264,8 +388,8 @@ pub enum CheckOutcome {
 /// What to do about one run's request in this pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Create this Job from main's definition, then write
-    /// [`CheckOutcome::Created`]. At most one a pass.
+    /// Put its [`attempt`] on record, create this Job from main's
+    /// definition, then write what came of it. At most one a pass.
     Create {
         job: String,
         request: Request,
@@ -273,7 +397,8 @@ pub enum Verdict {
     },
     /// Write this answer; create nothing.
     Write(Answer),
-    /// Nothing is written and nothing created; the next pass asks again.
+    /// No attempt or answer is written and nothing is created; the next
+    /// pass asks again. The conductor may keep a diagnostic observation.
     Wait(String),
     /// The run carries no request, or its request has its answer.
     Nothing,
@@ -281,15 +406,176 @@ pub enum Verdict {
 
 /// The answer to the request `stored`.
 pub fn answer(stored: &Value, outcome: CheckOutcome) -> Answer {
+    let bounded = |why: String| why.chars().take(WHY_MAX).collect();
     let outcome = match outcome {
-        CheckOutcome::Refused { why } => CheckOutcome::Refused {
-            why: why.chars().take(WHY_MAX).collect(),
-        },
-        created => created,
+        CheckOutcome::Refused { why } => CheckOutcome::Refused { why: bounded(why) },
+        CheckOutcome::Overtaken { why } => CheckOutcome::Overtaken { why: bounded(why) },
+        with_job => with_job,
     };
     Answer {
         request_sha256: digest(stored),
         outcome,
+    }
+}
+
+/// The id of the one command that answers the request `stored`, and so the
+/// id its receipt is found by whatever the run says since.
+pub fn answer_id(stored: &Value) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        format!("{ANSWER_KEY}:{}", digest(stored)).as_bytes(),
+    )
+}
+
+/// What is written on the run under [`ATTEMPT_KEY`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Attempt {
+    request_sha256: String,
+    job: String,
+    /// The one pass that may send it. Two that try at once file two
+    /// commands under one id, and the server takes the first.
+    sender: Uuid,
+}
+
+/// The id of the one command that puts the create for the request `stored`
+/// on record, and so the id its receipt is found by.
+pub fn attempt_id(stored: &Value) -> Uuid {
+    Uuid::new_v5(&answer_id(stored), b"attempt")
+}
+
+/// The conditional command that puts the create of `job` on record, for a
+/// run whose metadata reads `on` now. It lands while the request still
+/// stands unanswered, and once: the caller may send its create only on a
+/// receipt of this very command, `sender` included.
+pub fn attempt(job: &str, sender: Uuid, on: &Value) -> Result<Command, String> {
+    let stored = on.get(KEY).unwrap_or(&Value::Null);
+    let value = serde_json::to_value(Attempt {
+        request_sha256: digest(stored),
+        job: job.into(),
+        sender,
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(Command {
+        contract_version: 2,
+        idempotency_key: attempt_id(stored),
+        expected: [KEY, ANSWER_KEY, ATTEMPT_KEY]
+            .map(|key| (key.to_string(), as_read(on, key)))
+            .into(),
+        patch: Map::from_iter([(ATTEMPT_KEY.to_string(), value)]),
+        immutable_keys: vec![],
+        guarded_keys: vec![],
+        expected_step: None,
+    })
+}
+
+/// The conditional command that writes `answer` on a run whose metadata
+/// reads `on` now. It lands only while the request it answers still stands
+/// and no other answer was written since, and once.
+pub fn write(answer: &Answer, on: &Value) -> Result<Command, String> {
+    let stored = on.get(KEY).unwrap_or(&Value::Null);
+    if answer.request_sha256 != digest(stored) {
+        return Err("the answer is for another request than the one on the run".into());
+    }
+    let value = serde_json::to_value(answer).map_err(|error| error.to_string())?;
+    Ok(Command {
+        contract_version: 2,
+        idempotency_key: answer_id(stored),
+        expected: [KEY, ANSWER_KEY]
+            .map(|key| (key.to_string(), as_read(on, key)))
+            .into(),
+        patch: Map::from_iter([(ANSWER_KEY.to_string(), value)]),
+        immutable_keys: vec![],
+        guarded_keys: vec![],
+        expected_step: None,
+    })
+}
+
+/// The answer the run `on` holds to the request that stands on it; `None`
+/// for a run with no request, or one whose answer is another request's or
+/// cannot be read.
+pub fn given(on: &Value) -> Option<Answer> {
+    let stored = on.get(KEY).filter(|stored| !stored.is_null())?;
+    let written: Answer = serde_json::from_value(on.get(ANSWER_KEY)?.clone()).ok()?;
+    (written.request_sha256 == digest(stored)).then_some(written)
+}
+
+/// Keep one observed wait per request. A repeated poll leaves the first
+/// observation on record. A replacement request can replace it, while a
+/// concurrent request, attempt or answer invalidates the write.
+pub fn record_wait(on: &Value, now: DateTime<Utc>, why: &str) -> Option<Command> {
+    let stored = on.get(KEY).filter(|stored| !stored.is_null())?;
+    let request_sha256 = digest(stored);
+    if on[WAIT_KEY]["request_sha256"].as_str() == Some(request_sha256.as_str()) {
+        return None;
+    }
+    let value = serde_json::json!({
+        "request_sha256": request_sha256,
+        "observed_at": now,
+        "why": why.chars().take(WHY_MAX).collect::<String>(),
+    });
+    Some(Command {
+        contract_version: 2,
+        idempotency_key: Uuid::new_v5(&answer_id(stored), b"first-wait"),
+        expected: [KEY, ANSWER_KEY, ATTEMPT_KEY, WAIT_KEY]
+            .map(|key| (key.to_string(), as_read(on, key)))
+            .into(),
+        patch: Map::from_iter([(WAIT_KEY.to_string(), value)]),
+        immutable_keys: vec![],
+        guarded_keys: vec![],
+        expected_step: None,
+    })
+}
+
+/// The conditional command that records how `job`, the standing request's,
+/// ended: `results` beside the answer turned to [`CheckOutcome::Ended`], in
+/// one write, so a result is collected once. The caller files it under
+/// [`RESULT_KEY`], so no other check's result is written over by it.
+pub fn end(on: &Value, job: &str, results: Map<String, Value>) -> Result<Command, String> {
+    let stored = on.get(KEY).unwrap_or(&Value::Null);
+    let ended = answer(stored, CheckOutcome::Ended { job: job.into() });
+    let mut command = write(&ended, on)?;
+    command.idempotency_key = ended_id(stored);
+    command.patch.extend(results);
+    Ok(command)
+}
+
+/// The id of the one command that records how the request `stored`'s Job
+/// ended ([`end`]), and so the id its receipt is found by.
+pub fn ended_id(stored: &Value) -> Uuid {
+    Uuid::new_v5(&answer_id(stored), b"ended")
+}
+
+/// The answer the server's `receipt` of the command `id` wrote for the
+/// request standing on `run`, whatever the run says since; `None` when the
+/// receipt is of another run, command or request (review 3a36bbc6 F2: the
+/// run's copy can be taken off it, and the receipt is the record). A
+/// Created answer is kept only when it names that request's own Job.
+pub fn kept(run: &Job, receipt: &Receipt, id: Uuid) -> Option<Answer> {
+    let stored = run.metadata.get(KEY).filter(|stored| !stored.is_null())?;
+    if receipt.job_id != run.id || receipt.command.idempotency_key != id {
+        return None;
+    }
+    let written = receipt.command.patch.get(ANSWER_KEY)?.clone();
+    let written: Answer = serde_json::from_value(written).ok()?;
+    if written.request_sha256 != digest(stored) {
+        return None;
+    }
+    match &written.outcome {
+        CheckOutcome::Created { job }
+        | CheckOutcome::Ended { job }
+        | CheckOutcome::Unknown { job, .. } => {
+            let own = Request::read(stored).ok()?.job_name();
+            (*job == own).then_some(written)
+        }
+        CheckOutcome::Refused { .. } | CheckOutcome::Overtaken { .. } => Some(written),
+    }
+}
+
+/// `key` as `on` holds it, for a command's precondition.
+fn as_read(on: &Value, key: &str) -> Expected {
+    Expected {
+        present: on.get(key).is_some(),
+        value: on.get(key).cloned().unwrap_or(Value::Null),
     }
 }
 
@@ -354,7 +640,28 @@ fn judge(asked: &Asked, jobs: &Result<Vec<SeenJob>, String>, now: DateTime<Utc>)
     let Some(stored) = metadata.get(KEY).filter(|stored| !stored.is_null()) else {
         return Verdict::Nothing;
     };
-    match metadata.get(ANSWER_KEY).filter(|answer| !answer.is_null()) {
+    // Whether its create was sent outranks what the run says of it: a
+    // final answer written there by hand leaves a Job nobody collects.
+    let sent = match &asked.attempted {
+        Ok(None) => None,
+        Ok(Some(receipt)) if tried(receipt, &asked.run, stored) => Some(receipt.applied_at),
+        Ok(Some(_)) => {
+            return Verdict::Wait(
+                "the receipt read for this request's create is of another write, so whether it \
+                 was sent is unknown"
+                    .into(),
+            );
+        }
+        Err(why) => {
+            return Verdict::Wait(format!(
+                "whether this request's create was sent before was not read: {why}"
+            ));
+        }
+    };
+    match metadata
+        .get(ANSWER_KEY)
+        .filter(|answer| sent.is_none() && !answer.is_null())
+    {
         None => {}
         Some(written) => match serde_json::from_value::<Answer>(written.clone()) {
             Ok(written) if written.request_sha256 == digest(stored) => return Verdict::Nothing,
@@ -366,6 +673,23 @@ fn judge(asked: &Asked, jobs: &Result<Vec<SeenJob>, String>, now: DateTime<Utc>)
                 ));
             }
         },
+    }
+    // The run no longer says it was answered, and the run can be edited.
+    match &asked.answered {
+        Ok(None) => {}
+        Ok(Some(receipt)) if answers(receipt, &asked.run, stored) => return Verdict::Nothing,
+        Ok(Some(_)) => {
+            return Verdict::Wait(
+                "the receipt read for this request's answer is of another write, so whether it \
+                 has its answer is unknown"
+                    .into(),
+            );
+        }
+        Err(why) => {
+            return Verdict::Wait(format!(
+                "whether this request was answered before was not read: {why}"
+            ));
+        }
     }
     let refuse = |why: String| Verdict::Write(answer(stored, CheckOutcome::Refused { why }));
     let request = match Request::read(stored) {
@@ -404,8 +728,28 @@ fn judge(asked: &Asked, jobs: &Result<Vec<SeenJob>, String>, now: DateTime<Utc>)
         return Verdict::Write(answer(stored, CheckOutcome::Created { job }));
     }
 
+    // Its create was sent and its Job is not there. Nothing below may
+    // answer it: each would say it was refused, or send it again.
+    if let Some(at) = sent {
+        let sent = format!(
+            "the create of Job {job} was put on record at {} and what came of it was not",
+            at.to_rfc3339()
+        );
+        if now.signed_duration_since(at) < CREATE_SETTLES {
+            return Verdict::Wait(format!("{sent}; the Job is not there yet"));
+        }
+        let why = format!(
+            "{sent}, and the Job is not there: it was never made, or it is gone. It is not sent \
+             again; ask again if the check is still wanted"
+        );
+        return Verdict::Write(answer(stored, CheckOutcome::Unknown { job, why }));
+    }
+
     if let Err(why) = may_ask(&asked.run, &asked.steps, &receipt.actor) {
-        return refuse(why);
+        return match overtaken(asked, stored, receipt) {
+            Some(why) => Verdict::Write(answer(stored, CheckOutcome::Overtaken { why })),
+            None => refuse(why),
+        };
     }
     if now.signed_duration_since(receipt.applied_at) > GOOD_FOR {
         return refuse(format!(
@@ -425,8 +769,13 @@ fn judge(asked: &Asked, jobs: &Result<Vec<SeenJob>, String>, now: DateTime<Utc>)
             request.branch, source.head, request.head
         ));
     }
-    let crates = crates_changed(source);
-    if crates.is_empty() {
+    // A pre-flight reads its own scope off the tree, and has lints to run
+    // on a branch that changes no crate.
+    let crates = match request.check {
+        Check::PreFlight => Vec::new(),
+        Check::Tests => crates_changed(source),
+    };
+    if request.check == Check::Tests && crates.is_empty() {
         return refuse(format!(
             "{} changes no crate under crates/, so there is nothing for the lane to test",
             request.branch
@@ -437,6 +786,59 @@ fn judge(asked: &Asked, jobs: &Result<Vec<SeenJob>, String>, now: DateTime<Utc>)
         request,
         crates,
     }
+}
+
+/// Why the request `stored` was overtaken: the build its asker was working
+/// when it asked is over. It holds the first reason the request waited, when
+/// this request has one on record. `None` when no such build ended.
+fn overtaken(asked: &Asked, stored: &Value, receipt: &Receipt) -> Option<String> {
+    let ended = asked
+        .steps
+        .iter()
+        .find(|step| step.spec_slug.as_deref() == Some(BUILDING_SLUG))
+        .filter(|step| step.status == StepStatus::Completed)
+        .filter(|step| step.assignee_id.as_deref() == Some(receipt.actor.as_str()))
+        .and_then(|step| step.completed_at)
+        .filter(|ended| asked.run.kind == RUN_KIND && *ended >= receipt.applied_at)?;
+    let noted = &asked.run.metadata[WAIT_KEY];
+    let waited = noted["why"]
+        .as_str()
+        .filter(|_| noted["request_sha256"].as_str() == Some(digest(stored).as_str()))
+        .map_or_else(
+            || "why it waited is not on record".to_string(),
+            |why| format!("it first waited because {why}"),
+        );
+    Some(format!(
+        "the build that asked at {} ended at {} before the lane started its check, so nothing \
+         was judged; {waited}",
+        receipt.applied_at.to_rfc3339(),
+        ended.to_rfc3339()
+    ))
+}
+
+/// Is `receipt` the server's, of the answer to the request `stored` on `run`?
+fn answers(receipt: &Receipt, run: &Job, stored: &Value) -> bool {
+    receipt.job_id == run.id
+        && receipt.command.idempotency_key == answer_id(stored)
+        && receipt
+            .command
+            .patch
+            .get(ANSWER_KEY)
+            .and_then(|written| serde_json::from_value::<Answer>(written.clone()).ok())
+            .is_some_and(|written| written.request_sha256 == digest(stored))
+}
+
+/// Is `receipt` the server's, of the create for the request `stored` on
+/// `run`?
+fn tried(receipt: &Receipt, run: &Job, stored: &Value) -> bool {
+    receipt.job_id == run.id
+        && receipt.command.idempotency_key == attempt_id(stored)
+        && receipt
+            .command
+            .patch
+            .get(ATTEMPT_KEY)
+            .and_then(|written| serde_json::from_value::<Attempt>(written.clone()).ok())
+            .is_some_and(|written| written.request_sha256 == digest(stored))
 }
 
 /// Does the server's receipt vouch for exactly this record, on this run?
@@ -460,8 +862,10 @@ fn vouched(run: &Job, request: &Request, stored: &Value, receipt: &Receipt) -> R
     Ok(())
 }
 
-/// Is `run` open, and is it `actor` who is working it now?
-fn may_ask(run: &Job, steps: &[Step], actor: &str) -> Result<(), String> {
+/// Is `run` open, and is it `actor` who is working it now? The one rule of
+/// who may ask: [`plan`] judges a filed request by it, and the verb that
+/// files one judges its own caller by it first.
+pub fn may_ask(run: &Job, steps: &[Step], actor: &str) -> Result<(), String> {
     if run.kind != RUN_KIND {
         return Err(format!("{} is a {}, not an agent run", run.id, run.kind));
     }

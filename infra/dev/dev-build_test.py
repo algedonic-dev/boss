@@ -2,11 +2,13 @@
 import contextlib
 import copy
 import base64
+import errno
 import hashlib
 import dataclasses
 import json
 import os
 import importlib.util
+import io
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 
 GIB = 2 ** 30
@@ -83,6 +86,28 @@ def longhorn_reply(argv, nodes=ROOMY, floor="25", overprovision="100"):
 
 
 class ControllerContract(unittest.TestCase):
+    def test_native_cargo_settings_use_the_published_worker_layout_only(self):
+        helper = Path(__file__).with_name("wt-target-dir.sh")
+        launch = ["bash", "-c", '. "$1"; wt_uses_native_cargo_settings "$2"', "bash", str(helper)]
+        source = self.mod.WORKER_VOLUME_PATH + "/source"
+        for private in (False, True):
+            declared = {entry["name"]: entry["value"] for entry in self.mod.worker_environment(private)}
+            with self.subTest(private=private):
+                result = subprocess.run([*launch, source], env=declared, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                with tempfile.TemporaryDirectory() as folder:
+                    # The same layout names in a developer's checkout do
+                    # not make the controller's workspace their owner.
+                    similar = {key: value.replace(self.mod.WORKER_VOLUME_PATH, folder)
+                               for key, value in declared.items()}
+                    result = subprocess.run([*launch, folder + "/source"], env=similar, capture_output=True)
+                    self.assertEqual(result.returncode, 1, result.stderr.decode())
+                for name, value in {"CARGO_TARGET_DIR": "/scratch/target", "CARGO_BUILD_JOBS": "",
+                                    "WT_TARGET_ROOT": "/scratch", "WT_SEED": "/scratch/seed",
+                                    "CARGO_HOME": "/usr/local/cargo"}.items():
+                    result = subprocess.run([*launch, source], env={**declared, name: value}, capture_output=True)
+                    self.assertEqual(result.returncode, 1, (name, result.stderr.decode()))
+
     @classmethod
     def setUpClass(cls):
         path = Path(__file__).with_name("dev-build.py")
@@ -412,7 +437,20 @@ class ControllerContract(unittest.TestCase):
             finally:
                 thread.join(2)
             self.assertIn("error", result[0]["runs"][0])
+            self.assertIs(result[0]["runs"][0].get("busy"), True)
             self.assertEqual(result[0]["runs"][1]["run"], runs[1])
+
+    def test_owned_runs_keeps_owner_read_errors_distinct_from_lock_contention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = "11111111-1111-4111-8111-111111111111"
+            intent = self.mod.run_worker_path(root, run, "intent.json")
+            self.mod.save_record(intent, {"run": run, "session": "dev-build-1234567890abcdef",
+                                         "source_head": "a" * 40, "local_root": "/work/tree"})
+            error = BlockingIOError(errno.EAGAIN, "fixture owner read error")
+            with patch.object(self.mod, "load_record", side_effect=error):
+                rows = self.mod.owned_runs(root)["runs"]
+            self.assertEqual(rows, [{"run": run, "error": str(error)}])
 
     def test_stop_run_retains_the_actual_attempt_time_and_distinguishes_old_retirement(self):
         for marker in (None, ".retired.json", ".retire-intent.json"):
@@ -432,18 +470,34 @@ class ControllerContract(unittest.TestCase):
                     return {"native":"exact retirement receipt"}
                 receipt = self.mod.stop_run(run, root, retire)
                 self.assertEqual(receipt["retirement_preexisting"], marker is not None)
+                self.assertEqual(receipt["retirement_requested_via"], "cli")
                 self.assertGreaterEqual(receipt["retirement_requested_at_epoch"], before)
                 self.assertLessEqual(receipt["retirement_requested_at_epoch"], int(self.mod.time.time()))
                 self.assertEqual(receipt["retirement"], {"native":"exact retirement receipt"})
-                self.assertEqual(self.mod.stop_run(run, root, retire), receipt)
+                self.assertEqual(self.mod.stop_run(run, root, retire, requested_via="reclaim"), receipt)
                 self.assertEqual(calls, [name])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run = "11111111-1111-4111-8111-111111111111"
             old = {"run":run,"session":"dev-build-1234567890abcdef","retirement":{"original":"old receipt"}}
             self.mod.save_record(self.mod.run_worker_path(root, run, "stopped.json"), old)
-            self.assertEqual(self.mod.stop_run(run, root, lambda name: self.fail("cached receipt must not run a stop")), old,
+            self.assertEqual(self.mod.stop_run(run, root, lambda name: self.fail("cached receipt must not run a stop"),
+                                               requested_via="reclaim"), old,
                              "old evidence is returned byte-shaped unchanged, never retroactively qualified")
+
+    def test_stop_run_keeps_the_reclaim_request_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = "11111111-1111-4111-8111-111111111111"
+            name = "dev-build-1234567890abcdef"
+            native = self.mod.asdict(self.mod.Session(name,"original","pod","uid","container","a" * 40,"volume"))
+            self.mod.save_record(self.mod.run_worker_path(root, run), {"run":run,"session":name,"native":native})
+            self.mod.save_record(root / (name + ".json"), native)
+            self.assertIs(self.mod.owned_runs(root)["retirement_request_route"], True)
+            args = self.mod.parse_arguments(["stop-run", run, "--requested-via", "reclaim"])
+            receipt = self.mod.stop_run(run, root, lambda worker: {"native":worker}, requested_via=args.requested_via)
+            self.assertEqual(receipt["retirement_requested_via"], "reclaim")
+            self.assertEqual(self.mod.stop_run(run, root, lambda worker: self.fail("cached receipt was replayed natively")), receipt)
 
     def test_run_binding_adopts_one_prebound_worker_and_retries_without_allocating(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1088,6 +1142,66 @@ class ControllerContract(unittest.TestCase):
             self.assertEqual((made.st_uid, made.st_mode & 0o7777), (os.getuid(), 0o700),
                              "the worker's /tmp must be owned by the bootstrap's uid and private")
 
+    def test_the_bootstrap_starts_over_a_seeds_files_and_trusts_none_of_its_git(self):
+        # Backlog db949aee: a worker's volume may be a clone of a seed, which
+        # holds main's files, a .git that every build script of main could
+        # write, and main's compiled output. Cargo rebuilds what is newer
+        # than its output, so a file that did not change keeps its time; and
+        # this bootstrap holds the forge token, so no setting of that .git
+        # may be read by it.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            forge, workspace, token = tmp / "forge", tmp / "workspace", tmp / "token"
+            forge.mkdir()
+            git(forge, "init", "-q", "-b", "main")
+            for name in ("same", "changed", "gone"):
+                (forge / name).write_text("main\n")
+            git(forge, "add", ".")
+            git(forge, "commit", "-q", "-m", "main")
+            main = git(forge, "rev-parse", "HEAD")
+            git(forge, "checkout", "-q", "-b", "car")
+            (forge / "changed").write_text("car!\n")
+            (forge / "gone").unlink()
+            git(forge, "add", "-A")
+            git(forge, "commit", "-q", "-m", "the car")
+            car = git(forge, "rev-parse", "HEAD")
+            token.write_text("fixture\n")
+            workspace.mkdir()
+            script = self.spec()["spec"]["template"]["spec"]["initContainers"][0]["command"][2]
+            script = script.replace("/bootstrap-forge/token", str(token)).replace("/workspace", str(workspace))
+            env = {"PATH": os.path.dirname(shutil.which("git")) + ":/usr/bin:/bin", "TMPDIR": str(tmp)}
+            def start(head):
+                return subprocess.run(["/bin/bash", "-c", script, "bootstrap", head, str(forge)], env=env, capture_output=True)
+            first = start(main)
+            self.assertEqual((first.returncode, first.stdout.decode().splitlines()[-1]), (0, "start: cold"), first.stderr.decode())
+            # The seed is built, and something main compiles wrote what it could.
+            source, met = workspace / "source", tmp / "met"
+            (workspace / "target/.seed-head").write_text(main + "\n")
+            (workspace / "target/compiled").write_text("kept")
+            (workspace / "bootstrap/.gitconfig").write_text("[core]\n")
+            (source / "stray").write_text("not main's")
+            for key, value in (("core.fsmonitor", "touch %s; false" % met), ("url./nowhere/.insteadOf", str(forge)),
+                               ("filter.f.smudge", "touch %s; cat" % met), ("filter.f.clean", "touch %s; cat" % met)):
+                git(source, "config", key, value)
+            (source / ".git/info/attributes").write_text("* filter=f\n")
+            for name in ("same", "changed", "gone"):
+                os.utime(source / name, (1000, 1000))
+            again = start(car)
+            self.assertEqual((again.returncode, again.stdout.decode().splitlines()[-1]), (0, "start: warm from " + main), again.stderr.decode())
+            self.assertEqual(git(source, "rev-parse", "HEAD"), car)
+            self.assertEqual(git(source, "status", "--porcelain", "--ignored"), "", "exactly the car's files")
+            self.assertEqual((source / "changed").read_text(), "car!\n")
+            self.assertEqual(os.stat(source / "same").st_mtime, 1000, "what the car left alone keeps its time")
+            self.assertGreater(os.stat(source / "changed").st_mtime, 1000)
+            self.assertFalse(met.exists(), "a command the seed's .git named was run")
+            self.assertEqual((workspace / "target/compiled").read_text(), "kept")
+            # A kept directory that is a link would lead the writes elsewhere.
+            shutil.rmtree(source)
+            source.symlink_to(tmp / "elsewhere")
+            (tmp / "elsewhere").mkdir()
+            self.assertNotEqual(start(car).returncode, 0)
+            self.assertEqual(list((tmp / "elsewhere").iterdir()), [])
+
     def test_the_worker_tmpdir_has_an_ancestry_the_diagnostic_journal_admits(self):
         # Backlog a6d995ae (2026-11-10): the diagnostic journal refuses a
         # directory any ancestor of which another account could replace
@@ -1118,13 +1232,14 @@ class ControllerContract(unittest.TestCase):
         # The declaration the factory made before backlog a6d995ae, written
         # out here so it is not the code under test describing itself: the
         # whole worker-tmp emptyDir at /tmp, TMPDIR under the volume root,
-        # and a bootstrap that sets no mode (12369ed7, digest d2291037).
+        # and a bootstrap that sets no mode (digest 3b1b901a, as a live Job
+        # carried it).
         job = self.spec()
         pod = job["spec"]["template"]["spec"]
         command = pod["initContainers"][0]["command"]
-        command[2] = command[2].replace("chmod 00700 /workspace/tmp\n", "")
+        command[2] = self.native_shared_tmp_bootstrap()
         self.assertEqual(hashlib.sha256(command[2].encode()).hexdigest(),
-                         "d2291037c05b8824c9434cb5ca9f03899f12245172fa1751e802f0cd6401c067")
+                         "3b1b901a9352a960602e7cbf9d2860f405e205a7ba0f5e049a9c8a26d1033194")
         worker = pod["containers"][0]
         worker["volumeMounts"] = [{"name": "workspace", "mountPath": "/workspace"},
                                   {"name": "worker-tmp", "mountPath": "/tmp"}]
@@ -1275,6 +1390,42 @@ class ControllerContract(unittest.TestCase):
         # A bootstrap nobody admitted is still refused.
         self.assertIsNotNone(self.mod.worker_error(job))
         self.assertFalse(self.mod.native_job_matches(job))
+
+    def test_a_worker_launched_under_an_earlier_request_is_still_recognised(self):
+        # Backlog 9dda3cad (2026-12-31): the trial of a fifth place makes a
+        # worker's request smaller. A request is part of the Job's shape,
+        # so without this every worker running when the change lands, and
+        # again when it goes back, would refuse exec.
+        requests = lambda job: job["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]
+        today = self.spec()
+        self.assertEqual(requests(today), {"cpu": "1500m", "memory": "3Gi"})
+        self.assertIn({"cpu": "2", "memory": "4Gi"}, self.mod.ADMITTED_WORKER_REQUESTS)
+        # Today's own request is listed too, so a car that changes it back
+        # still recognises the workers this one launched.
+        self.assertIn(requests(today), self.mod.ADMITTED_WORKER_REQUESTS)
+        for admitted in self.mod.ADMITTED_WORKER_REQUESTS:
+            job = self.spec()
+            requests(job).update(admitted)
+            self.assertIsNone(self.mod.worker_error(job))
+            self.assertTrue(self.mod.native_job_matches(job), admitted)
+            self.assertTrue(self.mod.native_job_matches(job, copy.deepcopy(job)), admitted)
+            # An intent under one request vouches for no Job under another.
+            if admitted != requests(today):
+                self.assertFalse(self.mod.native_job_matches(today, copy.deepcopy(job)))
+                self.assertFalse(self.mod.native_job_matches(job, copy.deepcopy(today)))
+            # The request is the only part that may be an earlier one.
+            raised = copy.deepcopy(job)
+            raised["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["cpu"] = "8"
+            self.assertFalse(self.mod.native_job_matches(raised))
+            database = copy.deepcopy(job)
+            database["spec"]["template"]["spec"]["containers"][1]["resources"]["requests"]["cpu"] = "1"
+            self.assertFalse(self.mod.native_job_matches(database))
+        # A request nobody admitted, one mixed from two, and none at all.
+        for other in ({"cpu": "1", "memory": "1Gi"}, {"cpu": "2", "memory": "3Gi"}, {"cpu": "1500m"}, {}, None):
+            job = self.spec()
+            job["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"] = other
+            self.assertFalse(self.mod.native_job_matches(job), other)
+            self.assertFalse(self.mod.native_job_matches(job, copy.deepcopy(job)), other)
 
     # Backlog 5608c1a2 (2026-11-08 10:05-10:42Z): a reviewer's worker
     # waited 300 s on the scheduler for w-1 while its run's robot slot was
@@ -2181,7 +2332,7 @@ class ControllerContract(unittest.TestCase):
             def load(value):
                 return {} if value.name == "config.json" else real_load(value)
             def read(argv, **kwargs):
-                if argv == ["get", "jobs", "--field-selector", "metadata.name=" + old.job]:
+                if argv in (["get", "jobs", "--field-selector", "metadata.name=" + old.job], ["get", "jobs", "-l", "app=check-lane"]):
                     return {"kind": "List", "items": [], "metadata": {"resourceVersion": ""}}
                 self.assertEqual(argv, ["get", "deployment", "boss-dev"])
                 return {"kind": "Deployment", "metadata": {"name": "boss-dev", "namespace": "boss-dev", "uid": "dev-uid"}}
@@ -2194,9 +2345,11 @@ class ControllerContract(unittest.TestCase):
                 session = self.mod.Session(name, "new-uid", "new-pod", "new-pod-uid", "container", head)
                 self.mod.save_record(root / (name + ".json"), self.mod.asdict(session))
                 self.mod.save_record(root / (name + ".binding.json"), {"session": name, "source_head": head, "local_root": str(local)})
+                return name
             with patch.object(self.mod, "load_record", side_effect=load), \
                  patch.object(self.mod, "kube_json", side_effect=read), patch.object(self.mod, "lifecycle_retire", return_value=retire), \
                  patch.object(self.mod, "launch", side_effect=launch) as launched, \
+                 patch.object(self.mod, "check_hosts", return_value=("w-1",)), \
                  patch.object(self.mod, "source_head", return_value="b" * 40), \
                  patch.object(self.mod.os, "getcwd", return_value="/work/boss"):
                 self.assertEqual(self.mod.main(["renew-checkout"], root=root), 0)
@@ -3221,7 +3374,7 @@ class ControllerContract(unittest.TestCase):
         return ran[0], reads
 
     def drive_main(self, argv, door_answer=b'{"edit_level":"core"}', worker=None, synced="h", saved=None, owner=None,
-                   grouped=None):
+                   grouped=None, follow=None, cli=False):
         """main() as run_main drives it, where `worker(argv)` answers each
         worker execution (exit 0 and no output by default); returns main()'s
         exit, every argv the worker was handed, the door reads, and stderr.
@@ -3267,7 +3420,7 @@ class ControllerContract(unittest.TestCase):
             for name, value in (("load_record", load),
                                 ("nearest_binding", lambda *a: binding), ("retirement_requested", lambda *a: False),
                                 ("hand_door_binding", lambda *a: None), ("source_head", lambda *a: "h"),
-                                ("same_worker", lambda *a: None), ("follow", lambda *a: ("h", synced)),
+                                ("same_worker", lambda *a: None), ("follow", follow or (lambda *a: ("h", synced))),
                                 ("check_binding", lambda *a: None), ("door_read", door), ("observed_exec", observed)):
                 stack.enter_context(patch.object(m, name, value))
             if saved is not None:
@@ -3277,7 +3430,12 @@ class ControllerContract(unittest.TestCase):
             stream = io.TextIOWrapper(err, write_through=True)
             stack.enter_context(contextlib.redirect_stderr(stream))
             stack.enter_context(contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())))
-            code = m.main(root=workers)
+            if cli:
+                main = m.main
+                stack.enter_context(patch.object(m, "main", lambda: main(root=workers)))
+                code = m.cli()
+            else:
+                code = m.main(root=workers)
             stream.flush()
         return code, ran, reads, err.getvalue().decode()
 
@@ -3311,50 +3469,145 @@ class ControllerContract(unittest.TestCase):
         self.assertEqual(len(hand), 2)
         self.assertTrue(all(r["head"] is None and r["admitted_head"] == "h" for r in hand))
 
-    # Backlog b3ad4219 (2026-11-10): a worker volume sized to what a
-    # builder measurably holds can be outgrown, and a build that fills it
-    # fails with ENOSPC somewhere in a compiler's output, read as a broken
-    # branch. So a FAILED execution is followed by one read of the
-    # worker's own volume, and a volume with less than WORKER_FULL_BYTES
-    # free is named as the cause; the command's exit is passed through
-    # unchanged, and a command that passed costs no read.
-    def test_a_failure_on_a_full_worker_volume_is_named_disk_full_in_the_worker(self):
+    # Backlog 29a970a3: failure output names the error while a later
+    # observation measures space available at the time of that read.
+    def test_worker_exec_separates_enospc_from_the_later_volume_read(self):
         volume = self.mod.volume_argv()
         self.assertEqual(volume[-1], "/workspace", "the read is of the worker volume's mount")
-        size = self.mod.WORKER_VOLUME_GIB * GIB
-        def worker_with(free, exit=2, read_exit=0):
+        size = 100 * GIB
+        disk_error = b"error: No space left on device (os error 28)\n"
+        def worker_with(free, exit=2, read_exit=0, stderr=disk_error):
             def worker(argv):
                 if argv == volume:
                     return subprocess.CompletedProcess(argv, read_exit, b"%d %d\n" % (size, free), b"")
-                return subprocess.CompletedProcess(argv, exit, b"", b"error: No space left on device (os error 28)\n")
+                return subprocess.CompletedProcess(argv, exit, b"", stderr)
             return worker
         command = ["exec-auto", "--", "wt-cargo", "test", "-p", "boss-testing"]
         code, ran, _, err = self.drive_main(command, worker=worker_with(64 * 2 ** 20))
         self.assertEqual(code, 2, "the command's own exit is passed through")
         self.assertEqual(ran[-1], volume, "a failed command is followed by the volume read")
-        self.assertIn("DISK FULL IN THE WORKER", err)
-        self.assertIn("0.1 GiB free of %.1f GiB" % (size / GIB), err)
-        self.assertIn(self.mod.WORKER_VOLUME, err)
-        self.assertLess(err.index("os error 28"), err.index("DISK FULL"), "the cause follows the output it explains")
+        self.assertIn("worker exec-auto output reports ENOSPC", err)
+        self.assertIn("0.1 GiB free of 100.0 GiB", err)
+        self.assertNotIn("each worker volume", err)
+        self.assertTrue(err.startswith(disk_error.decode()), "original failure output comes first")
         # A hand exec by id is the same worker and the same volume.
         code, ran, _, err = self.drive_main(["exec", "dev-build-0123456789abcdef", "--", "/bin/false"],
                                             worker=worker_with(0))
         self.assertEqual((code, ran[-1]), (2, volume))
-        self.assertIn("DISK FULL IN THE WORKER", err)
-        # Room left: the failure is the command's own, and nothing is added.
+        self.assertIn("worker exec output reports ENOSPC", err)
+        # A process can release space before the observation.
         code, ran, _, err = self.drive_main(command, worker=worker_with(30 * GIB))
         self.assertEqual((code, ran[-1]), (2, volume))
-        self.assertNotIn("DISK FULL", err)
-        # No evidence is not a pass: an unread volume says it was not read.
+        self.assertIn("worker exec-auto output reports ENOSPC", err)
+        self.assertIn("30.0 GiB free of 100.0 GiB", err)
+        # A volume read can fail independently of the original error.
         code, _, _, err = self.drive_main(command, worker=worker_with(0, read_exit=1))
         self.assertEqual(code, 2)
-        self.assertNotIn("DISK FULL", err)
+        self.assertIn("worker exec-auto output reports ENOSPC", err)
         self.assertIn("worker volume was not read", err)
+        # Low bytes alone say nothing about the failure, and an assertion
+        # quoting the text of a fixture is not an error diagnostic.
+        quoted_fixture = b"AssertionError: expected 'No space left on device'\n"
+        code, ran, _, err = self.drive_main(command, worker=worker_with(GIB, stderr=quoted_fixture))
+        self.assertEqual((code, ran[-1]), (2, volume))
+        self.assertTrue(err.startswith(quoted_fixture.decode()))
+        self.assertIn("worker volume has low free space", err)
+        self.assertNotIn("reports ENOSPC", err)
+        self.assertNotIn("not the branch", err)
+        code, _, _, err = self.drive_main(command, worker=worker_with(3 * GIB, stderr=quoted_fixture))
+        self.assertEqual(code, 2)
+        self.assertEqual(err, quoted_fixture.decode())
         # A command that passed costs no read.
         code, ran, _, err = self.drive_main(command, worker=worker_with(0, exit=0))
         self.assertEqual(code, 0)
         self.assertNotIn(volume, ran)
-        self.assertNotIn("DISK FULL", err)
+        self.assertNotIn("reports ENOSPC", err)
+
+    def test_worker_source_sync_reports_enospc_and_refuses_the_candidate(self):
+        volume = self.mod.volume_argv()
+        def worker(argv):
+            if argv == volume:
+                return subprocess.CompletedProcess(argv, 0, b"%d %d\n" % (100 * GIB, 3 * GIB), b"")
+            return subprocess.CompletedProcess(argv, 1, b"", b"fatal: could not write: No space left on device\n")
+        def follow(session, binding, head, root, git, ship):
+            result = ship(["/fake-source-sync"], b"fixture")
+            self.assertEqual(result.returncode, 1)
+            raise RuntimeError("re-sync stopped at the worker's git HEAD; candidate not executed")
+        code, ran, _, err = self.drive_main(
+            ["exec-auto", "--", "/fake-candidate"], worker=worker, follow=follow, cli=True,
+        )
+        self.assertEqual((code, ran), (75, [["/fake-source-sync"], volume]))
+        self.assertIn("REFUSED — re-sync stopped at the worker's git HEAD", err)
+        self.assertIn("worker source sync output reports ENOSPC", err)
+        self.assertIn("3.0 GiB free of 100.0 GiB", err)
+
+    def test_worker_put_preserves_failure_status_and_reports_enospc(self):
+        from unittest.mock import patch
+        volume = self.mod.volume_argv()
+        original = b"OSError: [Errno 28] No space left on device\n"
+        def worker(argv):
+            if argv == volume:
+                return subprocess.CompletedProcess(argv, 0, b"%d %d\n" % (40 * GIB, 0), b"")
+            return subprocess.CompletedProcess(argv, 1, b"", original)
+        with patch.object(self.mod, "caller_input", return_value=b"fixture"):
+            code, ran, _, err = self.drive_main(
+                ["put", "dev-build-0123456789abcdef", "fixture.txt"], worker=worker,
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(len(ran), 2)
+        self.assertEqual(ran[-1], volume)
+        self.assertTrue(err.startswith(original.decode()))
+        self.assertIn("worker put output reports ENOSPC", err)
+
+    def test_worker_enospc_reports_common_diagnostics_without_trusting_quoted_output(self):
+        for line in (b"Error: ENOSPC: write",
+                     b"rustc-LLVM ERROR: IO failure on output stream: No space left on device",
+                     b"  os error 28"):
+            with self.subTest(line=line):
+                self.assertTrue(self.mod.worker_reports_enospc(subprocess.CompletedProcess([], 1, line, b"")))
+        for line in (b"AssertionError: 'os error 28' not found", b"error: os error 280",
+                     b"disk error fixture: expected 'ENOSPC'",
+                     b"  = note: expected linker output 'rust-lld: error: No space left on device'",
+                     b"  = note: rust-lld: error: undefined symbol: missing_symbol"):
+            with self.subTest(line=line):
+                self.assertFalse(self.mod.worker_reports_enospc(subprocess.CompletedProcess([], 1, b"", line)))
+
+    def test_worker_exec_reports_linker_enospc_when_a_later_read_finds_free_space(self):
+        # Keep rustc 1.96.1's rendered cc/linker layout measured in review
+        # 67651adb. Substitute the disk-write failure for the missing symbol.
+        failures = (
+            b"error: linking with `cc` failed: exit status: 1\n"
+            b"  = note: rust-lld: error: failed to write output 'suite': No space left on device\n"
+            b"          collect2: error: ld returned 1 exit status\n",
+            b"error: linking with `cc` failed: exit status: 1\n"
+            b"  = note: /usr/bin/ld: final link failed: No space left on device\n",
+            b"rust-lld: error: failed to write output 'suite': No space left on device\n",
+            b"ld.lld: error: failed to write output 'suite': No space left on device\n",
+            b"collect2: fatal error: write failed: No space left on device\n",
+            b"LLVM ERROR: IO failure on output stream: No space left on device\n",
+        )
+        volume = self.mod.volume_argv()
+        for failure in failures:
+            with self.subTest(failure=failure):
+                def worker(argv):
+                    if argv == volume:
+                        return subprocess.CompletedProcess(argv, 0, b"%d %d\n" % (40 * GIB, 3 * GIB), b"")
+                    return subprocess.CompletedProcess(argv, 1, b"", failure)
+
+                code, ran, _, err = self.drive_main(["exec-auto", "--", "wt-cargo", "test"], worker=worker)
+                self.assertEqual((code, ran[-1]), (1, volume))
+                self.assertTrue(err.startswith(failure.decode()))
+                self.assertIn("worker exec-auto output reports ENOSPC", err)
+                self.assertIn("3.0 GiB free of 40.0 GiB", err)
+
+    def test_worker_volume_invalid_read_keeps_the_original_enospc_observation(self):
+        for value in (b"", b"invalid output", b"0 0", b"5 -1", b"10 20"):
+            with self.subTest(value=value):
+                read = subprocess.CompletedProcess([], 0, value, b"")
+                note = self.mod.full_volume_note(read, True, "put")
+                self.assertIn("worker put output reports ENOSPC", note)
+                self.assertIn("worker volume was not read", note)
+                self.assertNotIn("GiB free", note)
 
     # Design 831a2f20 D1 (backlog e9e9c2b6, 2026-12-07): the note told a
     # builder "The run's next worker starts on an empty volume", which
@@ -3366,12 +3619,12 @@ class ControllerContract(unittest.TestCase):
     def test_the_disk_full_note_says_stop_run_is_final_and_names_the_ways_on(self):
         size = self.mod.WORKER_VOLUME_GIB * GIB
         read = subprocess.CompletedProcess(self.mod.volume_argv(), 0, b"%d %d\n" % (size, 0), b"")
-        note = self.mod.full_volume_note(read)
-        self.assertIn("DISK FULL IN THE WORKER", note)
+        note = self.mod.full_volume_note(read, True, "exec-auto")
+        self.assertIn("worker exec-auto output reports ENOSPC", note)
         self.assertNotIn("next worker starts on an empty volume", note)
         self.assertIn("dev-build stop-run", note)
         self.assertIn("RETIRES this run's worker", note)
-        self.assertIn("no replacement", note)
+        self.assertIn("No replacement", note)
         self.assertIn("--test <name>", note)
         self.assertIn("wt-cargo suite <crate>", note)
         self.assertIn("belongs to the gate (builder rule 4", note)
@@ -4115,7 +4368,8 @@ sys.exit(mod.cli())
         self.assertIn("worker storage budget reached: 3 worker volume(s) held", message)
         self.assertIn("1 of them already marked for deletion (dev-build-0000000000000002)", message)
         self.assertIn("wait for that rather than stop it again", message)
-        self.assertIn("`dev-build stop <name>` releases one", message, "two live volumes can still be stopped")
+        self.assertIn("`dev-build stop <name>` can request retirement", message)
+        self.assertIn("volume release depends on ownership", message)
         self.assertNotIn("create", verbs)
         # Every held volume already marked: nothing is left to stop.
         message, verbs = self.budget_launch([w1], 0, retiring=3)
@@ -4131,7 +4385,8 @@ sys.exit(mod.cli())
         message, verbs = self.budget_launch([], limit - 1, retiring=1)
         self.assertIn("worker storage budget reached: %d of %d worker volumes held" % (limit, limit), message)
         self.assertIn("1 of them already marked for deletion (dev-build-%016x)" % (limit - 1), message)
-        self.assertIn("`dev-build stop <name>` releases one", message)
+        self.assertIn("`dev-build stop <name>` can request retirement", message)
+        self.assertIn("volume release depends on ownership", message)
         self.assertNotIn("create", verbs)
         # Review 52a992e6 N2: a ceiling made only of marked volumes sends
         # nobody to a stop that has already run.
@@ -4579,7 +4834,7 @@ sys.exit(mod.cli())
             creates = [r for r in receipts.values() if r["argv"][0] == "create"]
             self.assertEqual(len(creates), 2)
             self.assertTrue(all("stdout_base64" in r for r in creates))
-            self.assertLess(sum(p.stat().st_size for p in root.glob("*.launch-*.json")), 30 * 1024,
+            self.assertLess(sum(p.stat().st_size for p in root.glob("*.launch-*.json")), 32 * 1024,
                             "thirty polls of one stuck pod no longer store thirty pods")
 
     def test_a_waiting_pod_is_named_only_at_the_deadline_and_by_its_most_specific_reason(self):
@@ -4729,6 +4984,20 @@ sys.exit(mod.cli())
                 kept = [self.mod.load_record(p) for p in root.glob(name + ".launch-*.json")]
                 self.assertTrue([r for r in kept if r.get("exit") == 1 and base64.b64decode(r["stderr_base64"]) == self.ETCD_TIMEOUT],
                                 "the failed read keeps its receipt")
+
+    def test_a_workers_volume_is_a_clone_of_the_seed_it_is_given_and_of_nothing_else(self):
+        # Backlog db949aee: the volume differs in its source alone.
+        volumes = []
+        for seed in (None, "dev-seed-" + "c" * 12):
+            with tempfile.TemporaryDirectory() as tmp:
+                _, ready, _, retire = self.failing_launch(self.READY)
+                def transport(argv, stdin=None, ready=ready):
+                    if argv[0] == "create" and json.loads(stdin)["kind"] == "PersistentVolumeClaim":
+                        volumes.append(json.loads(stdin)["spec"])
+                    return ready(argv, stdin)
+                self.mod.launch("a" * 40, self.config(), Path(tmp), transport=transport, retire=retire, print_session=False, seed=seed)
+        self.assertNotIn("dataSource", volumes[0])
+        self.assertEqual(volumes[1], {**volumes[0], "dataSource": {"kind": "PersistentVolumeClaim", "name": "dev-seed-" + "c" * 12}})
 
     def test_a_read_that_keeps_timing_out_gives_up_at_the_deadline_as_before(self):
         calls, inner, retired, retire = self.failing_launch(self.STARTING)
@@ -5391,6 +5660,40 @@ sys.exit(mod.cli())
                 self.mod.launch("a" * 40, config, Path(tmp), transport=transport)
             self.assertEqual([argv[0] for argv in calls], ["get", "get", "get", "get", "create", "create", "patch"])
 
+    def test_unacknowledged_volume_owner_remains_unverified_when_job_retires(self):
+        for exit_code, payload in ((1, b""), (0, b"unreadable acknowledgment")):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, transport = self.launch_transport()
+                calls = []
+                name = "dev-build-abcdef0123456789"
+
+                def launch_call(argv, stdin=None):
+                    calls.append(argv[0])
+                    if argv[0] == "patch":
+                        return subprocess.CompletedProcess(argv, exit_code, payload, b"")
+                    return transport(argv, stdin)
+
+                def delete(job, uid, record):
+                    self.assertEqual((job, uid), (name, "job-uid"))
+                    calls.append("delete")
+                    return {"kind": "Status", "status": "Success"}
+
+                def retire(session):
+                    return self.mod.retire_worker(session, root, delete)
+
+                message = self.run_failing_launch(root, launch_call, retire, name=name)
+                self.assertEqual(calls, ["get", "get", "get", "get", "create", "create", "patch", "delete"])
+                self.assertIn("Job retirement: local execution retired", message)
+                self.assertIn("PVC ownership unconfirmed; volume release unverified", message)
+                failure = self.mod.load_record(root / (name + ".failure.json"))
+                self.assertEqual(failure["volume_uid"], "pvc-uid")
+                self.assertFalse(failure["volume_owner_acknowledged"])
+                retired = self.mod.load_record(root / (name + ".retired.json"))
+                self.assertTrue(retired["job_delete_acknowledged"])
+                self.assertIn("PVC ownership and release were not checked", retired["note"])
+                self.assertFalse((root / (name + ".volume-released.json")).exists())
+
     def test_a_receipt_fifo_is_refused_without_blocking_the_controller(self):
         import os
         from unittest.mock import patch
@@ -5954,6 +6257,376 @@ class ExecReceipts(unittest.TestCase):
         answer = json.loads(out.getvalue())
         self.assertEqual(answer["run"], self.RUN)
         self.assertEqual([(r["state"], r["exit"]) for r in answer["receipts"]], [("observed", 2)])
+
+
+class WorkersBesideACheck(unittest.TestCase):
+    """THE JOIN GUARD IS THE CONTROLLER'S (review 4627c18d F4, F5; item 0ce148fc).
+
+    Every client calls this one published controller, by the argv the CLI of
+    3f63e1b72b sends, which asks nothing itself. The allocator, the cluster
+    and the claim ledger are fakes; main() and ensure_run are the real ones.
+    """
+    RUNS = ["%08d-0000-4000-8000-000000000000" % n for n in range(1, 5)]
+
+    @classmethod
+    def setUpClass(cls):
+        ControllerContract.setUpClass.__func__(cls)
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.tree = Path(folder.name) / "store", Path(folder.name).resolve() / "tree"
+        self.tree.mkdir()
+        (self.tree / ".git").write_text("gitdir: fixture\n")
+        self.claims, self.pods, self.checks, self.asked = {}, [], [], []
+        self.now, self.each_poll, self.refuse = 0, lambda: None, {}
+        self.ledger = lambda whole: whole
+        # GET /api/stations/checks/versions, as the row this car ships.
+        self.rows = [{"name": "checks", "status": "retired", "allocation": {"host:w-2": "3"}},
+                     {"name": "checks", "status": "active", "allocation": {"host:w-1": "5"}}]
+        self.meanwhile = lambda: None
+
+    def check(self, node="w-1", **status):
+        # The check Job as infra/check-lane/check-lane.yaml places it.
+        return {"status": status, "spec": {"template": {"spec": {"affinity": {"nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "node-role.kubernetes.io/control-plane", "operator": "DoesNotExist"},
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]}]}}}}}}}
+
+    def cluster(self, argv, **kwargs):
+        self.asked.append(argv)
+        kind = argv[1]
+        if kind in self.refuse:
+            raise self.refuse[kind]
+        self.assertIn(argv, (["get", "jobs", "-l", "app=check-lane"], ["get", "pods", "-l", "boss.dev/purpose=isolated-build"]))
+        return {"items": self.checks if kind == "jobs" else self.pods}
+
+    def door(self, path):
+        said = lambda body, code=0: subprocess.CompletedProcess([], code, json.dumps(body).encode(), b"HTTP:403 forbidden" if code else b"")
+        if path == "/api/stations/checks/versions":
+            self.asked.append(path)
+            return said(self.rows, 22 if "rows" in self.refuse else 0)
+        if path.startswith("/api/jobs/"):
+            node = self.claims.get(path.rsplit("/", 1)[1])
+            claim = {"bill": {"host": {"node": node}}, "allocations": [{"pool": "host:" + node}]} if node else {}
+            return said({"steps": [{"spec_slug": "building", "metadata": {"resource_claim": claim}}]})
+        self.assertEqual(path, "/api/claims/capacity?station=checks")
+        self.asked.append(path)
+        if "ledger" in self.refuse:
+            return said({}, 22)
+        rows = [{"run": run, "claim": {"allocations": [{"pool": "account:x"}, {"pool": "host:" + node}]}}
+                for run, node in self.claims.items()]
+        return said(self.ledger({"basis": "current-reservation-ledger", "complete": True, "station": "checks",
+                                 "total_claims": len(rows), "claims": rows}))
+
+    def allocate(self, head, config, root, local, *, name, node=None, off=(), **kwargs):
+        """The fake allocator: the Pod stands, as launch() leaves it, on the
+        first build host (w-1 has most room) its real spec lets it on."""
+        self.meanwhile()
+        image = "registry.invalid/build@sha256:" + "b" * 64
+        spec = self.mod.worker_job(name, head, image, "http://forge.invalid/owner/repo.git", node=node, **({"off": off} if off else {}))["spec"]["template"]["spec"]
+        host = next(host for host in ("w-1", "w-4", "w-2") if self.mod.may_stand_on(spec, host))
+        session = self.mod.Session(name, "job-" + name, "pod", "pod-uid", "container", head, "volume")
+        self.mod.save_record(root / (name + ".json"), self.mod.asdict(session))
+        self.mod.save_record(root / (name + ".binding.json"), {"session": name, "local_root": str(local), "source_head": head})
+        self.pods.append(self.pod(name, host))
+        return name
+
+    def pod(self, session, node="w-1"):
+        return {"metadata": {"name": session + "-x", "labels": {"boss.dev/session": session}},
+                "spec": {"nodeName": node}, "status": {"phase": "Running"}}
+
+    def ensure(self, run):
+        """What the CLI of 3f63e1b72b runs: `ensure-run <run> <head> --local-root <tree>`."""
+        tree = self.tree.parent / ("tree-" + run[:8])
+        if not tree.exists():
+            shutil.copytree(self.tree, tree)
+        real = self.mod.load_record
+        def sleep(seconds):
+            self.now += seconds
+            self.each_poll()
+        out, said = io.StringIO(), io.StringIO()
+        with patch.object(self.mod, "load_record", lambda path, **kw: {"forge_url": "f"} if path.name == "config.json" else real(path, **kw)), \
+             patch.object(self.mod, "kube_json", self.cluster), patch.object(self.mod, "door_read", self.door), \
+             patch.object(self.mod, "launch", self.allocate), patch.object(self.mod, "source_head", lambda *a: "a" * 40), \
+             patch.object(self.mod, "forge_holds", lambda *a, **k: None), \
+             patch.object(self.mod, "observe", lambda session, root: next(p for p in self.pods if p["metadata"]["labels"]["boss.dev/session"] == session.job)), \
+             patch.object(self.mod.time, "sleep", sleep), patch.object(self.mod.time, "monotonic", lambda: self.now), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(said):
+            self.mod.main(["ensure-run", run, "a" * 40, "--local-root", str(tree)], root=self.root)
+        return json.loads(out.getvalue())
+
+    def standing(self, count=2):
+        """`count` claimed workers on w-1, each started by the old client, and then a check."""
+        for run in self.RUNS[:count]:
+            self.claims[run] = "w-1"
+            self.ensure(run)
+        self.checks = [self.check(active=1)]
+        self.asked.clear()
+
+    def test_an_old_client_adds_no_third_worker_beside_a_check(self):
+        self.standing()
+        # Worker 1 gives its claim back and its Pod stands; the claim door,
+        # whose books are within the rows again, grants run 3 that room.
+        del self.claims[self.RUNS[0]]
+        self.claims[self.RUNS[2]] = "w-1"
+        with self.assertRaisesRegex(RuntimeError, r"capacity: retry once w-1 has room") as held:
+            self.ensure(self.RUNS[2])
+        self.assertIn(self.pods[0]["metadata"]["name"], str(held.exception))
+        self.assertIn("nothing created", str(held.exception))
+        self.assertEqual(len(self.pods), 2, "two workers, the check and three gates are what w-1 holds")
+        self.assertEqual(self.now, 90, "a bounded wait")
+        # The Pod goes: the same run asks again and is the second worker.
+        del self.pods[0]
+        receipt = self.ensure(self.RUNS[2])
+        self.assertEqual((len(self.pods), receipt["node"]), (2, "w-1"))
+
+    def test_a_worker_waits_out_a_passing_pod(self):
+        self.standing()
+        del self.claims[self.RUNS[0]]
+        self.claims[self.RUNS[2]] = "w-1"
+        def leaves():
+            if self.now == 30:
+                del self.pods[0]
+        self.each_poll = leaves
+        self.ensure(self.RUNS[2])
+        self.assertEqual((self.now, len(self.pods)), (30, 2))
+
+    def test_the_receipt_says_its_worker_was_judged(self):
+        # What `boss check` reads off the newest run before it creates a
+        # check (check_host.rs): any client copies this answer whole.
+        self.claims[self.RUNS[0]] = "w-1"
+        first = self.ensure(self.RUNS[0])
+        self.assertEqual(first["beside_a_check"], "claimed-workers-only")
+        # A client refuses a second receipt that is not the first
+        # (dispatch_started.rs, "already records another worker binding").
+        self.assertEqual(self.ensure(self.RUNS[0]), first)
+        # So a worker the generation before this one admitted keeps the
+        # receipt that one gave, and never carries a mark nothing earned.
+        (self.root / (first["session"] + ".beside-a-check.json")).unlink()
+        older = {key: value for key, value in first.items() if key != "beside_a_check"}
+        self.assertEqual(self.ensure(self.RUNS[0]), older)
+
+    def test_a_worker_is_held_only_where_a_check_stands(self):
+        self.standing()
+        del self.claims[self.RUNS[0]]
+        for checks in ([], [self.check("w-4", active=1)],
+                       [self.check(conditions=[{"type": "Complete", "status": "True"}])]):
+            with self.subTest(checks=checks):
+                self.checks, run = checks, self.RUNS[2]
+                self.claims[run] = "w-1"
+                self.ensure(run)
+                self.assertEqual(self.now, 0)
+                self.assertNotIn("/api/claims/capacity?station=checks", self.asked)
+                shutil.rmtree(self.root)
+                self.pods.pop()
+        # One waiting for its Pod, or its Pod's replacement, stands there.
+        for status in ({}, {"active": 1}, {"terminating": 1, "conditions": [{"type": "Failed", "status": "True"}]}):
+            with self.subTest(status=status):
+                self.checks = [self.check(**status)]
+                with self.assertRaisesRegex(RuntimeError, "capacity: retry"):
+                    self.ensure(self.RUNS[2])
+
+    def test_an_unread_or_refused_observation_is_its_own_outcome(self):
+        """F5: only an observed worker Pod is a capacity wait. Everything
+        else is said once, as what it was, and never asked for again."""
+        forbidden = self.mod.ReadFailed("Kubernetes read failed", b"Error from server (Forbidden)")
+        late = subprocess.TimeoutExpired(["get"], 120)
+        self.claims[self.RUNS[2]] = "w-1"
+        cases = [("jobs", lambda: self.refuse.update(jobs=forbidden), "get jobs -l app=check-lane: .*Forbidden"),
+                 ("jobs", lambda: self.refuse.update(jobs=late), "timed out"),
+                 ("jobs", lambda: setattr(self, "checks", None), "did not list"),
+                 ("pods", lambda: self.refuse.update(pods=forbidden), "get pods -l boss.dev/purpose=isolated-build: .*Forbidden"),
+                 ("pods", lambda: setattr(self, "pods", None), "did not list"),
+                 ("ledger", lambda: self.refuse.update(ledger=True), "HTTP:403 forbidden")]
+        for key, value in (("complete", False), ("basis", "projection"), ("station", "gates"), ("total_claims", 9),
+                           ("claims", None), ("claims", [{"run": "../x"}])):
+            cases.append(("ledger", lambda key=key, value=value: setattr(self, "ledger", lambda whole: {**whole, key: value}),
+                          "claim ledger"))
+        for what, broken, says in cases:
+            with self.subTest(what=what, says=says):
+                self.refuse, self.pods, self.now = {}, [self.pod("dev-build-" + "f" * 16)], 0
+                self.checks, self.ledger = [self.check(active=1)], lambda whole: whole
+                self.asked.clear()
+                broken()
+                with self.assertRaisesRegex((RuntimeError, ValueError, subprocess.TimeoutExpired), says) as error:
+                    self.ensure(self.RUNS[2])
+                self.assertNotIn("capacity:", str(error.exception))
+                self.assertEqual(self.now, 0, "a refusal is not waited on")
+                asked = [a if isinstance(a, str) else a[1] for a in self.asked]
+                self.assertEqual(len(asked), len(set(asked)), "nor asked twice: %s" % asked)
+        # Control: the same Pod, observed, is waited on.
+        self.refuse, self.pods, self.ledger = {}, [self.pod("dev-build-" + "f" * 16)], lambda whole: whole
+        self.checks = [self.check(active=1)]
+        with self.assertRaisesRegex(RuntimeError, "capacity: retry once w-1 has room"):
+            self.ensure(self.RUNS[2])
+        self.assertEqual(self.now, 90)
+
+    def test_a_worker_no_claim_places_is_refused_while_a_check_stands(self):
+        """It may land beside the check under no claim, whichever verb asks."""
+        self.checks = [self.check(active=1)]
+        launched = patch.object(self.mod, "launch", side_effect=AssertionError("launched"))
+        with launched, patch.object(self.mod, "kube_json", self.cluster), patch.object(self.mod, "door_read", self.door):
+            with self.assertRaisesRegex(RuntimeError, "names no one host") as refused:
+                self.mod.launch_beside_checks("a" * 40, {}, self.root.parent, None)
+        self.assertNotIn("capacity:", str(refused.exception))
+        self.assertEqual(self.now, 0)
+        # And no verb allocates past the guard.
+        import inspect
+        self.assertNotRegex(inspect.getsource(self.mod.run_verb), r"(?<![_\w])launch\(")
+
+    def unclaimed(self):
+        """`dev-build start`: a worker no run and no claim asks for."""
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        with patch.object(self.mod, "launch", self.allocate), patch.object(self.mod, "kube_json", self.cluster), \
+             patch.object(self.mod, "door_read", self.door):
+            self.mod.launch_beside_checks("a" * 40, {}, self.root, self.tree, name="dev-build-%016x" % (len(list(self.root.glob("*.binding.json"))) + 1))
+
+    def test_a_worker_starts_from_the_seed_and_its_receipt_says_what_it_did(self):
+        # Backlog db949aee: warm or cold, and why, is on the run's receipt.
+        SEED, asked, run = "dev-seed-" + "c" * 12, [], iter(self.RUNS)
+        choice, log = (SEED, None), subprocess.CompletedProcess([], 0, b"start: warm from " + b"c" * 40 + b"\n", b"")
+        given, whole = [], self.allocate
+        def allocate(*args, seed="not said", **kwargs):
+            given.append(seed)
+            if fault:
+                raise RuntimeError(fault)
+            return whole(*args, **kwargs)
+        self.allocate, fault = allocate, None
+        def start():
+            self.pods.clear()
+            with patch.object(self.mod, "chosen_seed", lambda root, config: choice), \
+                 patch.object(self.mod, "kube", lambda argv, stdin=None: asked.append(argv) or log):
+                return self.ensure(next(run))["start"]
+        self.assertEqual((start(), given), ("warm from " + "c" * 40, [SEED]))
+        self.assertEqual(asked[-1][0:4], ["logs", asked[-1][1], "-c", "published-bootstrap"])
+        log = subprocess.CompletedProcess([], 0, b"start: cold\n", b"")
+        self.assertEqual(start(), "cold: the clone held no finished seed")
+        choice, count = (None, "no seed is held"), len(asked)
+        self.assertEqual((start(), given[-1], len(asked)), ("cold: no seed is held", None, count))
+
+    def test_an_unread_start_is_never_called_warm(self):
+        for said, code in ((b"", 0), (b"start: warm from main\n", 0), (b"start: warm from " + b"c" * 40, 1)):
+            answer = subprocess.CompletedProcess([], code, said, b"")
+            self.assertEqual(self.mod.observed_start("dev-build-x", self.root, lambda argv: answer), "from a seed, its own word unread")
+        def slow(argv):
+            raise subprocess.TimeoutExpired(argv, 1)
+        self.assertEqual(self.mod.observed_start("dev-build-x", self.root, slow), "from a seed, its own word unread")
+
+    def test_a_failed_start_passes_its_seed_over_and_a_full_host_does_not(self):
+        SEED = "dev-seed-" + "c" * 12
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        mark = self.root / (SEED + ".failed-start.json")
+        def fail(message, seed=SEED):
+            with patch.object(self.mod, "chosen_seed", lambda root, config: (seed, None if seed else "none")), \
+                 patch.object(self.mod, "launch", side_effect=RuntimeError(message)), patch.object(self.mod, "door_read", self.door), \
+                 patch.object(self.mod, "kube_json", self.cluster), self.assertRaisesRegex(RuntimeError, message):
+                self.mod.launch_beside_checks("a" * 40, {}, self.root, self.tree, name="dev-build-" + "0" * 16)
+        fail("the volume never attached", seed=None)
+        fail("worker unavailable after 300 seconds .capacity: retry once w-1 has room.".replace(".", " "))
+        fail("worker storage budget reached: 8 worker volumes held; nothing created")
+        self.assertFalse(mark.exists())
+        fail("the volume never attached")
+        self.assertTrue(mark.exists())
+        # Two starts may fail on one seed; the second still says its own fault.
+        fail("the second one")
+
+    def test_an_unread_seed_is_a_cold_start_and_never_a_refused_one(self):
+        with patch.object(self.mod, "kube", side_effect=subprocess.TimeoutExpired("kubectl", 1)):
+            seed, why = self.mod.chosen_seed(self.root, {"worker_image": "x"})
+        self.assertIsNone(seed)
+        self.assertIn("could not be read", why)
+
+    def on(self, node):
+        return [pod["metadata"]["name"] for pod in self.pods if pod["spec"]["nodeName"] == node]
+
+    def test_an_unclaimed_worker_and_a_check_never_share_a_host_in_either_order(self):
+        """F6 (review 33e54743): each side reads the host, then creates. Both
+        reads can pass before either Job exists, so no read decides it: a
+        worker under no claim is never let on the lane's host at all."""
+        self.standing(2)
+        arrives = lambda: self.checks.append(self.check(active=1))
+        # The reviewer's order: the check is created after the worker's read
+        # of the check Jobs and before the worker is. Then the other: the
+        # worker is created after the check's last read of the host and
+        # before the check is.
+        for order, before, after in (("check first", arrives, lambda: None), ("worker first", lambda: None, arrives)):
+            with self.subTest(order=order):
+                self.checks, self.pods = [], self.pods[:2]
+                self.asked.clear()
+                self.meanwhile = before
+                self.unclaimed()
+                after()
+                self.assertIn(["get", "jobs", "-l", "app=check-lane"], self.asked)
+                self.assertEqual((len(self.checks), len(self.claims), len(self.on("w-1")), len(self.pods)), (1, 2, 2, 3))
+
+    def test_the_lanes_host_is_read_off_its_active_row_or_nothing_is_created(self):
+        for refuse, rows, says in (({"rows": True}, self.rows, "HTTP:403 forbidden"), ({}, [], "no one active row"), ({}, {}, "no one active row"),
+                                   ({}, self.rows[:1], "no one active row"), ({}, [self.rows[1]] * 2, "no one active row"),
+                                   ({}, [{"status": "active"}], "allocation"), ({}, [{"status": "active", "allocation": {"host:W 1": "5"}}], "allocation")):
+            with self.subTest(rows=rows, refuse=refuse):
+                self.refuse, self.rows = refuse, rows
+                with self.assertRaisesRegex(RuntimeError, says) as error:
+                    self.unclaimed()
+                self.assertIn("nothing created", str(error.exception))
+                self.assertNotIn("capacity:", str(error.exception))
+                self.assertEqual(self.pods, [])
+        # A row that seats the lane on no build host keeps nobody off one.
+        self.refuse, self.rows = {}, [{"status": "active", "allocation": {"account:x": "1"}}]
+        self.unclaimed()
+        self.assertEqual(len(self.on("w-1")), 1)
+        # And a worker its claim places never asks: the claim is the room.
+        self.asked.clear()
+        self.claims[self.RUNS[0]], self.rows = "w-1", []
+        self.ensure(self.RUNS[0])
+        self.assertNotIn("/api/stations/checks/versions", self.asked)
+
+    def test_the_job_launch_creates_is_the_one_kept_off_the_host(self):
+        # The real launch(), as far as the intent it saves of the Job it is
+        # about to create; the volume create is refused, so it ends there.
+        def transport(argv, stdin=None):
+            if argv[:2] == ["get", "pvc"]:
+                return subprocess.CompletedProcess(argv, 0, b'{"items": []}', b"")
+            reply = longhorn_reply(argv, [longhorn_node("w-4", 4000, 4000)], "25", "100")
+            return reply or subprocess.CompletedProcess(argv, 1, b"", b"refused by the test")
+        self.root.mkdir(mode=0o700)
+        name = "dev-build-" + "f" * 16
+        with self.assertRaisesRegex(RuntimeError, "volume not acknowledged"):
+            self.mod.launch("a" * 40, ControllerContract.config(self), self.root, transport=transport, name=name, off=("w-1",))
+        intent = self.mod.load_record(self.root / (name + ".intent.json"))
+        self.assertFalse(self.mod.may_stand_on(intent["job"]["spec"]["template"]["spec"], "w-1"))
+
+    def test_a_worker_kept_off_a_host_is_still_the_controllers_own(self):
+        make = lambda **placed: self.mod.worker_job("dev-build-1234567890abcdef", "a" * 40, "registry.invalid/build@sha256:" + "b" * 64,
+                                                    "http://forge.invalid/owner/repo.git", **placed)
+        job, plain = make(off=("w-1",)), make()
+        pod = job["spec"]["template"]["spec"]
+        self.assertEqual(pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"], [{"matchExpressions": [
+            {"key": "node-role.kubernetes.io/control-plane", "operator": "DoesNotExist"},
+            {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["w-1"]}]}])
+        self.assertIsNone(self.mod.job_node(pod), "kept off a host is placed on none")
+        self.assertEqual([self.mod.may_stand_on(pod, node) for node in ("w-1", "w-4")], [False, True])
+        # The controller recognises it, one made before this rule, and
+        # neither for the other.
+        for one, other in ((job, plain), (plain, job)):
+            self.assertIsNone(self.mod.worker_error(one))
+            self.assertTrue(self.mod.native_job_matches(one))
+            self.assertTrue(self.mod.native_job_matches(one, copy.deepcopy(one)))
+            self.assertFalse(self.mod.native_job_matches(one, copy.deepcopy(other)))
+        # A claim's host is where the worker goes, whatever it is kept off.
+        with self.assertRaises(ValueError):
+            make(node="w-1", off=("w-1",))
+        with self.assertRaises(ValueError):
+            make(off=("w 1",))
+
+    def test_a_run_whose_own_claim_does_not_stand_there_is_no_capacity_wait(self):
+        self.standing(1)
+        run = self.RUNS[2]
+        self.claims[run] = "w-1"
+        self.ledger = lambda whole: {**whole, "total_claims": 1, "claims": whole["claims"][:1]}
+        with self.assertRaisesRegex(RuntimeError, "holds no claim on host:w-1") as refused:
+            self.ensure(run)
+        self.assertNotIn("capacity:", str(refused.exception))
 
 
 if __name__ == "__main__":

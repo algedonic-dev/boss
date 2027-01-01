@@ -17,6 +17,19 @@ use boss_testing::TestDb;
 use chrono::{NaiveDate, Utc};
 use uuid::Uuid;
 
+boss_testing::adapters_agree! {
+    adapters {
+        in_memory => (InMemoryJobs::new(), ()),
+        postgres => {
+            let db = TestDb::new().await;
+            (boss_jobs::PgJobs::new(db.pool.clone()), db)
+        },
+    }
+    cases {
+        a_step_update_keeps_its_assurance_and_plugin_version,
+    }
+}
+
 fn job(id: JobId) -> Job {
     Job {
         id,
@@ -79,17 +92,4 @@ async fn a_step_update_keeps_its_assurance_and_plugin_version<R: JobsRepository>
         after.title, "Approve, in person",
         "{adapter}: the update itself landed"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_in_memory_adapter_keeps_a_steps_assurance() {
-    let repo = InMemoryJobs::new();
-    a_step_update_keeps_its_assurance_and_plugin_version(&repo, "in-memory").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_pg_adapter_keeps_a_steps_assurance() {
-    let db = TestDb::new().await;
-    let repo = boss_jobs::PgJobs::new(db.pool.clone());
-    a_step_update_keeps_its_assurance_and_plugin_version(&repo, "postgres").await;
 }

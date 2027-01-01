@@ -6,6 +6,7 @@
 // button row. Predicates without a metadata comparison stay
 // unlabeled dependency edges, exactly as before.
 import { describe, expect, it } from 'bun:test';
+import { routeFor } from './fork';
 import { workflowToDag } from './workflowToDag';
 
 const STEPS = [
@@ -53,5 +54,22 @@ describe('workflowToDag edge conditions', () => {
     expect(plain?.condition).toBeUndefined();
     const done = edge('build', 'closed');
     expect(done?.condition).toBeUndefined();
+  });
+
+  // The parser reads `==` as `=` (backlog da724be2), so a row may spell
+  // it either way; an ordering or a refusal is not a route.
+  it('reads a route in every spelling the parser takes, and in no other', () => {
+    const read = (op: string) => {
+      const steps = [
+        { title: 'triage', kind: 'task', ready_when: 'true' },
+        { title: 'build', kind: 'task', ready_when: `steps.triage.metadata.disposition${op}"build"` },
+      ];
+      return [
+        workflowToDag(steps as never).edges[0]?.condition?.value ?? null,
+        routeFor(steps, 'triage', 'disposition', 'build'),
+      ];
+    };
+    for (const op of [' = ', '=', ' == ', '==']) expect(read(op)).toEqual(['build', 'build']);
+    for (const op of [' != ', ' >= ', ' > ', ' === ']) expect(read(op)).toEqual([null, null]);
   });
 });

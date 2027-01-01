@@ -25,15 +25,16 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepStatus, Subject};
+use boss_core::actor::ActorId;
+use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus, Subject};
 use boss_core::port::EventBus;
-use boss_core::publisher::DomainPublisher;
+use boss_core::publisher::{DomainPublisher, EventStamp};
 use boss_jobs::InMemoryJobs;
 use boss_jobs::JobsRepository;
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::step_registry::StepRegistry;
 use boss_policy_client::{AccessTier, Action, Resource, Scope, User};
-use boss_policy_client::{FakePolicyClient, PolicyClient};
+use boss_policy_client::{Decision, FakePolicyClient, PolicyClient, PolicyClientError, Predicate};
 use boss_testing::RecordingEventBus;
 use chrono::NaiveDate;
 use http_body_util::BodyExt;
@@ -56,32 +57,74 @@ fn approver() -> User {
 }
 
 fn build_app() -> (Router, Arc<InMemoryJobs>) {
-    let policy: Arc<dyn PolicyClient> = Arc::new(
-        FakePolicyClient::builder()
-            .allow(ROLE, Action::Update, Resource::step(), Scope::All)
-            .allow(
-                ROLE,
-                Action::SignOff,
-                Resource::new(format!("step-signoff:{ROLE}")),
-                Scope::All,
-            )
-            .build(),
-    );
     let jobs = Arc::new(InMemoryJobs::new());
+    (app_over(jobs.clone(), Arc::new(allows())), jobs)
+}
+
+fn allows() -> FakePolicyClient {
+    FakePolicyClient::builder()
+        .allow(ROLE, Action::Update, Resource::step(), Scope::All)
+        .allow(
+            ROLE,
+            Action::SignOff,
+            Resource::new(format!("step-signoff:{ROLE}")),
+            Scope::All,
+        )
+        .build()
+}
+
+fn app_over(jobs: Arc<InMemoryJobs>, policy: Arc<dyn PolicyClient>) -> Router {
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
     let publisher = DomainPublisher::new(bus_dyn, "jobs");
     let state = JobsApiState {
         step_registry: Arc::new(StepRegistry::v1()),
         ..JobsApiState::minimal(
-            jobs.clone(),
+            jobs,
             bus,
             publisher,
             policy,
             Arc::new(boss_clock_client::WallClockClient),
         )
     };
-    (router(state), jobs)
+    router(state)
+}
+
+/// A policy that edits the step while it is asked about the signature.
+/// The route asks between its read of the step and its append, so this is
+/// an edit that lands in that gap.
+struct EditsWhileAsked {
+    allows: FakePolicyClient,
+    jobs: Arc<InMemoryJobs>,
+    step: StepId,
+}
+
+#[async_trait::async_trait]
+impl PolicyClient for EditsWhileAsked {
+    async fn check(
+        &self,
+        user: &User,
+        action: Action,
+        resource: Resource,
+    ) -> Result<Decision, PolicyClientError> {
+        if action == Action::SignOff {
+            let edit = json!({"decision": "changes requested"});
+            let stamp = EventStamp::new("jobs", ActorId::Human("emp-other".into()));
+            self.jobs
+                .merge_step_metadata_at(&self.step, edit.as_object().unwrap(), &stamp)
+                .await
+                .unwrap();
+        }
+        self.allows.check(user, action, resource).await
+    }
+
+    async fn scope_predicate(
+        &self,
+        user: &User,
+        resource: Resource,
+    ) -> Result<Predicate, PolicyClientError> {
+        self.allows.scope_predicate(user, resource).await
+    }
 }
 
 /// The content an approval signs: the decision and its instant sit
@@ -485,4 +528,27 @@ async fn a_claim_that_drops_the_run_edge_voids_the_stamps_it_moved() {
         1,
         "an idempotent re-claim is not an edit"
     );
+}
+
+/// A SIGNATURE ON A STEP THAT MOVED IS A 409, NAMING BOTH SHAPES (backlog
+/// 4174c4a9). The edit lands between the route's read and its append, so
+/// the approver is told to read the step again, and nothing is written.
+#[tokio::test]
+async fn a_signature_on_a_step_that_moved_under_it_is_refused() {
+    let jobs = Arc::new(InMemoryJobs::new());
+    let step = seed(&jobs, "00000000-0000-0000-0000-00000000c857").await;
+    let app = app_over(
+        jobs.clone(),
+        Arc::new(EditsWhileAsked {
+            allows: allows(),
+            jobs: jobs.clone(),
+            step: step.id,
+        }),
+    );
+    let (status, body) = sign(&app, &step).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let now = jobs.get_step(&step.id).await.unwrap().unwrap();
+    assert_eq!(body["signed_shape"], json!(step.shape_hash()), "{body}");
+    assert_eq!(body["current_shape"], json!(now.shape_hash()), "{body}");
+    assert!(now.sign_offs.is_empty(), "nothing was signed");
 }

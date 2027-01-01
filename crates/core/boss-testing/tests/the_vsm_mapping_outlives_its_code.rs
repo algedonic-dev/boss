@@ -1,19 +1,11 @@
-//! The VSM mapping must be in the record before the only code that
-//! speaks VSM leaves the tree.
+//! The decision record keeps the VSM mapping: the code that spoke it is
+//! gone.
 //!
-//! WHY THIS IS A TEST AND NOT A NOTE ON A PACKET. Backlog 6872efd4
-//! states the requirement as an ORDERING: write the mapping BEFORE the
-//! retirement cars land, "so there is never a window where the
-//! vocabulary is in neither the code nor the record". An ordering
-//! between two cars that no mechanism holds is a thing someone has to
-//! remember across days and across whoever picks the second car up —
-//! and the retirement car is the one with the momentum behind it,
-//! since deleting 2,586 lines is the visible win.
-//!
-//! So the ordering is enforced from the side that can be checked: if
-//! `boss-cybernetics` is gone from the tree, the decision record must
-//! carry the mapping. The retirement car cannot land alone; it lands
-//! either after this one or with it.
+//! `boss-cybernetics` was the only code that named the Viable System
+//! Model's levels. It has left the tree, so the record is the only copy
+//! of which BOSS concept plays each one (backlog 6872efd4). Until then
+//! this file also ordered the two changes; that arm went with the crate
+//! (backlog 9458ceef).
 //!
 //! Stafford Beer is the namesake and CLAUDE.md puts cybernetics first
 //! among the three founding lineages. Retiring the only S2
@@ -74,43 +66,4 @@ fn the_mapping_names_each_level_it_claims_to_map() {
         "the mapping must name the station as S2's mechanism and as the \
          successor the durable inbox is waiting on (design 8382bbb2)"
     );
-}
-
-/// The ordering rule itself, as a function so both arms can be proved.
-/// While the crate exists the vocabulary is in the code and the record
-/// is belt-and-braces; once it is gone the record is the only copy.
-fn mapping_is_required(vsm_code_exists: bool) -> bool {
-    !vsm_code_exists
-}
-
-#[test]
-fn the_rule_demands_the_record_exactly_when_the_code_is_gone() {
-    // Proved both ways, because the arm that matters cannot be
-    // exercised while boss-cybernetics is still in the tree — and a
-    // latch nobody has seen fire is the class this repo keeps filing.
-    assert!(
-        mapping_is_required(false),
-        "with the VSM code gone, the record must carry the mapping"
-    );
-    assert!(
-        !mapping_is_required(true),
-        "while the code carries the vocabulary the record is not the only copy"
-    );
-}
-
-#[test]
-fn the_ordering_holds_against_the_tree_as_it_stands() {
-    // THE ORDERING, enforced. This is the live application of the rule
-    // above: whatever the tree currently holds, the two must not both
-    // be absent.
-    let vsm_code = repo_root().join("crates/core/boss-cybernetics");
-    if mapping_is_required(vsm_code.exists()) {
-        assert!(
-            decision_record().contains(MAPPING_HEADING),
-            "boss-cybernetics has been retired and the decision record \
-             carries no VSM mapping — the vocabulary is now in neither \
-             the code nor the record, which is exactly the window \
-             backlog 6872efd4 exists to close"
-        );
-    }
 }

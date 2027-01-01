@@ -348,6 +348,9 @@ fn with_a_claude_seat_the_work_runs_in_its_seat_and_dev_starts_idle() {
         !dev_claude_sh().contains("seats.tsv"),
         "dev-claude.sh never reads the checkout's seat list for itself: the boot decided once"
     );
+    let unread = boot_seated(Some("registry-unavailable"));
+    assert_eq!(unread.argv, ["--remote-control", "boss-dev"]);
+    assert!(unread.log.contains("the published seats could not be read"));
 }
 
 /// The postStart lines that decide, once, where the drain runs — from
@@ -363,7 +366,7 @@ fn drain_seat_decision() -> String {
     let indent = lines[first].len() - lines[first].trim_start().len();
     let len = lines[first..]
         .iter()
-        .position(|l| l.trim() == "fi")
+        .position(|l| l.get(indent..) == Some("fi"))
         .expect("the decision closes with fi")
         + 1;
     lines[first..first + len]
@@ -376,10 +379,11 @@ fn drain_seat_decision() -> String {
 
 /// The decision itself (review ce8970ce N1, N2): claude@ works in its
 /// seat only when the switch is on AND the CHECKOUT's door can start
-/// seats AND its seat list holds that seat — the checkout,
+/// seats AND the published registry holds that seat — the checkout,
 /// because the seat runs the checkout's scripts, so a roll whose
 /// checkout predates `--boot` drains in dev exactly as before. Every
-/// other case leaves no file, which both boot scripts read as `dev`.
+/// other case leaves no file, except when the registry is unavailable.
+/// An unavailable read keeps the interactive drain idle until supervised boot.
 ///
 /// Under EITHER of the seat's names (821193b9): a roll during the rename
 /// boots this manifest on whichever seat list the checkout holds, and
@@ -387,25 +391,50 @@ fn drain_seat_decision() -> String {
 /// the other. A longer name is another seat.
 #[test]
 fn the_boot_gives_the_drain_to_the_seat_only_when_the_checkout_can_run_it() {
-    let seats_with =
-        "claude-factory claude claude@algedonic.dev infra/dev/factory-drain.md 600 - -\n";
+    let seats_with = "claude-factory claude agent-claude infra/dev/factory-drain.md 600 - -\n";
     let seats_before_the_rename =
-        "conductor claude claude@algedonic.dev infra/dev/drain.md 600 - -\n";
-    let seats_like_it = "conductor-extra claude a p 60 - -\nclaude-factory-b claude a p 60 - -\n";
+        "conductor claude agent-claude infra/dev/factory-drain.md 600 - -\n";
+    let seats_like_it =
+        "conductor-extra claude agent-claude p 60 - -\nclaude-factory-b claude a p 60 - -\n";
     let seats_without = "codex-factory codex agent-codex p 60 codex\n";
-    for (label, switch_on, boot_door, seats, want) in [
-        ("seated", true, true, seats_with, Some("claude-factory")),
+    for (label, switch_on, boot_door, seats, read_exit, want) in [
+        ("seated", true, true, seats_with, 0, Some("claude-factory")),
         (
             "a checkout from before the rename",
             true,
             true,
             seats_before_the_rename,
+            0,
             Some("claude-factory"),
         ),
-        ("a longer name", true, true, seats_like_it, None),
-        ("old checkout", true, false, seats_with, None),
-        ("no claude@ row", true, true, seats_without, None),
-        ("switch off", false, true, seats_with, None),
+        ("a longer name", true, true, seats_like_it, 0, None),
+        (
+            "another agent",
+            true,
+            true,
+            "claude-factory claude other p 60 - -",
+            0,
+            None,
+        ),
+        ("old checkout", true, false, seats_with, 0, None),
+        ("no claude@ row", true, true, seats_without, 0, None),
+        ("switch off", false, true, seats_with, 0, None),
+        (
+            "read failed",
+            true,
+            true,
+            "",
+            1,
+            Some("registry-unavailable"),
+        ),
+        (
+            "empty success",
+            true,
+            true,
+            "",
+            0,
+            Some("registry-unavailable"),
+        ),
     ] {
         let root = scratch_dir("drain-seat-decision");
         let work = root.join("work");
@@ -422,7 +451,14 @@ fn the_boot_gives_the_drain_to_the_seat_only_when_the_checkout_can_run_it() {
             "if [ \"${1:-}\" = --detached ]; then :; fi\n"
         };
         write_file(&dev.join("dev-session.sh"), door);
-        write_file(&dev.join("seats.tsv"), seats);
+        create_dir(&work.join("tools/bin"));
+        write_file(&work.join("published-seats"), seats);
+        write_exec(
+            &work.join("tools/bin/boss"),
+            &format!(
+                "#!/usr/bin/env bash\n[ \"$*\" = 'factory seats' ] || exit 2\ncat \"$(dirname \"$0\")/../../published-seats\"\nexit {read_exit}\n"
+            ),
+        );
         write_file(&work.join("drain-seat"), "stale\n");
         let script = root.join("decide.sh");
         let body = drain_seat_decision().replace("/work/", &format!("{}/", work.display()));

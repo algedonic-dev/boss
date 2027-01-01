@@ -229,6 +229,10 @@ pub(super) struct Report {
     /// The `gate_queue_place` writes this pass made — `{packet, place}`,
     /// a null place for a deletion — and any that failed, with the error.
     pub placed: Vec<Value>,
+    /// The move this pass finished or began to another host (design
+    /// ba7d80d1), `{packet, to, from_node, to_node}`, or its error. Empty
+    /// while the gates row declares no bound.
+    pub moved: Vec<Value>,
 }
 
 /// The retained reason the supervisor of one namespace gives a request
@@ -383,9 +387,9 @@ async fn annotate(
     }
 }
 
-/// The priority (`top_board::priority_of`, the number) of each item the
-/// waiting requests answer, read once per item for the bay line's order
-/// (backlog 64d960e7). NEVER FATAL, as the dock walk's own `item_ranks` is not:
+/// The rank (`urgent_first::answered_rank`) of each item the waiting
+/// requests answer, read once per item for the bay line's order (backlog
+/// 64d960e7), with the loans the line ranks cars and gate-runs by. NEVER FATAL, as the dock walk's own `item_ranks` is not:
 /// ordering decides who goes first, not who goes, so an item that cannot
 /// be read is recorded on the report and its request ranks standard.
 async fn item_ranks_on(
@@ -393,8 +397,22 @@ async fn item_ranks_on(
     rows: &[&Value],
     cars: &[Value],
     report: &mut Report,
-) -> std::collections::HashMap<String, boss_core::job::Priority> {
+) -> (
+    std::collections::HashMap<String, boss_core::job::Priority>,
+    boss_jobs::lent_rank::LentRanks,
+) {
     let mut ranks = std::collections::HashMap::new();
+    if rows.is_empty() {
+        return (ranks, Default::default());
+    }
+    let get = |path: String| async move { api(http, reqwest::Method::GET, &path, None).await };
+    let lent = crate::urgent_first::lent_ranks(&get)
+        .await
+        .inspect_err(|error| {
+            report.reads.push(json!({"operation":"bay-order-loans",
+                "error":format!("{error}; ranked by own and item priority")}));
+        })
+        .ok();
     for row in rows {
         let car = super::line_order::car_of(row, cars);
         let Some(item) = super::line_order::answered_item(row, car) else {
@@ -405,7 +423,10 @@ async fn item_ranks_on(
         }
         match api(http, reqwest::Method::GET, &format!("/api/jobs/{item}"), None).await {
             Ok(Some(packet)) => {
-                ranks.insert(item.to_owned(), crate::top_board::priority_of(&packet));
+                ranks.insert(
+                    item.to_owned(),
+                    crate::urgent_first::answered_rank(&packet, lent.as_ref()),
+                );
             }
             Ok(None) => report.reads.push(
                 json!({"operation":"bay-order-item","item":item,"error":"no document; ranked standard"}),
@@ -414,10 +435,16 @@ async fn item_ranks_on(
                 "error":format!("{error:#}; ranked standard")})),
         }
     }
-    ranks
+    (ranks, lent.unwrap_or_default())
 }
 
-async fn pages(http: &Doors<'_>, query: &str, report: &mut Report) -> Result<Vec<Value>> {
+/// Every row of one jobs list, or an error; never part of it. Also the
+/// read a new request counts the waiting ones from ([`super::host_queue`]).
+pub(super) async fn pages(
+    http: &Doors<'_>,
+    query: &str,
+    report: &mut Report,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut total = None;
     let mut ids = std::collections::HashSet::new();
@@ -521,9 +548,7 @@ async fn exact_branch(
     // launch until the conductor restarted. A timeout is a refusal naming
     // the read, never an answer — the request is retained and the next
     // pass reads again; dropping the read kills git (`kill_on_drop`).
-    let read = tokio::process::Command::from(command)
-        .kill_on_drop(true)
-        .output();
+    let read = command.into_async()?.kill_on_drop(true).output();
     let Ok(output) = tokio::time::timeout(EXACT_BRANCH_READ_LIMIT, read).await else {
         bail!(
             "exact source branch read timed out after {}s: git ls-remote origin HEAD {reference} \
@@ -753,7 +778,7 @@ async fn settle_never_launches(
 }
 
 /// Who a supervisor settle names as its writer, in the receipt itself.
-const SETTLED_BY: &str = "resident-supervisor";
+pub(super) const SETTLED_BY: &str = "resident-supervisor";
 
 /// A source run that has FINISHED is a refusal as permanent as a moved
 /// branch: the supervisor launches only under the exact OPEN run, and a
@@ -893,12 +918,73 @@ async fn pass_inner(
         bail!("gate capacity is zero");
     }
     let gates = pages(http, "kind=gate-run&status=open", report).await?;
-    pass_line(
+    let line = pass_line(
         http, checkout, namespace, max, now, send_clock, report, &gates,
     )
     .await?;
     annotate(http, &gates, report, now).await;
+    host_move::pass(http, namespace, now, &gates, line, report).await;
     Ok(())
+}
+
+/// Where the accepted request `row` stands in the line, or why it is not
+/// in it (design ba7d80d1). A request withdrawn in favour of a successor
+/// on another host never launches again, so it takes no place and counts
+/// ahead of nobody. A successor stands at the acceptance it inherited,
+/// and only once its original's own verdict says the move is whole
+/// ([`gate_move::handed_over`](boss_jobs::gate_move::handed_over)). Before
+/// that the change's car may still be the original's, and a successor
+/// launched or settled here would end holding no car, or be given one after
+/// it ended (review ba2585de F1). A refusal is retained, so neither end is
+/// dropped in silence.
+async fn line_key_on(
+    http: &Doors<'_>,
+    row: &Value,
+    submission: &model::Submission,
+    receipt: &Receipt,
+    report: &mut Report,
+) -> Result<boss_jobs::gate_move::LineKey> {
+    use boss_jobs::gate_move;
+    let job = |row: &Value| -> Result<boss_core::job::Job> {
+        serde_json::from_value(row.clone()).context("gate-run is unreadable")
+    };
+    if row.pointer("/metadata/gate_orphan_claim").is_some()
+        && let Some(moved) = gate_move::departed(&job(row)?).map_err(anyhow::Error::msg)?
+    {
+        bail!(
+            "moved from {} to {} as gate-run {}; it holds no place, and its close is owed",
+            moved.from_node,
+            moved.to_node,
+            moved.to
+        );
+    }
+    let key = gate_move::line_key(&receipt.job, receipt).map_err(anyhow::Error::msg)?;
+    if let Some(moved) = gate_move::arrived(submission).map_err(anyhow::Error::msg)? {
+        // The original's own retained acceptance, not the copy of it.
+        let (_, first, original) = submission::accepted_on(http, &moved.from.to_string()).await?;
+        report.reads.push(
+            json!({"operation":"inherited-place","packet":submission.intent.packet,
+            "from":moved.from,"accepted_at":first.applied_at,
+            "read":read_digest("moved-original",&original)}),
+        );
+        if first.applied_at != key.accepted_at {
+            bail!(
+                "inherits a place at {}, and gate-run {} was accepted at {}",
+                key.accepted_at,
+                moved.from,
+                first.applied_at
+            );
+        }
+        gate_move::confirmed(&moved, &job(&original)?).map_err(anyhow::Error::msg)?;
+        if !gate_move::handed_over(&moved, &original) {
+            bail!(
+                "its move from gate-run {} is not finished: that gate-run's verdict is owed, and \
+                 this one is neither launched nor settled before it",
+                moved.from
+            );
+        }
+    }
+    Ok(key)
 }
 
 async fn pass_line(
@@ -910,7 +996,8 @@ async fn pass_line(
     send_clock: SendClock<'_>,
     report: &mut Report,
     gates: &[Value],
-) -> Result<()> {
+) -> Result<host_move::Line> {
+    let mut left = host_move::Line::default();
     let mut accepted = Vec::new();
     for row in gates {
         let Some(metadata) = row.get("metadata") else {
@@ -932,14 +1019,17 @@ async fn pass_line(
                     "event_id":receipt.event_id,
                     "receipt":read_digest("acceptance-receipt",&serde_json::to_value(&receipt)?)}));
                 if submission.intent.namespace!=namespace {report.retained.push(json!({"packet":packet,"reason":OTHER_NAMESPACE}));continue;}
-                accepted.push((receipt.applied_at,packet.to_owned(),submission));
+                match line_key_on(http,row,&submission,&receipt,report).await {
+                    Ok(key)=>accepted.push((key,packet.to_owned(),submission)),
+                    Err(error)=>report.retained.push(json!({"packet":packet,"reason":format!("{error:#}")})),
+                }
             }
             Err(error)=>report.retained.push(json!({"packet":packet,"reason":format!("unreadable original submission: {error:#}")})),
         }
     }
-    accepted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    accepted.sort_by_key(|request| request.0);
     if accepted.is_empty() {
-        return Ok(());
+        return Ok(left);
     }
     // THE GATES HOLD (backlog 95401d82): a declared quiet window on the
     // gate volume. Every accepted request stays in line, its retained
@@ -958,7 +1048,7 @@ async fn pass_line(
         report.retained.extend(kept_back);
     }
     let Some(anchor) = accepted.first().map(|(_, packet, _)| packet.clone()) else {
-        return Ok(());
+        return Ok(left);
     };
     let policy = staging::policy_on(http).await?;
     report
@@ -980,6 +1070,7 @@ async fn pass_line(
     report
         .reads
         .push(json!({"operation":"current-gate-bays","station":gates_row}));
+    left.station = Some(gates_row);
     let trains = pages(http, "kind=pr-train&status=open", report).await?;
     let cars = pages(http, "kind=ship-a-change&status=open", report).await?;
     let main_ahead = if hold.is_none() {
@@ -1176,9 +1267,9 @@ async fn pass_line(
         .map(|(_, packet, _)| packet.as_str())
         .filter_map(row_of)
         .collect();
-    let ranks = item_ranks_on(http, &ranked_rows, &cars, report).await;
+    let (ranks, lent) = item_ranks_on(http, &ranked_rows, &cars, report).await;
     let standing_of = |packet: &str, at: chrono::DateTime<chrono::Utc>| match row_of(packet) {
-        Some(row) => super::line_order::standing(row, &cars, &ranks, at, now, bound_mins),
+        Some(row) => super::line_order::standing(row, &cars, &ranks, &lent, at, now, bound_mins),
         None => super::line_order::Standing {
             tier: super::line_order::Tier::Arrival,
             why: "its packet was not in this pass's read, so by age".into(),
@@ -1186,11 +1277,21 @@ async fn pass_line(
     };
     let mut line: Vec<_> = accepted
         .into_iter()
-        .map(|(at, packet, submission)| (standing_of(&packet, at), at, packet, submission))
+        .map(|(key, packet, submission)| {
+            (
+                standing_of(&packet, key.accepted_at),
+                key,
+                packet,
+                submission,
+            )
+        })
         .collect();
-    line.sort_by(|a, b| (a.0.tier, a.1, &a.2).cmp(&(b.0.tier, b.1, &b.2)));
+    // The key's own order within a tier, never the packet's id: a moved
+    // request's tie is its original's (review 2504a449 F1).
+    line.sort_by_key(|request| (request.0.tier, request.1));
     let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
-    for (standing, accepted_at, packet, submission) in line {
+    for (standing, key, packet, submission) in line {
+        let accepted_at = key.accepted_at;
         // A request that has waited past the bound counts no dock claim
         // ahead of itself; a waiting train still does (backlog 7c2ad89b).
         // The same bound put it in the front tier above, so the requests
@@ -1275,7 +1376,7 @@ async fn pass_line(
                     bail!("queued gate {packet} no longer matches an eligible CI step on train {train_id}");
                 }
             }
-            source_claim::verify(http, source, &submission.submitted_by, &mut report.reads)
+            source_claim::verify_on(http, &submission, &mut report.reads)
                 .await
                 .map_err(source_run_ended)?;
             exact_branch(
@@ -1438,16 +1539,22 @@ async fn pass_line(
                         }
                     }
                 }
-                None => report
-                    .retained
-                    .push(json!({"packet":packet,"reason":format!("{error:#}")})),
+                None => {
+                    report
+                        .retained
+                        .push(json!({"packet":packet,"reason":format!("{error:#}")}));
+                    // Refused by its own host's bays alone: this one may move.
+                    if error.is::<super::bay::NoGateBay>() {
+                        left.full.push((packet, accepted_at));
+                    }
+                }
             },
         }
     }
     for waiting in &mut report.waiting {
         waiting["oldest_accepted_at"] = json!(oldest);
     }
-    Ok(())
+    Ok(left)
 }
 
 #[cfg(test)]

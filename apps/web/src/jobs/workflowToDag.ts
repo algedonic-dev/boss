@@ -9,6 +9,7 @@
 // A predicate that names the same upstream twice is one dependency, so we
 // dedupe references here; `StepDag` also dedupes edges defensively.
 
+import { EQUALS } from './fork';
 import type { DagNode, DagEdge } from './StepDag.svelte';
 
 type DagStep = {
@@ -64,7 +65,7 @@ export function workflowToDag(steps: ReadonlyArray<DagStep>): {
         // the edge (TriageFlow). Predicates without a comparison stay
         // plain dependency edges.
         const cond = new RegExp(
-          `steps\\.${src}\\.metadata\\.([a-zA-Z0-9_-]+)\\s*=\\s*"([^"]+)"`,
+          `steps\\.${src}\\.metadata\\.([a-zA-Z0-9_-]+)${EQUALS}"([^"]+)"`,
         ).exec(s.ready_when ?? '');
         if (cond) {
           edge.label = cond[2]!;

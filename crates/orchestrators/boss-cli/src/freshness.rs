@@ -40,6 +40,12 @@
 //! branch was gated against one trunk and judged fresh against another.
 //! If `origin` ever stops being the forge for this verb, it changes in
 //! one place for the whole verb, not for this module alone.
+//!
+//! The gate, park, and rerail freshness reads leave the checkout's
+//! tracking ref alone. Local door and proof guards compare against the
+//! last fetched `refs/remotes/origin/main`. The reclaim sidecar's hourly
+//! pass fast-forwards the shared checkout to that existing ref. It has
+//! no forge credential and does not fetch.
 
 use std::path::Path;
 
@@ -168,6 +174,15 @@ pub(crate) fn observe_with_head(
     branch: &str,
     expected_head: Option<&str>,
 ) -> BaseObservation {
+    observe_in_namespace(repo, branch, expected_head, &private_prefix())
+}
+
+fn observe_in_namespace(
+    repo: &Path,
+    branch: &str,
+    expected_head: Option<&str>,
+    own: &str,
+) -> BaseObservation {
     // INTO REFS OF THIS READ'S OWN, NOT `refs/remotes/origin/*` (backlog
     // eee3bc52). git updates a ref by compare and swap, so when main has
     // moved, overlapping fetches of the SHARED tracking ref — two
@@ -189,21 +204,14 @@ pub(crate) fn observe_with_head(
     // Precisely the two refs, so a big repository does not pay for a
     // full fetch, and so a branch missing from the forge fails HERE with
     // a reason rather than answering off a stale remote-tracking ref.
-    let own = private_prefix();
     let main_ref = format!("{own}/main");
     let head_ref = format!("{own}/head");
-    let fetched = git_line(
+    let fetched = fetch_into_private_refs(
         repo,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "origin",
-            &format!("+refs/heads/main:{main_ref}"),
-            &format!("+refs/heads/{branch}:{head_ref}"),
-        ],
+        branch,
+        &main_ref,
+        &head_ref,
+        crate::dispatch_launch::FETCH_BOUND,
     );
     let obs = match fetched {
         Ok(_) => read_base(repo, &main_ref, &head_ref, expected_head),
@@ -216,10 +224,103 @@ pub(crate) fn observe_with_head(
     // The objects stay; only the names go. A delete that fails leaves a
     // ref no one reads under a name no one reuses — the cost is objects
     // kept from gc, not a wrong answer — so it is not the read's verdict.
-    for r in [&main_ref, &head_ref] {
-        let _ = git(repo, &["update-ref", "-d", r]);
+    let failures: Vec<_> = [&main_ref, &head_ref]
+        .into_iter()
+        .filter_map(|name| git_line(repo, &["update-ref", "-d", name]).err())
+        .collect();
+    if !failures.is_empty() {
+        tracing::warn!(
+            cleanup_failures = failures.len(),
+            details = %failures.join(" | "),
+            "freshness ref cleanup failed"
+        );
     }
     obs
+}
+
+fn fetch_into_private_refs(
+    repo: &Path,
+    branch: &str,
+    main_ref: &str,
+    head_ref: &str,
+    bound: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::{Read, Seek};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    let main = format!("+refs/heads/main:{main_ref}");
+    let head = format!("+refs/heads/{branch}:{head_ref}");
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "origin",
+        &main,
+        &head,
+    ];
+    // The synchronous reader can wait for the leader without filling a
+    // pipe or waiting for a transport helper to close one.
+    let diagnostic_error = |error| format!("capturing git fetch origin diagnostics: {error}");
+    let mut diagnostics = tempfile::tempfile().map_err(diagnostic_error)?;
+    let mut git = crate::git_auth::command();
+    git.arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(diagnostics.try_clone().map_err(diagnostic_error)?);
+    git.bare().process_group(0);
+    let mut child = git
+        .spawn()
+        .map_err(|error| format!("running git fetch origin in {}: {error}", repo.display()))?;
+    let mut group = crate::dispatch_launch::StopOnDrop(Some(child.id()));
+    let deadline = Instant::now() + bound;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("waiting for git fetch origin: {error}"))?
+        {
+            group.0 = None;
+            break status;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // Stop the transport while the leader still owns the group.
+            drop(group);
+            let reason = format!(
+                "git fetch origin did not finish within {}s",
+                bound.as_secs_f32()
+            );
+            child
+                .wait()
+                .map_err(|error| format!("{reason}; reaping git: {error}"))?;
+            return Err(reason);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    diagnostics.rewind().map_err(diagnostic_error)?;
+    let mut stderr = Vec::new();
+    diagnostics
+        .take(4096)
+        .read_to_end(&mut stderr)
+        .map_err(diagnostic_error)?;
+    git_output_line(
+        Ok(Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        }),
+        &args,
+    )
+    .map(|_| ())
 }
 
 /// A ref namespace no other read, process or account will name: the
@@ -312,7 +413,7 @@ fn read_base(repo: &Path, main: &str, head: &str, expected_head: Option<&str>) -
 pub(crate) const FRESHNESS_ENV: &str = "BOSS_DOOR_FRESHNESS";
 
 /// Where [`observe`] fetches what it reads (backlog eee3bc52).
-const PRIVATE_REFS: &str = "refs/boss-freshness";
+pub(crate) const PRIVATE_REFS: &str = "refs/boss-freshness";
 
 /// Has the operator silenced the freshness question for this process?
 pub(crate) fn freshness_silenced() -> bool {
@@ -465,6 +566,7 @@ pub(crate) enum BaseGuard {
 /// and how many of the car's commits it replayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Rebased {
+    main_head: String,
     pub old_head: String,
     pub new_head: String,
     pub replayed: usize,
@@ -483,6 +585,18 @@ pub(crate) struct Rebased {
 }
 
 impl Rebased {
+    /// Identify both sides against the main commit the replay actually used.
+    /// The shared tracking ref can be stale or move during the gate command.
+    pub(crate) fn replay_patch_ids(
+        &self,
+        repo: &Path,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        Ok((
+            car_patch_ids(repo, &self.main_head, &self.old_head)?,
+            car_patch_ids(repo, &self.main_head, &self.new_head)?,
+        ))
+    }
+
     /// What `boss gate --rebase` prints of the move, and what the
     /// builder's own worktree, still at the old head, does next.
     ///
@@ -831,6 +945,45 @@ fn clear_leftover(path: &Path) -> anyhow::Result<()> {
 }
 
 fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
+    // A concurrent fetch can change the shared tracking refs even after
+    // this fetch succeeds (733b8bf3 N3). Snapshot both forge heads once
+    // and pin those objects until the attempt finishes. The branch lease
+    // must bind the same commit used to calculate the replay.
+    let own = private_prefix();
+    let main_ref = format!("{own}/main");
+    let head_ref = format!("{own}/head");
+    let result = (|| {
+        fetch_into_private_refs(
+            repo,
+            branch,
+            &main_ref,
+            &head_ref,
+            crate::dispatch_launch::FETCH_BOUND,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let resolve = |name: &str| {
+            git_line(
+                repo,
+                &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
+            )
+            .map_err(anyhow::Error::msg)
+        };
+        replay_from_heads(repo, branch, resolve(&main_ref)?, resolve(&head_ref)?)
+    })();
+    for name in [&main_ref, &head_ref] {
+        if let Err(error) = git_line(repo, &["update-ref", "-d", name]) {
+            tracing::warn!(%error, "replay ref cleanup failed");
+        }
+    }
+    result
+}
+
+fn replay_from_heads(
+    repo: &Path,
+    branch: &str,
+    main_head: String,
+    old_head: String,
+) -> anyhow::Result<Replay> {
     use anyhow::{Context, bail};
     let git = |args: &[&str]| -> anyhow::Result<std::process::Output> {
         let mut cmd = crate::git_auth::command();
@@ -844,44 +997,22 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
         }
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
-    ok(
-        &git(&[
-            "fetch",
-            "-q",
-            "origin",
-            "main",
-            &format!("refs/heads/{branch}"),
-        ])?,
-        "fetching main and the branch",
-    )?;
-    let old_head = ok(
-        &git(&["rev-parse", &format!("origin/{branch}")])?,
-        "reading the branch's forge head",
-    )?;
-    let main_head = ok(&git(&["rev-parse", "origin/main"])?, "reading origin/main")?;
     let commits = ok(
-        &git(&[
-            "rev-list",
-            "--reverse",
-            &format!("origin/main..origin/{branch}"),
-        ])?,
+        &git(&["rev-list", "--reverse", &format!("{main_head}..{old_head}")])?,
         "listing the car's commits",
     )?;
     let commits: Vec<&str> = commits.lines().filter(|l| !l.is_empty()).collect();
     let merge_base = ok(
-        &git(&["merge-base", "origin/main", &format!("origin/{branch}")])?,
+        &git(&["merge-base", &main_head, &old_head])?,
         "reading the merge-base",
     )?;
     let behind = ok(
-        &git(&[
-            "rev-list",
-            "--count",
-            &format!("origin/{branch}..origin/main"),
-        ])?,
+        &git(&["rev-list", "--count", &format!("{old_head}..{main_head}")])?,
         "counting how far behind",
     )?;
     if behind.trim() == "0" {
         return Ok(Replay::Settled(Rebased {
+            main_head,
             old_head: old_head.clone(),
             new_head: old_head,
             replayed: 0,
@@ -902,11 +1033,7 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
     // merge, re-gated, is the evidence a replay gives, trains squash, and
     // nothing is force-pushed. Only a conflict stops for a human.
     let merges = ok(
-        &git(&[
-            "rev-list",
-            "--merges",
-            &format!("origin/main..origin/{branch}"),
-        ])?,
+        &git(&["rev-list", "--merges", &format!("{main_head}..{old_head}")])?,
         "listing the car's merge commits",
     )?;
     let merge_forward = merges.lines().any(|l| !l.is_empty());
@@ -1192,10 +1319,8 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
     let pushed = crate::door_env::NoTokenInReach::new().and_then(|no_token| {
         let mut push = crate::git_auth::command_to(url.as_deref().unwrap_or_default());
         push.arg("-C").arg(&tmp_str).args(&push_args);
-        no_token
-            .unrouted(&mut push)
-            .output()
-            .context("pushing the replayed branch")
+        no_token.unrouted(push.bare());
+        push.output().context("pushing the replayed branch")
     });
     cleanup(&git);
     let push = pushed?;
@@ -1255,6 +1380,7 @@ fn replay_once(repo: &Path, branch: &str) -> anyhow::Result<Replay> {
         _ => {}
     }
     Ok(Replay::Settled(Rebased {
+        main_head,
         old_head,
         new_head,
         // Skipped and dropped commits both count against the total.
@@ -1819,24 +1945,92 @@ mod tests {
     #[test]
     fn a_clean_replay_keeps_the_cars_patch_ids() {
         let f = Forge::build("boss-cli-freshness-patch-ids");
+        let forge = f.clone.parent().expect("clone has a parent").join("forge");
         let head = |r: &str| {
             String::from_utf8_lossy(&Forge::git(&f.clone, &["rev-parse", r]).stdout)
                 .trim()
                 .to_string()
         };
+        let shared_main = head("origin/main");
         let old_head = head("origin/car/disjoint");
         let other = car_patch_ids(&f.clone, "origin/main", &head("origin/car/overlaps"))
             .expect("the other car's list");
         let before = car_patch_ids(&f.clone, "origin/main", &old_head).expect("the old list");
+        boss_testing::scratch::write_file(&forge.join("later.rs"), "fn later() {}\n");
+        Forge::git(&forge, &["add", "later.rs"]);
+        Forge::git(
+            &forge,
+            &["commit", "-qm", "train: main moves after the clone"],
+        );
+        let forge_main = git_line(&forge, &["rev-parse", "main"]).expect("forge main");
+        assert_ne!(forge_main, shared_main, "the clone's tracking ref is stale");
         let done = rebase_onto_main(&f.clone, "car/disjoint").expect("a clean replay");
         assert_ne!(done.new_head, old_head);
-        Forge::git(&f.clone, &["fetch", "-q", "origin"]);
-        let after = car_patch_ids(&f.clone, "origin/main", &done.new_head).expect("the new list");
+        assert_eq!(
+            head("origin/main"),
+            shared_main,
+            "private replay leaves the tracking ref alone"
+        );
+        assert_eq!(done.main_head, forge_main);
+        let (recorded_before, after) = done.replay_patch_ids(&f.clone).expect("the replay lists");
         assert_eq!(before.len(), 1);
-        assert_eq!(before, after, "a clean replay keeps every patch-id");
+        assert_eq!(
+            before, recorded_before,
+            "the record identifies the original car"
+        );
+        assert_eq!(
+            recorded_before, after,
+            "a clean replay keeps every patch-id"
+        );
         assert_ne!(before, other, "another change is another list");
         let none = car_patch_ids(&f.clone, "origin/main", &head("origin/car/exactly-on-main"));
         assert!(none.is_err(), "no commit is no list: {none:?}");
+    }
+
+    #[test]
+    fn a_replay_uses_fresh_heads_even_with_the_shared_main_ref_locked() {
+        let f = Forge::build("boss-cli-freshness-rebase-locked");
+        let forge = f.clone.parent().expect("clone has a parent").join("forge");
+        let rev = |dir: &Path, reference: &str| {
+            git_line(dir, &["rev-parse", reference]).expect("fixture revision")
+        };
+        let shared_main = rev(&f.clone, "refs/remotes/origin/main");
+        boss_testing::scratch::write_file(&forge.join("later.rs"), "fn later() {}\n");
+        Forge::git(&forge, &["add", "."]);
+        Forge::git(&forge, &["commit", "-qm", "train: main moves again"]);
+        let forge_main = rev(&forge, "refs/heads/main");
+        assert_ne!(forge_main, shared_main);
+
+        let branch = "car/disjoint";
+        let remote_branch = "refs/heads/car/disjoint";
+        let shared_branch = rev(&f.clone, "refs/remotes/origin/car/disjoint");
+        Forge::git(&forge, &["checkout", "-q", branch]);
+        Forge::git(
+            &forge,
+            &["commit", "--allow-empty", "-qm", "car adds a commit"],
+        );
+        Forge::git(&forge, &["checkout", "-q", "main"]);
+        let forge_branch = rev(&forge, remote_branch);
+        assert_ne!(forge_branch, shared_branch);
+
+        let lock = f.clone.join(".git/refs/remotes/origin/main.lock");
+        boss_testing::scratch::write_file(&lock, "another fetch owns this lock\n");
+        let done = rebase_onto_main(&f.clone, branch).expect("a clean replay under the lock");
+
+        assert_eq!(
+            done.old_head, forge_branch,
+            "the push starts at the fetched head"
+        );
+        assert_eq!(rev(&forge, remote_branch), done.new_head);
+        assert_eq!(rev(&f.clone, &format!("{}^", done.new_head)), forge_main);
+        assert_eq!(rev(&f.clone, "refs/remotes/origin/main"), shared_main);
+        let remaining = git_line(
+            &f.clone,
+            &["for-each-ref", "--format=%(refname)", PRIVATE_REFS],
+        )
+        .expect("list private refs");
+        assert!(remaining.is_empty(), "leaked private refs {remaining}");
+        assert!(!f.clone.join(".git/FETCH_HEAD").exists());
     }
 
     /// `--rebase`: a stale car's commits are replayed onto origin/main in a
@@ -1929,8 +2123,11 @@ mod tests {
         if let Some(clone) = std::env::var_os(INNER) {
             // The forge itself, an http remote, is still handed the header.
             let carries = |url| {
-                let git = crate::git_auth::command_to(url);
-                git.get_envs().any(|(k, _)| k == "GIT_CONFIG_COUNT")
+                let out = crate::git_auth::command_to(url)
+                    .args(["config", "--get", "http.http://forge.test/.extraHeader"])
+                    .output()
+                    .expect("git runs");
+                String::from_utf8_lossy(&out.stdout).contains(MARK)
             };
             assert!(carries("http://forge.test/david/boss.git"));
             assert!(!carries("/srv/boss.git"));
@@ -3137,6 +3334,62 @@ mod tests {
         assert!(
             !f.clone.join(".git/FETCH_HEAD").exists(),
             "the checkout's FETCH_HEAD is not written"
+        );
+    }
+
+    #[test]
+    fn a_failed_private_ref_delete_names_the_ref_without_changing_the_read() {
+        let f = Forge::build("boss-cli-freshness-cleanup-refused");
+        let own = private_prefix();
+        let main_ref = format!("{own}/main");
+        let head_ref = format!("{own}/head");
+        // Fetch leaves the already-current ref alone. Only its deletion
+        // needs the planted lock. The other private ref remains writable.
+        Forge::git(&f.clone, &["update-ref", &main_ref, "origin/main"]);
+        let lock = f.clone.join(format!(".git/{main_ref}.lock"));
+        boss_testing::scratch::write_file(&lock, "fixture lock\n");
+
+        let (obs, log) = boss_testing::log_capture::capture(tracing::Level::WARN, || {
+            observe_in_namespace(&f.clone, "car/ahead", None, &own)
+        });
+
+        assert_eq!(obs.standing, Base::Current, "{obs:?}");
+        assert!(obs.unreadable.is_none(), "{obs:?}");
+        let left = Forge::git(&f.clone, &["for-each-ref", "--format=%(refname)", &own]);
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), main_ref);
+        assert!(log.contains("freshness ref cleanup failed"), "{log:?}");
+        assert!(log.contains("cleanup_failures=1"), "{log:?}");
+        assert!(log.contains(&main_ref), "{log:?}");
+        assert!(log.contains("cannot lock ref"), "{log:?}");
+        assert!(!log.contains(&head_ref), "{log:?}");
+    }
+
+    #[test]
+    fn an_unanswered_private_fetch_stops_at_its_deadline() {
+        let forge = Forge::build("boss-cli-freshness-bounded-fetch");
+        let root = forge.clone.parent().expect("fixture root");
+        let upload_pack = root.join("stall-upload-pack");
+        boss_testing::scratch::write_exec(&upload_pack, "#!/bin/sh\nsleep 3\nexit 1\n");
+        Forge::git(
+            &forge.clone,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                upload_pack.to_str().expect("fixture path"),
+            ],
+        );
+
+        let error = fetch_into_private_refs(
+            &forge.clone,
+            "car/disjoint",
+            "refs/boss-freshness/test/main",
+            "refs/boss-freshness/test/head",
+            std::time::Duration::from_millis(750),
+        )
+        .expect_err("the forge did not answer");
+        assert!(
+            error.contains("git fetch origin did not finish within"),
+            "{error}"
         );
     }
 

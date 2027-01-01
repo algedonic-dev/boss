@@ -890,7 +890,9 @@ fn the_refused_return_reads_the_ending_the_report_writes() {
 /// The withdrawn rule is the red's twin: equal on every arg but its
 /// `done_metadata`, which writes the same `refused` (so the red's
 /// return frees the build at once) and names the cause in `category`,
-/// a field the `verdict` step's `task` kind declares.
+/// a field the `verdict` step's `task` kind declares, and
+/// `unless_moved`: only a withdrawal can be a request moved to another
+/// host, whose successor still owes the run its verdict (7fe00359).
 #[test]
 fn a_withdrawn_gate_refuses_its_run_by_the_same_edge_as_the_red() {
     let rules = boss_testing::repo_root().join("infra/dispatcher/rules");
@@ -920,8 +922,16 @@ fn a_withdrawn_gate_refuses_its_run_by_the_same_edge_as_the_red() {
         a.remove("done_metadata");
         a
     };
+    let mut withdrawn_edge = args(w_do);
     assert_eq!(
-        args(w_do),
+        withdrawn_edge
+            .remove("unless_moved")
+            .as_ref()
+            .and_then(toml::Value::as_str),
+        Some("\"true\"")
+    );
+    assert_eq!(
+        withdrawn_edge,
         args(r_do),
         "the withdrawn and red rules follow one edge"
     );

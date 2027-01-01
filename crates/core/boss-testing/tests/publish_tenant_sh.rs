@@ -361,6 +361,7 @@ publish)
         echo "  seeds/departments.toml  POST /api/departments/batch  1 departments (insert-if-absent by code: it; a held row that differs is named; --take departments applies the declaration, retired = true included)"
         echo "  seeds/locations.toml    POST /api/locations/batch  1 locations (insert-if-absent by id: loc-hq)"
         echo "  seeds/agents.toml       POST /api/agents/batch  1 agents (by id: agent-a; a registered row is kept and its differing declared fields are named; --take agents applies the whole declaration; an undeclared alias is kept either way)"
+        [ ! -f seeds/workflows.toml ] || echo "  seeds/workflows.toml    POST /api/workflows  1 workflows (--take workflows supersedes it with a new version)"
         exit 0
     fi
     echo "boss tenant publish $3 (tenant_id algedonic)"
@@ -935,6 +936,74 @@ fn a_refused_take_a_failing_tree_and_an_unreadable_instance_render_no_plan() {
     let (code, out, err) = f.plan("classes");
     assert_eq!(code, 78, "{out}\n{err}");
     assert!(out.is_empty() && err.contains("FAIL"), "{out}\n{err}");
+}
+
+/// A take that carries a protocol the server refuses on this road is
+/// refused BEFORE there is a plan to sign (backlog 6c9e0a57): on
+/// 2026-12-30 David signed one, and the publish failed after it. The
+/// server is asked, and an answer that cannot be read is no plan either.
+#[test]
+fn a_take_with_a_passkey_protected_protocol_renders_no_plan() {
+    let f = fixture();
+    let row =
+        |label: &str| format!("[[workflow]]\nkind = \"reopen-a-period\"\nlabel = \"{label}\"\n");
+    put(&f.work.join("seeds/workflows.toml"), &row("Tree"));
+    git(&f.work, &["add", "-A"]);
+    git(&f.work, &["commit", "-q", "-m", "a protocol"]);
+    git(&f.work, &["push", "-q", "forge", "main"]);
+    put(&f.live.join("seeds/workflows.toml"), &row("Live"));
+    let bin = f.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_exec(
+        &bin.join("curl"),
+        r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift ;; http*) url="$1" ;; esac
+  shift
+done
+echo "$url" >> "$STUB_ASKED"
+printf '%s' "$STUB_PASSKEY" > "$out"
+printf 200
+"#,
+    );
+    let asked = f.root.join("asked");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let plan = |take: &str, answer: &str| {
+        f.run(
+            &["--plan", "prod", take],
+            &[
+                ("PATH", path.as_str()),
+                ("STUB_ASKED", asked.to_str().unwrap()),
+                ("STUB_PASSKEY", answer),
+            ],
+        )
+    };
+
+    let (code, out, err) = plan("workflows", r#"{"protected":true}"#);
+    assert_eq!(code, 78, "{out}\n{err}");
+    assert!(out.is_empty(), "nothing to sign:\n{out}");
+    assert!(
+        err.contains("refused for them: reopen-a-period.") && err.contains("boss workflow request"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap(),
+        format!("{DOOR}/api/workflows/reopen-a-period/passkey\n")
+    );
+    let (code, out, err) = plan("workflows", "");
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.is_empty() && err.contains("could not be read"), "{err}");
+    let (code, out, err) = plan("workflows", r#"{"protected":false}"#);
+    assert_eq!(code, 0, "{out}\n{err}");
+    // A take without the protocols keeps the live row and asks nothing.
+    std::fs::remove_file(&asked).unwrap();
+    let (code, out, err) = plan("classes", r#"{"protected":true}"#);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(!asked.exists());
 }
 
 #[test]

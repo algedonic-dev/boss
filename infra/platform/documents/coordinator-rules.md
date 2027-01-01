@@ -190,7 +190,7 @@ queues moving while the capacity-freed wake is still pending (c46f0ccb).
    a cluster `boss bundle-suggest` proposed.
 
    **Draft the designs nobody drafts.** The `drafting` station
-   (/algedonic/engineering/design/drafting) holds every open backlog
+   (/algedonic/engineering/architecture/drafting) holds every open backlog
    item whose `draft-design` step is ready or being drafted, urgent first
    and then oldest. Until it existed no station held them and no seat
    pulled them: 128 waited on 2026-11-26, the oldest since 2026-09-21

@@ -17,6 +17,22 @@ use boss_testing::{repo_root, with_default_signals, without_proxy};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The number a body's `priority` is stored as, through the two readings
+/// that decide it (backlog 9ca42fe5, design 67f17da0 D4): the wire's own
+/// `Deserialize`, and the registry's setting, which refuses a word of the
+/// old enum. Both must give one number.
+fn stored_priority(body: &serde_json::Value) -> u16 {
+    let wire: boss_core::job::Priority = serde_json::from_value(body["priority"].clone())
+        .unwrap_or_else(|e| panic!("the wire refuses this priority: {e}\n{body}"));
+    let named = body["priority"].as_str().expect("a priority by name");
+    let set = boss_core::priority::bands()
+        .expect("the tree's bands validate")
+        .setting(named)
+        .unwrap_or_else(|e| panic!("the door will refuse this priority: {e}\n{body}"));
+    assert_eq!(wire.number(), set, "one number, read either way");
+    set
+}
+
 /// Removes its directory on drop, so a panicking test leaves nothing.
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -1103,7 +1119,7 @@ fn a_restart_raises_one_alert_carrying_the_last_sample_before_the_kill() {
     assert_eq!(posted.len(), 1, "one restart, one alert: {}", say(&out));
     let alert = &posted[0];
     assert_eq!(alert["kind"], "backlog-item");
-    assert_eq!(alert["priority"], "urgent");
+    assert_eq!(stored_priority(alert), 800, "the number urgent became");
     assert_eq!(
         alert["metadata"]["filed_by"],
         "automation:dev-scratch-reclaim"
@@ -1190,7 +1206,8 @@ fn a_new_pods_first_kill_is_never_described_with_the_old_pods_sample() {
     assert_eq!(posted.len(), 1, "one restart, one alert: {}", say(&out));
     let alert = &posted[0];
     assert_eq!(
-        alert["priority"], "urgent",
+        stored_priority(alert),
+        800,
         "a kill in a pod the watch had not sampled yet is still a new kill"
     );
     let title = alert["title"].as_str().expect("title");
@@ -1582,7 +1599,8 @@ fn a_system_of_record_that_does_not_answer_keeps_the_alert_for_the_next_tick() {
         "a restart found on the watch's first tick says so in its title: {title}"
     );
     assert_eq!(
-        posted[0]["priority"], "standard",
+        stored_priority(&posted[0]),
+        200,
         "and is not urgent: nothing new happened"
     );
     let detail = posted[0]["metadata"]["detail"].as_str().expect("detail");

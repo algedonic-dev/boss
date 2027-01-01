@@ -740,13 +740,13 @@ mod tests {
             seat(agents()["data"].clone(), "folding"),
             Some((Seat::One("agent-codex".into()), "engineering".into()))
         );
-        // A seat at design itself is nearer than engineering's.
+        // A seat at architecture itself is nearer than engineering's.
         assert_eq!(
             seat(
-                json!([{"id": "x", "stations": ["engineering"]}, {"id": "y", "stations": ["design"]}]),
+                json!([{"id": "x", "stations": ["engineering"]}, {"id": "y", "stations": ["architecture"]}]),
                 "folding"
             ),
-            Some((Seat::One("y".into()), "design".into()))
+            Some((Seat::One("y".into()), "architecture".into()))
         );
         assert_eq!(
             seat(

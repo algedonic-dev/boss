@@ -1221,7 +1221,7 @@ pub(super) async fn list_assignments<R: JobsRepository + 'static, B: EventBus + 
 }
 
 fn is_car_review(row: &crate::port::AssignmentRow) -> bool {
-    row.workflow == crate::regions::CAR_KIND && crate::eligibility::is_review(&row.step)
+    crate::eligibility::is_car_review(&row.workflow, &row.step)
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -1953,6 +1953,15 @@ fn envelope_problems(raw: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// A body's `priority` said in a word of the old enum: 422, naming the
+/// band and the number to send (design 67f17da0 D4, backlog 9ca42fe5).
+/// Asked of the raw body, because the `Job` type still reads the words
+/// for a replay of the log.
+fn old_priority_word(sent: Option<&serde_json::Value>) -> Option<Response> {
+    let why = boss_core::priority::refuse_old_word(sent?).err()?;
+    Some((StatusCode::UNPROCESSABLE_ENTITY, why.to_string()).into_response())
+}
+
 /// One 422 body carrying everything wrong with the envelope: every
 /// missing field, plus serde's own message when it complains about
 /// something the missing-field scan cannot see (a type mismatch).
@@ -2126,6 +2135,8 @@ async fn refuse_an_unpublished_arm_without_publish<R: JobsRepository, B: EventBu
     }
 }
 
+const CAR_OPERATOR_STOP_WRITE_REFUSAL: &str = "car-level operator_stop and its lift record are reserved and cannot be written through ordinary job metadata";
+
 pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -2184,6 +2195,10 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
             .into_response();
     }
 
+    if let Some(refusal) = old_priority_word(raw.get("priority")) {
+        return refusal;
+    }
+
     // `opened_on` is optional on the wire: dispatcher- and
     // operator-initiated creates omit it and inherit the authoritative
     // (sim-aware) clock; the simulator supplies it explicitly to stamp
@@ -2204,6 +2219,19 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 .into_response();
         }
     };
+    // Design e35dc601 Q2 gives the car-level stop its own authority.
+    // Reserve the key before any boarding reader or stop writer uses it.
+    if job.kind == "ship-a-change"
+        && crate::car::CAR_OPERATOR_STOP_KEYS
+            .iter()
+            .any(|key| job.metadata.get(key).is_some())
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            CAR_OPERATOR_STOP_WRITE_REFUSAL,
+        )
+            .into_response();
+    }
     // Classification provenance is written only by the authorized append
     // door, never by a creator's metadata (review 9743e81f, 40f0436c).
     // Refuse even an empty/null key rather than legitimising that writer.
@@ -2227,6 +2255,19 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": crate::flags::CREATE_REFUSAL })),
+        )
+            .into_response();
+    }
+    // Nor with duplicates folded into it: their one writer is a station
+    // frame's return (631e65d8).
+    if job
+        .metadata
+        .get(crate::duplicate_fold::FOLDED_KEY)
+        .is_some()
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": crate::duplicate_fold::CREATE_REFUSAL })),
         )
             .into_response();
     }
@@ -2766,6 +2807,29 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
         }
     }
 
+    // A step put to whoever a packet field names (an `individual`
+    // audience bound to `{metadata.<field>}`) is admitted only when the
+    // field names a registered person or agent who is not the filer
+    // (backlog 65396fb4: an approval was born asking no one). Registry
+    // data decides which steps are bound — never a kind match here.
+    if let Some(spec) = kind_spec.as_ref() {
+        let mut filers = vec![actor.to_string(), user.id.clone()];
+        if let Some(requester) = job.metadata.get("requester").and_then(|v| v.as_str()) {
+            filers.push(requester.trim().to_string());
+        }
+        if let Err(refusal) = crate::bound_audience::judge(
+            spec,
+            &job.metadata,
+            &filers,
+            state.roster.as_deref(),
+            state.agents.as_deref(),
+        )
+        .await
+        {
+            return (refusal.status, refusal.message).into_response();
+        }
+    }
+
     // No step is born holding a value its kind refuses (backlog e9e1bdcb):
     // a protocol may copy the packet's metadata onto a step. Refused with
     // nothing written, like the filer fields above.
@@ -2781,6 +2845,37 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
             .collect(),
     ) {
         return refusal;
+    }
+
+    // A FULL BAND TAKES NO MORE (design fe4a08fc D2, backlog 0e13e3b4):
+    // the last check, so a body refused for anything else is told that
+    // first. A machine's alarm is let in, and the packet is born with the
+    // excess on its priority record.
+    let over_bound = match crate::priority::enters(None, &job) {
+        Ok(None) => None,
+        Ok(Some(limited)) => {
+            match super::priority_limit::admit(&state, &user, job.partition, &limited, 1).await {
+                Ok(over) => over,
+                Err(refusal) => return refusal,
+            }
+        }
+        Err(why) => return super::priority_limit::unreadable(why),
+    };
+    if let Some(over) = &over_bound {
+        match crate::priority::filed_over(
+            &job.metadata,
+            job.priority,
+            &actor.to_string(),
+            now,
+            over,
+        ) {
+            Ok(patch) => {
+                if let Some(md) = job.metadata.as_object_mut() {
+                    md.extend(patch);
+                }
+            }
+            Err(why) => return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
+        }
     }
 
     // OUTBOX (phase 2): JOB_CREATED records on the transactional
@@ -2935,6 +3030,36 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 Err(e) => persist_error_response(e),
             };
         }
+        Err(e @ crate::port::JobsError::GateRunAlreadyOpen(packet)) => {
+            // The conflict does not grant read access to its occupant.
+            // Follow the same scope and per-packet check as the read door
+            // before returning a handle the CLI can attach to.
+            let read = match job_read_scope(&state, &user).await {
+                Ok(scope) => readable_job(&state, &user, &scope, &packet).await,
+                Err(refusal) => Err(refusal),
+            };
+            if let Err(refusal) = read {
+                if refusal.status().is_server_error() {
+                    return refusal;
+                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "a gate-run already owns this branch and head; nothing was filed",
+                    })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": e.to_string(),
+                    "code": crate::gate_admission::CONFLICT_CODE,
+                    "packet": packet.to_string(),
+                })),
+            )
+                .into_response();
+        }
         // The version this packet was materialised from was discarded
         // between the read above and the adapter's lock on its row
         // (backlog ce8b7d66, part 4). Nothing was written; a re-send
@@ -2987,11 +3112,14 @@ pub(super) async fn create_job<R: JobsRepository + 'static, B: EventBus + 'stati
     // A fenced 201 says so: a caller that asked for the fence verifies
     // this, because an older server ignores the query parameter and
     // would have admitted unfenced (backlog 66304b06).
-    let answer = if fenced {
+    let mut answer = if fenced {
         serde_json::json!({ "id": job_id.to_string(), "admission": crate::open_subject::ADMITTED })
     } else {
         serde_json::json!({ "id": job_id.to_string() })
     };
+    if let Some(over) = &over_bound {
+        answer["over_bound"] = serde_json::json!(over);
+    }
     (StatusCode::CREATED, Json(answer)).into_response()
 }
 
@@ -3771,7 +3899,8 @@ pub(super) async fn job_stream<R: JobsRepository + 'static, B: EventBus + 'stati
         tick.set_missed_tick_behavior(
             tokio::time::MissedTickBehavior::Delay,
         );
-        loop {
+        let began = tokio::time::Instant::now();
+        while began.elapsed() < super::run_progress::LONGEST {
             tick.tick().await;
             let Ok(Some(job)) = state.jobs.get_job(&job_id).await else {
                 // Job vanished mid-stream (cancelled, deleted).
@@ -3838,6 +3967,9 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
     // body that SENT a version from one that omitted it: `Job` defaults
     // an absent `workflow_version` to 1, and an omission is not a move.
     let sent_version = body.get("workflow_version").is_some_and(|v| !v.is_null());
+    if let Some(refusal) = old_priority_word(body.get("priority")) {
+        return refusal;
+    }
     let mut job: Job = match serde_json::from_value(body) {
         Ok(job) => job,
         Err(e) => {
@@ -3918,6 +4050,13 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
         &existing.metadata,
         crate::priority::PRIORITY_CHANGES_KEY,
     );
+    // And the packets folded into this one, whose one writer is a
+    // station frame's return (631e65d8).
+    crate::corrections::carry_forward_key(
+        &mut job.metadata,
+        &existing.metadata,
+        crate::duplicate_fold::FOLDED_KEY,
+    );
     // And a recorded `profile`, which the claim decides the bill by and
     // the metadata PATCH holds to its first value (backlog e9f84298). A
     // row recording none is left to the body, as a first record.
@@ -3932,6 +4071,19 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
             crate::resources::RUN_PROFILE_KEY,
         );
     }
+    // Source links are first records on an agent run (design f6d003f0
+    // D3). Fence both keys under the write lock so a whole-row save
+    // cannot erase a first record that arrived after this read.
+    let source_read = crate::agent_runs::source_keys(&existing.kind)
+        .iter()
+        .map(|&key| {
+            let stored = existing.metadata.get(key);
+            if stored.is_some_and(|value| !value.is_null()) {
+                crate::corrections::carry_forward_key(&mut job.metadata, &existing.metadata, key);
+            }
+            (key.to_owned(), stored.cloned().unwrap_or_default())
+        })
+        .collect::<serde_json::Map<_, _>>();
     // And a run's hand-off to the gate, whose one writer is the merge
     // door that verifies it against the gate's own record (backlog
     // a99dd722): a body that sets it keeps the stored one.
@@ -3959,6 +4111,19 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
                 .unwrap_or(serde_json::Value::Null),
         )
     });
+    // Preserve the car's stop as read, even when a whole-row body was
+    // prepared before the stop changed (design e35dc601 Q2).
+    let car_stop_read = crate::car::CAR_OPERATOR_STOP_KEYS
+        .into_iter()
+        .filter(|_| existing.kind == "ship-a-change")
+        .map(|key| {
+            crate::corrections::carry_forward_key(&mut job.metadata, &existing.metadata, key);
+            (
+                key.to_owned(),
+                existing.metadata.get(key).cloned().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
     // And an owed proof's payment, whose one writer is the credentialed
     // runner (backlog 82946cd9): a body built without it keeps the stored
     // one — omission is not a write — and a body that moves it is judged
@@ -4080,6 +4245,8 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
     let write_expects = {
         let mut expect = payment_read.unwrap_or_default();
         expect.extend(recovery_read);
+        expect.extend(source_read);
+        expect.extend(car_stop_read);
         expect.insert(
             crate::gate_handoff::KEY.to_owned(),
             existing
@@ -4282,6 +4449,33 @@ pub(super) async fn update_job<R: JobsRepository + 'static, B: EventBus + 'stati
             Err(e) => return e.into_response(),
         }
     };
+
+    // A FULL BAND TAKES NO MORE (design fe4a08fc D2). This route writes the
+    // priority column and records no move, so it lets nobody in over the
+    // limit: a machine raising an item uses the priority door, which
+    // records the excess.
+    match crate::priority::enters(Some(&existing), &job) {
+        Ok(None) => {}
+        Ok(Some(limited)) => {
+            match super::priority_limit::admit(&state, &user, job.partition, &limited, 1).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "error": "the band is full, and a whole-job write records no excess",
+                            "code": super::priority_limit::CODE,
+                            "job_id": job_id.to_string(),
+                            "hint": "raise it through PUT /api/jobs/{id}/priority",
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(refusal) => return refusal,
+            }
+        }
+        Err(why) => return super::priority_limit::unreadable(why),
+    }
 
     // OUTBOX (phase 2): the state event (full row state, what the
     // rebuild consumes) + the status-transition markers (topic-only
@@ -4514,7 +4708,7 @@ pub(super) async fn patch_job_metadata<R: JobsRepository + 'static, B: EventBus 
     Json(patch): Json<serde_json::Value>,
 ) -> Response {
     let caller = caller.map(|axum::Extension(c)| c);
-    patch_job_metadata_inner(state, id, user, caller, patch, None).await
+    patch_job_metadata_inner(state, id, user, caller, patch, None, None).await
 }
 
 #[derive(serde::Deserialize)]
@@ -4544,12 +4738,22 @@ pub(super) struct ConditionalReceiptQuery {
 /// no parent moved). That write needs the same Update matched against
 /// the PARENT's row: without it a raise the parent would have to follow
 /// is 403, naming the parent, with nothing written.
+///
+/// A move that would bring a backlog item into a band at its `max_open` is
+/// 409 `priority-band-full`, naming the items whose lowering makes room
+/// (design fe4a08fc D2). A machine's move is let in, and the record and
+/// the answer carry `over_bound: {count, max_open}`.
 pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     Path(id): Path<String>,
     CurrentUser(user): CurrentUser,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    for sent in [body.get("priority"), body.pointer("/expected/priority")] {
+        if let Some(refusal) = old_priority_word(sent) {
+            return refusal;
+        }
+    }
     let ask: crate::priority::PriorityAsk = match serde_json::from_value(body) {
         Ok(ask) => ask,
         Err(e) => {
@@ -4617,12 +4821,15 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
     // adapter re-judges under both rows' locks and refuses (409) a raise
     // whose parent is not the one cleared here.
     let mut authorised_parent = None;
+    let mut rising_parent = None;
     if crate::priority::more_pressing(ask.priority, existing.priority)
         && let Some(parent_id) = crate::item_bundle::waiting_parent(&existing.metadata)
     {
         match state.jobs.get_job(&parent_id).await {
             Ok(Some(parent)) if scope_matches(&user, &scope, &parent) => {
                 authorised_parent = Some(parent_id);
+                rising_parent = Some(parent)
+                    .filter(|p| crate::priority::parent_must_rise(&existing, ask.priority, p));
             }
             Ok(Some(parent))
                 if crate::priority::parent_must_rise(&existing, ask.priority, &parent) =>
@@ -4642,6 +4849,35 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
+    // A FULL BAND TAKES NO MORE (design fe4a08fc D2): counted for the
+    // packet and for the parent that rises with it.
+    let mut entering = 0;
+    let mut limit = None;
+    for row in std::iter::once(&existing).chain(&rising_parent) {
+        let after = Job {
+            priority: ask.priority,
+            ..row.clone()
+        };
+        match crate::priority::enters(Some(row), &after) {
+            Ok(None) => {}
+            Ok(Some(limited)) => {
+                entering += 1;
+                limit = Some(limited);
+            }
+            Err(why) => return super::priority_limit::unreadable(why),
+        }
+    }
+    let over_bound = match &limit {
+        None => None,
+        Some(limited) => {
+            match super::priority_limit::admit(&state, &user, existing.partition, limited, entering)
+                .await
+            {
+                Ok(over) => over,
+                Err(refusal) => return refusal,
+            }
+        }
+    };
     let actor = user
         .ambient_actor()
         .unwrap_or_else(|| boss_core::actor::ActorId::Automation("platform".into()));
@@ -4658,6 +4894,7 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
             why,
             ask.expected.as_ref(),
             authorised_parent.as_ref(),
+            over_bound.as_ref(),
             &stamp,
         )
         .await
@@ -4711,6 +4948,7 @@ pub(super) async fn set_job_priority<R: JobsRepository + 'static, B: EventBus + 
         "priority": moved.job.priority,
         "record": record,
         "parent": parent,
+        "over_bound": over_bound,
     }))
     .into_response()
 }
@@ -4747,7 +4985,10 @@ pub(super) async fn read_conditional_metadata_receipt<
         Ok(job) => job,
         Err(refusal) => return refusal,
     };
-    if command.is_nil() || query.actor.is_empty() || query.actor.len() > 256 {
+    if command.is_nil()
+        || query.actor.is_empty()
+        || query.actor.len() > crate::check_request::ACTOR_MAX
+    {
         return (
             StatusCode::BAD_REQUEST,
             "original receipt requires actor and command identity",
@@ -4783,12 +5024,30 @@ pub(super) async fn conditional_job_metadata<R: JobsRepository + 'static, B: Eve
     caller: Option<axum::Extension<crate::field_writer::CredentialedCaller>>,
     Json(command): Json<crate::conditional_metadata::Command>,
 ) -> Response {
+    let caller = caller.map(|axum::Extension(c)| c);
+    conditional_job_metadata_on(state, id, user, caller, command, None).await
+}
+
+/// [`conditional_job_metadata`] for a door that judged the packet itself:
+/// it lands only while the row still reads as `judged` did, whole, compared
+/// under the write's own lock. The row is not in the receipt, so judging all
+/// of it costs the event nothing (review 22136d3f F2).
+pub(super) async fn conditional_job_metadata_on<
+    R: JobsRepository + 'static,
+    B: EventBus + 'static,
+>(
+    state: Arc<JobsApiState<R, B>>,
+    id: String,
+    user: boss_policy_client::User,
+    caller: Option<crate::field_writer::CredentialedCaller>,
+    command: crate::conditional_metadata::Command,
+    judged: Option<&Job>,
+) -> Response {
     if let Err(why) = command.validate() {
         return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
     }
     let patch = serde_json::Value::Object(command.patch.clone());
-    let caller = caller.map(|axum::Extension(c)| c);
-    patch_job_metadata_inner(state, id, user, caller, patch, Some(command)).await
+    patch_job_metadata_inner(state, id, user, caller, patch, Some(command), judged).await
 }
 
 /// The 409 a job door answers a payment of an owed proof with when the
@@ -4933,6 +5192,7 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     caller: Option<crate::field_writer::CredentialedCaller>,
     patch: serde_json::Value,
     conditional: Option<crate::conditional_metadata::Command>,
+    judged: Option<&Job>,
 ) -> Response {
     let job_id = match resolve_path_job_id(&state, &id).await {
         Ok(job_id) => job_id,
@@ -4983,6 +5243,11 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     // (backlog eb26059d).
     if patch.contains_key(crate::priority::PRIORITY_CHANGES_KEY) {
         return (StatusCode::CONFLICT, crate::priority::PATCH_REFUSAL).into_response();
+    }
+    // And the duplicates folded into it: their one writer is a station
+    // frame's return (631e65d8).
+    if patch.contains_key(crate::duplicate_fold::FOLDED_KEY) {
+        return (StatusCode::CONFLICT, crate::duplicate_fold::PATCH_REFUSAL).into_response();
     }
     // And the flags a job owes a person: their one writer is the flag
     // door (design 59728673 car 1).
@@ -5078,6 +5343,30 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         }
     };
 
+    let mut source_first_record = false;
+    let mut refused_keys = Vec::new();
+    for &key in crate::agent_runs::source_keys(&existing.kind) {
+        if let Some(sent) = patch.get(key) {
+            let stored = existing.metadata.get(key);
+            if crate::resources::profile_write_refused(stored, sent) {
+                refused_keys.push(key);
+            } else {
+                source_first_record |= stored.is_none_or(serde_json::Value::is_null);
+            }
+        }
+    }
+    if !refused_keys.is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "an agent run's source packet and step are written once",
+                "job_id": job_id.to_string(),
+                "refused_keys": refused_keys,
+            })),
+        )
+            .into_response();
+    }
+
     // A RUN'S HAND-OFF TO THE GATE IS THE GATE'S OWN RECORD (backlog
     // a99dd722; adversarial finding 1 of run 77fa2b8e). The cap stops
     // counting a run that carries it, so a record a client typed would
@@ -5123,6 +5412,17 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
             Ok(None) => {}
             Err(error) => return persist_error_response(error),
         }
+    }
+
+    // Both merge variants share the reservation. A conditional receipt
+    // that already committed remains readable above.
+    // Each key is named here: externalise.rs reads this text to hold
+    // every key this door judges, and a loop names none (0c35b081).
+    if existing.kind == "ship-a-change"
+        && (patch.contains_key(crate::car::OPERATOR_STOP)
+            || patch.contains_key(crate::car::OPERATOR_STOP_LIFTED))
+    {
+        return (StatusCode::CONFLICT, CAR_OPERATOR_STOP_WRITE_REFUSAL).into_response();
     }
 
     if let Some(command) = conditional.as_ref() {
@@ -5311,12 +5611,13 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
     // merges against the row as it stands — no decision here reads its
     // other keys, and the conductor's markers must not queue on it.
     //
-    // A first `profile` record lands the same way: it was judged on a
-    // row that held none, and merged onto a row a second first record
-    // reached in between it would replace that one (backlog e9f84298).
+    // A first profile or source record was judged on a row that held
+    // none. If another first record reaches the row before the merge,
+    // the earlier judgement cannot replace it.
     // A refused merge answers 409 and the re-send is judged afresh.
     let judged_on = (existing.kind == crate::experiments::EXPERIMENT_KIND
         || profile_first_record
+        || source_first_record
         || input_first_record)
         .then_some(&existing);
     let mut receipt = None;
@@ -5333,7 +5634,10 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         }
         // A conditional command carries no narrower precondition, so a
         // debt it marks lands only on the whole row it was judged on.
-        let judged_on = judged_on.or(payment_read.as_ref().map(|_| &existing));
+        // A door that judged the row itself is held to the row IT read.
+        let judged_on = judged
+            .or(judged_on)
+            .or(payment_read.as_ref().map(|_| &existing));
         state
             .jobs
             .conditional_job_metadata_decision_at(&job_id, command, judged_on, &stamp)
@@ -5401,6 +5705,16 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         super::steps::reevaluate_and_persist(&state, &merged, &actor).await;
     }
 
+    // A review verdict recorded on its run is marked on the car's review
+    // step, AFTER the merge above (backlog d13c6642, review b10a6b8c F1).
+    if applied
+        && merged.kind == crate::agent_budget::RUN_KIND
+        && let Some(review) = patch.get(crate::car_release::REVIEW_KEY)
+        && let Err(refusal) = mark_the_verdict(&state, &merged, review, &actor).await
+    {
+        return refusal;
+    }
+
     let staged = stamp.event(
         events::JOB_UPDATED,
         serde_json::to_value(&merged).unwrap_or_default(),
@@ -5410,6 +5724,84 @@ async fn patch_job_metadata_inner<R: JobsRepository + 'static, B: EventBus + 'st
         None => StatusCode::NO_CONTENT.into_response(),
     };
     with_size_warning(response, &staged)
+}
+
+/// Mark `review`, just merged onto `run`, on the car's review step
+/// ([`crate::detached_verdict::mark`]): the second of the verdict's two
+/// ordered writes, held to the step still naming `run`. A car that does
+/// not exist, or whose review step does not name the run, has nothing a
+/// step release could detach, and is left alone. Every other answer names
+/// what landed, because the verdict is already on the run.
+#[allow(
+    clippy::result_large_err,
+    reason = "idiomatic axum Response error; crate-wide Box<Response> cleanup tracked separately"
+)]
+async fn mark_the_verdict<R: JobsRepository + 'static, B: EventBus + 'static>(
+    state: &Arc<JobsApiState<R, B>>,
+    run: &Job,
+    review: &serde_json::Value,
+    actor: &boss_core::actor::ActorId,
+) -> Result<(), Response> {
+    use crate::detached_verdict::{Marking, lost_when_returned, mark, returned_before_marked};
+    let run_id = run.id.to_string();
+    let Some(car_id) = review
+        .get("car")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_job_id)
+    else {
+        return Ok(());
+    };
+    let landed = |why: String| {
+        let why = format!(
+            "the review was recorded on run {run_id}, but {why}, so car {car_id}'s review step \
+             was not marked with it; send the same review again to mark it"
+        );
+        (StatusCode::INTERNAL_SERVER_ERROR, why).into_response()
+    };
+    let car = match state.jobs.get_job(&car_id).await {
+        Ok(Some(car)) => car,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(landed(format!("the car could not be read ({e})"))),
+    };
+    let partition = car.partition;
+    let car = super::release::packet_value(state, car)
+        .await
+        .map_err(landed)?;
+    let returned = || {
+        let why = returned_before_marked(&car_id.to_string(), &run_id);
+        (StatusCode::CONFLICT, why).into_response()
+    };
+    let judged = serde_json::json!({ "id": run_id, "metadata": run.metadata });
+    let (step, patch, expect) = match mark(&car, &judged, review) {
+        Marking::Nothing => return Ok(()),
+        Marking::Returned => return Err(returned()),
+        Marking::Mark {
+            step,
+            patch,
+            expect,
+        } => (step, patch, expect),
+    };
+    let Some(step_id) = parse_step_id(&step) else {
+        return Err(landed(format!("its review step id {step:?} is not one")));
+    };
+    let stamp = state
+        .publisher
+        .stamp_with_actor(actor.clone())
+        .await
+        .with_partition(partition);
+    match state
+        .jobs
+        .merge_step_metadata_checked_at(&step_id, &patch, &stamp, None, Some(&expect), None)
+        .await
+    {
+        Ok(_) => Ok(()),
+        // The step stopped naming the run between the read and the mark.
+        Err(crate::port::JobsError::StepChanged { .. }) if lost_when_returned(review) => {
+            Err(returned())
+        }
+        Err(crate::port::JobsError::StepChanged { .. }) => Ok(()),
+        Err(e) => Err(landed(format!("the mark was refused ({e})"))),
+    }
 }
 
 /// A move of one packet between two versions of its protocol, judged:
@@ -5538,13 +5930,20 @@ async fn judge_move<R: JobsRepository + 'static, B: EventBus + 'static>(
     // Where the packet actually stands: each step's status, by slug —
     // not only the completed ones, because a changed predicate bites a
     // ready step and not a skipped one (backlog 4c6b4b74).
-    // Read VERSIONED: the plan carries each row's version, and the write
-    // lands only on rows still at it (third review 85c11887 B1).
+    // Read VERSIONED: the plan carries each row's version, and the move is
+    // written only while every one of them still stands at it.
     let rows = state
         .jobs
         .list_steps_versioned(&job_id)
         .await
         .map_err(|e| answer((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()))?;
+    // Its OWN rows: a station frame's follow the protocol the frame
+    // pinned, which this move does not touch (backlog 71bfc9f7).
+    let frames =
+        state.jobs.station_frames(&job_id).await.map_err(|e| {
+            answer((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+        })?;
+    let [rows, framed] = crate::repin::own_and_framed(rows, &frames);
     let at: std::collections::BTreeMap<String, boss_core::job::StepStatus> = rows
         .iter()
         .filter_map(|(s, _)| s.spec_slug.clone().map(|slug| (slug, s.status)))
@@ -5598,9 +5997,11 @@ async fn judge_move<R: JobsRepository + 'static, B: EventBus + 'static>(
     };
     let verdict =
         crate::protocol_conversion::convertibility_for_stored_packet(&from, &to, &at, &stored);
-    let plan = crate::repin::plan_read(&from, &to, &existing, &rows);
+    let plan = crate::repin::plan_read(&from, &to, &existing, &rows)
+        .map(|plan| plan.past_frames(&to, &framed));
     // Only what the move itself writes: a value a step already holds is
-    // the merge door's and the completion's to refuse.
+    // the merge door's and the completion's to refuse, on a frame's row as
+    // on the packet's own (backlog 9eb842d1).
     let refused_values = plan
         .iter()
         .flat_map(|plan| {
@@ -5610,7 +6011,10 @@ async fn judge_move<R: JobsRepository + 'static, B: EventBus + 'static>(
                 .chain(&plan.inserted)
         })
         .flat_map(|next| {
-            let held = steps.iter().find(|row| row.id == next.id);
+            let held = steps
+                .iter()
+                .chain(framed.iter().map(|(row, _)| row))
+                .find(|row| row.id == next.id);
             state
                 .step_registry
                 .refused_values(&next.kind, &next.metadata, |key| {
@@ -5865,11 +6269,11 @@ pub(super) async fn convert_job<R: JobsRepository + 'static, B: EventBus + 'stat
             })),
         )
             .into_response(),
-        // A step was written between the read this move was planned from
-        // and its write — a claim, a release, a completion — so the plan
-        // no longer describes the row: refused whole, nothing written
-        // (third review 85c11887 B1). Running the move again plans it
-        // from the row as it now stands.
+        // A step was written or added between the read this move was judged
+        // on and its write — a claim, a completion, a station's admission —
+        // so the judgement is of a packet that no longer stands: refused
+        // whole, nothing written ([`crate::repin::RepinPlan::stands`]).
+        // Running the move again judges the packet as it now is.
         Err(crate::port::JobsError::StepChanged { id }) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -5878,9 +6282,10 @@ pub(super) async fn convert_job<R: JobsRepository + 'static, B: EventBus + 'stat
                 "to": judged.to,
                 "obstacles": [{
                     "step": id.to_string(),
-                    "reason": "this step was written after the move was read from it, so \
-                               the plan no longer describes it; nothing was written — run \
-                               the move again to plan it from the step as it stands",
+                    "reason": "this step was written or added after the move read the \
+                               packet, so the move was judged on a packet that no longer \
+                               stands; nothing was written — run the move again to judge \
+                               the packet as it is",
                 }],
             })),
         )

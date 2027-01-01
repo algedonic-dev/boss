@@ -2,6 +2,7 @@
 //! the `postgres` feature, against the REAL route behind the REAL credential
 //! doors and machine gate on a private TestDb (never production).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
@@ -373,6 +374,14 @@ fn page(after: Option<u128>, unfinished: &[u128], cut: bool) -> (StatusCode, Val
 /// What the list comes to when the route gives `answers` in turn, and what
 /// it was asked. One request more than there are answers is a 500.
 async fn listed(answers: Vec<(StatusCode, Value)>) -> (Result<Vec<Uuid>, LaunchRefusal>, Log) {
+    let (got, log, _) = listed_telling_pages(answers).await;
+    (got, log)
+}
+
+/// [`listed`], and how many pages it told of.
+async fn listed_telling_pages(
+    answers: Vec<(StatusCode, Value)>,
+) -> (Result<Vec<Uuid>, LaunchRefusal>, Log, usize) {
     let answers = Mutex::new(answers.into_iter());
     let (base, log) = double(Arc::new(move || {
         let next = answers.lock().unwrap().next();
@@ -382,7 +391,46 @@ async fn listed(answers: Vec<(StatusCode, Value)>) -> (Result<Vec<Uuid>, LaunchR
         )
     }))
     .await;
-    (lookup(&base, PATIENT).unfinished().await, log)
+    let pages = AtomicUsize::new(0);
+    let paged = || {
+        pages.fetch_add(1, Ordering::SeqCst);
+    };
+    let got = lookup(&base, PATIENT).unfinished(&paged).await;
+    (got, log, pages.into_inner())
+}
+
+/// Each page that more follow is told of, and no page that ends the list,
+/// breaks it off or could go on for ever: those are the list's own outcome.
+#[tokio::test]
+async fn a_page_is_told_only_while_the_list_goes_on() {
+    for (case, answers, told) in [
+        ("one whole page", vec![page(None, &[1], false)], 0),
+        (
+            "three pages",
+            vec![
+                page(None, &[1], true),
+                page(Some(1), &[2], true),
+                page(Some(2), &[3], false),
+            ],
+            2,
+        ),
+        (
+            "broken off",
+            vec![
+                page(None, &[1], true),
+                (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+            ],
+            1,
+        ),
+        (
+            "the same page again",
+            vec![page(None, &[1], true), page(Some(1), &[1], true)],
+            1,
+        ),
+        ("cut with nothing listed", vec![page(None, &[], true)], 0),
+    ] {
+        assert_eq!(listed_telling_pages(answers).await.2, told, "{case}");
+    }
 }
 
 #[tokio::test]
@@ -523,17 +571,17 @@ mod against_the_route {
         let db = TestDb::new().await;
         let base = serve(composed(&db)).await;
         let over_http = HttpLaunchRecords::new(&base, OBSERVER_CREDENTIAL, PATIENT).unwrap();
-        assert_eq!(over_http.unfinished().await, Ok(vec![]));
+        assert_eq!(over_http.unfinished(&|| ()).await, Ok(vec![]));
         let ids = 1_000..=1_000 + MOST_UNFINISHED_LISTED as u128;
         for id in ids.clone() {
             kept(&db, &launch(id, id + 10_000)).await;
         }
-        let listed = over_http.unfinished().await.unwrap();
+        let listed = over_http.unfinished(&|| ()).await.unwrap();
         assert_eq!(listed.len(), MOST_UNFINISHED_LISTED + 1);
         assert_eq!(listed, ids.map(Uuid::from_u128).collect::<Vec<_>>());
         db.pool.close().await;
         assert_eq!(
-            over_http.unfinished().await,
+            over_http.unfinished(&|| ()).await,
             Err(LaunchRefusal::Unavailable)
         );
     }

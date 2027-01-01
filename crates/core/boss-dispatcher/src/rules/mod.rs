@@ -27,6 +27,7 @@ pub mod helpers_inventory;
 pub mod jobs_spawn;
 pub mod lag;
 pub mod log_tail;
+pub mod owed_firings;
 pub mod payload_contract;
 pub mod registry;
 pub mod runner;

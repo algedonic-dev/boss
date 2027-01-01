@@ -27,6 +27,9 @@
   // Renders only when the server reads the packet as a rendered plan —
   // files its mutating request as the viewer (backlog 7aef2405).
   import FileTheRequest from './FileTheRequest.svelte';
+  // What the agent working on this packet is saying, while one is.
+  import LiveWork from './LiveWork.svelte';
+  import { runOf } from './live-work';
   import { fetchRemote, type Remote } from '../data/remote';
   import WriteGate from '@boss/web-kit/ui/WriteGate.svelte';
   import { session } from '@boss/web-kit/session/session.svelte';
@@ -292,6 +295,8 @@
     return a?.kind === 'refused' ? a.why : null;
   });
   let abortOpen = $state(false);
+
+  const watched = $derived(job === null ? null : runOf(job));
 </script>
 
 <!-- A string with every uuid in it drawn as a link to that packet. One
@@ -356,6 +361,7 @@
     {/if}
 
     <div class="tab-grid">
+      {#if watched !== null}<LiveWork run={watched} />{/if}
       {#if execute}
         {@const execution = readExecution(execute.metadata ?? {})}
         <Section title="Execution result" wide>
@@ -479,6 +485,7 @@
             <StepGraph
               steps={j.steps.map((s) => ({ ...s, notes: s.notes ?? null }))}
               jobId={j.id}
+              jobKind={j.kind}
               onUpdate={onStepUpdate}
             />
           {/if}

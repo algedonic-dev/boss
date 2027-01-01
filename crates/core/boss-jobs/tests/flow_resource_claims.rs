@@ -100,6 +100,8 @@ boss_testing::adapters_agree! {
         a_billed_claim_whose_station_was_not_resolved_is_refused_not_judged_at_the_root,
         a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch,
         a_run_whose_profile_binds_no_worker_draws_no_host_vcpu,
+        a_build_takes_the_last_place_unless_a_held_review_waits,
+        a_sent_back_change_keeps_no_place_behind_a_run_without_a_verdict,
         a_claim_the_door_writes_is_version_three_which_the_reader_before_it_refuses,
         a_runs_lease_is_renewed_by_its_progress_and_lapses_at_the_died_bound,
         a_link_patched_onto_a_gate_after_its_birth_renews_nothing,
@@ -5392,6 +5394,7 @@ async fn a_run_handed_to_its_gate_frees_its_model_slot_for_the_next_dispatch<
     .unwrap()
     .remove(0);
     protocol.version = 1;
+    asks_2_5(&mut protocol);
     // `building` as the row materializes it: its completion contract
     // (`result`, an enum) rides the step and is judged at done.
     let contract = protocol
@@ -5880,6 +5883,227 @@ async fn a_lease_that_lapses_or_exits_after_a_renewal_rebuilds_exactly() {
     }
 }
 
+/// A shipped agent-run row whose worker asks 2.5 vCPU, the size the tree
+/// these scenarios stand in is counted in: 16 floating on host:w-1 is five
+/// claims and a remainder. The shipped size is a tunable (backlog 9dda3cad
+/// moves it for a day) and another pin holds it to the worker's request, so
+/// what a claim does at the edge of the pool is proven at one fixed size.
+fn asks_2_5(protocol: &mut boss_jobs::registry::WorkflowSpec) {
+    let bill = protocol
+        .steps
+        .iter_mut()
+        .find(|s| s.title == "building")
+        .and_then(|s| s.resources.as_mut())
+        .expect("agent-run's building carries a bill");
+    assert!(bill.vcpu.is_some(), "the shipped bill names a vCPU");
+    bill.vcpu = Some(serde_json::from_value(json!("2.5")).unwrap());
+}
+
+/// The rows the tree ships for a run and for a review, a wide model pool
+/// and host:w-1.
+async fn shipped_agent_run<J: JobsRepository>(
+    f: &Fixture<J>,
+    stamp: &boss_core::publisher::EventStamp,
+) {
+    // The reviews' kinds too: the in-memory store admits no unknown kind.
+    for kind in ["agent-run", "ship-a-change", "ops-request"] {
+        let mut protocol = boss_jobs::seed_loader::load_workflows(
+            boss_testing::repo_root().join(format!("infra/platform/workflows/{kind}.toml")),
+        )
+        .unwrap()
+        .remove(0);
+        protocol.version = 1;
+        if kind == "agent-run" {
+            asks_2_5(&mut protocol);
+        }
+        f.workflows
+            .publish_authored(protocol, JobId::new(), stamp.actor(), stamp.timestamp)
+            .await
+            .unwrap();
+    }
+    for pool in [
+        json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":["opus-5-5"],"created_at":stamp.timestamp}),
+        json!({"name":"host:w-1","version":1,"status":"active","unit":"vCPU","kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"32"},"created_at":stamp.timestamp}),
+    ] {
+        f.pools
+            .publish_declared(
+                serde_json::from_value(pool).unwrap(),
+                stamp.actor(),
+                stamp.timestamp,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+// THE PLACE KEPT FOR A REVIEW IS KEPT ONLY WHILE ONE WAITS (backlog
+// c39bfeae). Five builders leave 3.5 of the 16 on w-1. An unheld car's
+// ready review keeps nothing. A held car's does: the sixth builder is
+// refused, by the kept slot, and still is when that review comes back
+// without a verdict, its step naming the run that ended (review ae30b8b0).
+// Once the review is claimed the same builder takes the place.
+async fn a_build_takes_the_last_place_unless_a_held_review_waits<J: JobsRepository + 'static>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    shipped_agent_run(f, &stamp).await;
+    let app = station_claim_router(f).await;
+    waiting_review(
+        f,
+        &stamp,
+        "ship-a-change",
+        json!({"agent_profile": "reviewer"}),
+    )
+    .await;
+    for _ in 0..5 {
+        claim_a_build(f, &app, &stamp)
+            .await
+            .assert_status(StatusCode::OK);
+    }
+    let mut review = held_review(f, &stamp).await;
+    let ended = ended_run(f, &stamp, 0, json!({})).await;
+    for returned in [None, Some(ended)] {
+        if let Some(run) = returned {
+            review.metadata["agent_run"] = json!(run);
+            f.jobs.update_step(&review).await.unwrap();
+        }
+        refused_for_the_kept_slot(f, &app, &stamp, &format!("{returned:?}")).await;
+    }
+    review.status = StepStatus::Active;
+    review.assignee_id = Some("emp-reviewer".into());
+    f.jobs.update_step(&review).await.unwrap();
+    claim_a_build(f, &app, &stamp)
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+// THE STANDING VERDICT IS READ BEHIND A RUN THAT ENDED WITHOUT ONE (review
+// 7e559d27), as the yard reads it. A CHANGES on an older head leaves a
+// re-review owed, so the place is kept. A newer one on the held head
+// leaves a repair owed, which is a build, so the builder takes the place.
+async fn a_sent_back_change_keeps_no_place_behind_a_run_without_a_verdict<
+    J: JobsRepository + 'static,
+>(
+    f: &Fixture<J>,
+    _: &str,
+) {
+    let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
+    shipped_agent_run(f, &stamp).await;
+    let app = station_claim_router(f).await;
+    for _ in 0..5 {
+        claim_a_build(f, &app, &stamp)
+            .await
+            .assert_status(StatusCode::OK);
+    }
+    let mut review = held_review(f, &stamp).await;
+    let car = review.job_id;
+    let changes = |head: &str| {
+        json!({"packet": car, "step": "review",
+            "review": {"car": car, "verdict": "changes", "reviewed_sha": head}})
+    };
+    ended_run(f, &stamp, 1, changes(&"2".repeat(40))).await;
+    let ended = ended_run(f, &stamp, 9, json!({"packet": car, "step": "review"})).await;
+    review.metadata["agent_run"] = json!(ended);
+    f.jobs.update_step(&review).await.unwrap();
+    refused_for_the_kept_slot(f, &app, &stamp, "CHANGES on an older head").await;
+    ended_run(f, &stamp, 2, changes(HELD_HEAD)).await;
+    claim_a_build(f, &app, &stamp)
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+const HELD_HEAD: &str = "1111111111111111111111111111111111111111";
+
+/// A held car whose review is ready at [`HELD_HEAD`].
+async fn held_review<J: JobsRepository>(
+    f: &Fixture<J>,
+    stamp: &boss_core::publisher::EventStamp,
+) -> Step {
+    waiting_review(
+        f,
+        stamp,
+        "ship-a-change",
+        json!({"agent_profile": "reviewer", "hold": "review required", "hold_sha": HELD_HEAD}),
+    )
+    .await
+}
+
+/// A builder's claim of a run of its own.
+async fn claim_a_build<J: JobsRepository>(
+    f: &Fixture<J>,
+    app: &axum::Router,
+    stamp: &boss_core::publisher::EventStamp,
+) -> boss_testing::TestResponse {
+    let run = nominated(
+        f,
+        stamp,
+        "agent-run",
+        "building",
+        json!({"packet": "5b1d2c3e-0000-4000-8000-0000000000bb", "step": "build",
+            "agent": "emp-runner", "profile": "builder", "model": "opus-5-5",
+            "budget_usd": 5.0, "effort": "high"}),
+        None,
+    )
+    .await;
+    claim_as(app, &run, "emp-runner").await
+}
+
+async fn refused_for_the_kept_slot<J: JobsRepository>(
+    f: &Fixture<J>,
+    app: &axum::Router,
+    stamp: &boss_core::publisher::EventStamp,
+    case: &str,
+) {
+    let refused = claim_a_build(f, app, stamp).await;
+    refused.assert_status(StatusCode::CONFLICT);
+    let body: serde_json::Value = refused.assert_json();
+    assert_eq!(body["waiting_on"]["reason"], "slot-kept", "{case} {body}");
+}
+
+/// A closed run holding `metadata`, opened `minutes` after the stamp.
+async fn ended_run<J: JobsRepository>(
+    f: &Fixture<J>,
+    stamp: &boss_core::publisher::EventStamp,
+    minutes: i64,
+    metadata: serde_json::Value,
+) -> JobId {
+    let opened = stamp.timestamp + chrono::Duration::minutes(minutes);
+    let mut run = Job::new(
+        "agent-run",
+        Subject::new("custom", "agent-run"),
+        "Ended run",
+        "emp-owner",
+        Priority::Standard,
+        opened.date_naive(),
+    );
+    run.status = boss_core::job::JobStatus::Closed;
+    run.closed_on = Some(opened.date_naive());
+    run.metadata = metadata;
+    f.jobs
+        .create_job_at(
+            &run,
+            opened,
+            &[stamp.event(boss_jobs::events::JOB_CREATED, json!(run))],
+        )
+        .await
+        .unwrap();
+    run.id
+}
+
+/// An open packet of `kind` whose review step is ready and holds `metadata`.
+async fn waiting_review<J: JobsRepository>(
+    f: &Fixture<J>,
+    stamp: &boss_core::publisher::EventStamp,
+    kind: &str,
+    metadata: serde_json::Value,
+) -> Step {
+    let mut step = nominated(f, stamp, kind, "review", json!({"branch": "feat/x"}), None).await;
+    step.metadata = metadata;
+    f.jobs.update_step(&step).await.unwrap();
+    step
+}
+
 // AN ANALYST RUN BINDS NO WORKER, SO IT DRAWS NO HOST vCPU (backlog
 // db88f6a9). Measured 2026-11-12 15:08Z on GET /api/claims: host:w-1 was
 // the binding pool, six claims holding 2.5 each = 15 of engineering's 16
@@ -5898,29 +6122,7 @@ async fn a_run_whose_profile_binds_no_worker_draws_no_host_vcpu<J: JobsRepositor
     _: &str,
 ) {
     let stamp = boss_core::publisher::EventStamp::new("jobs", ActorId::automation("flow-contract"));
-    let mut protocol = boss_jobs::seed_loader::load_workflows(
-        boss_testing::repo_root().join("infra/platform/workflows/agent-run.toml"),
-    )
-    .unwrap()
-    .remove(0);
-    protocol.version = 1;
-    f.workflows
-        .publish_authored(protocol, JobId::new(), stamp.actor(), stamp.timestamp)
-        .await
-        .unwrap();
-    for pool in [
-        json!({"name":"robots:opus","version":1,"status":"active","unit":"slot","kind":"flow","capacity":{"state":"configured","amount":"10"},"models":["opus-5-5"],"created_at":stamp.timestamp}),
-        json!({"name":"host:w-1","version":1,"status":"active","unit":"vCPU","kind":"flow","shape":"capacity","capacity":{"state":"configured","amount":"32"},"created_at":stamp.timestamp}),
-    ] {
-        f.pools
-            .publish_declared(
-                serde_json::from_value(pool).unwrap(),
-                stamp.actor(),
-                stamp.timestamp,
-            )
-            .await
-            .unwrap();
-    }
+    shipped_agent_run(f, &stamp).await;
     let app = station_claim_router(f).await;
     let run = |profile: &str| {
         nominated(
@@ -5943,6 +6145,14 @@ async fn a_run_whose_profile_binds_no_worker_draws_no_host_vcpu<J: JobsRepositor
             .await
             .assert_status(StatusCode::OK);
     }
+    // A review waits throughout, so the slot is kept (backlog c39bfeae).
+    waiting_review(
+        f,
+        &stamp,
+        "ops-request",
+        json!({"agent_profile": "tenant-reviewer"}),
+    )
+    .await;
     let sixth = run("builder").await;
     let refused = claim_as(&app, &sixth, "emp-runner").await;
     refused.assert_status(StatusCode::CONFLICT);

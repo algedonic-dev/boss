@@ -615,7 +615,7 @@ mod tests {
             ("subject".into(), Value::String("engineering".into())),
         ];
         let mut keyed = ordinary.to_vec();
-        keyed.push(("priority".into(), Value::String("urgent".into())));
+        keyed.push(("priority".into(), Value::String("critical".into())));
         keyed.push(("id_from".into(), Value::String("source:one".into())));
 
         let redelivered = InvocationContext {

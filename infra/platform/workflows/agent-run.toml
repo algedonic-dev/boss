@@ -208,10 +208,20 @@ fields = [
 # never the box's whole 32. A claim past it is refused at the dispatch
 # door naming host:w-1 and its numbers, and waits in that pool's line;
 # the worker is required onto the node the claim named
-# (infra/dev/dev-build.py `run_claimed_node`); the exit frees both. 2.5
-# is the worker Pod's own request, worker 2 plus its test database 0.5,
+# (infra/dev/dev-build.py `run_claimed_node`); the exit frees both. 2 is
+# the worker Pod's own request, worker 1.5 plus its test database 0.5,
 # held equal by dev-build_test.py
 # `test_the_run_bills_the_vcpu_its_worker_requests` (CLAUDE.md 9a).
+#
+# 2 IS A ONE-DAY TRIAL, FROM 2.5 (backlog 9dda3cad; David, 2026-12-30:
+# "Yes" to a one-day trial of a fifth builder place on w-1). Engineering's
+# float of 10 there is then five claims, not four; the 2.5 in the
+# measurements below is what a claim asked when each was read. This row
+# goes live by David's signed publish (workflow-holds/agent-run.toml), so
+# the smaller request, which lands with the car, always comes first: until
+# the publish a claim is billed more than its worker asks. GOING BACK is
+# the other order, this row's version 18 again and then the request, or
+# five workers of 2.5 are admitted where four fit.
 #
 # BUT NOT FOR A RUN THAT BINDS NO WORKER (backlog db88f6a9). Measured
 # 2026-11-12 15:08Z on GET /api/claims: host:w-1 bound, six claims of 2.5
@@ -256,12 +266,15 @@ fields = [
 # it, the refused run is ended (design 3425caf6), its work step reads held
 # for resources, and a later dispatch is admitted once the line has room
 # for two (review e779cdb9 F2).
-# Always, not only while reviews queue: the depth reading the item first
-# asked for waits on 22d20e93, and David chose not to wait. A review is
-# either kind: `tenant-reviewer` reviews an ops-request's tenant merge
+# ONLY WHILE A REVIEW WAITS (backlog c39bfeae; David 2026-12-29, in place
+# of the option B above, which kept it always). The claim door keeps the
+# place while a held car is owed a review nobody has claimed, or another
+# packet has a ready step for one of these profiles
+# (boss_jobs::flow_resources::waits_for_kept_slot); otherwise any run may
+# take it. A review is either kind: `tenant-reviewer` reviews an ops-request's tenant merge
 # plan (ops-request.toml's `review` step) and would otherwise wait behind
 # builds exactly as before (review e779cdb9 F4).
-resources = { model = "from-run", vcpu = "2.5", workerless_profiles = ["analyst"], kept_slot_profiles = ["reviewer", "tenant-reviewer"] }
+resources = { model = "from-run", vcpu = "2", workerless_profiles = ["analyst"], kept_slot_profiles = ["reviewer", "tenant-reviewer"] }
 
 # THE BUILDER STATION'S WORK ENDS AT THE HAND-OFF (backlog 87d1ae40;
 # David 2026-11-08 ~23:30Z: "A station never needs to worry about what

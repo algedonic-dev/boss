@@ -68,6 +68,10 @@ export type SpecStep = Readonly<{
   title_template?: string | null;
 }>;
 
+/// How a predicate spells "equals", as a pattern: the expression parser
+/// (boss-expr) reads `==` as `=`, so every reader of the text does too.
+export const EQUALS = '\\s*==?\\s*';
+
 /// The step that `steps.<slug>.metadata.<field> = "<value>"` opens —
 /// the ROUTE that answer takes — or null when no predicate reads it.
 ///
@@ -85,7 +89,7 @@ export function routeFor(
   value: string,
 ): string | null {
   const re = new RegExp(
-    `steps\\.${escapeRe(slug)}\\.metadata\\.${escapeRe(field)}\\s*=\\s*"${escapeRe(value)}"`,
+    `steps\\.${escapeRe(slug)}\\.metadata\\.${escapeRe(field)}${EQUALS}"${escapeRe(value)}"`,
   );
   const successor = steps.find((s) => re.test(s.ready_when ?? ''));
   return successor ? successor.title_template || successor.title || null : null;

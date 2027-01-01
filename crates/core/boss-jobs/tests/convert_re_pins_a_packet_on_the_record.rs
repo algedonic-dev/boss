@@ -21,12 +21,13 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use boss_core::job::{StepId, StepStatus};
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
 use boss_jobs::http::{JobsApiState, router};
 use boss_jobs::owner_resolution::RosterLookup;
 use boss_jobs::registry::{WorkflowSpec, WorkflowStatus, seedable_platform_workflows};
-use boss_jobs::{InMemoryJobs, InMemoryWorkflows, WorkflowRegistry};
+use boss_jobs::{InMemoryJobs, InMemoryWorkflows, JobsRepository, WorkflowRegistry};
 use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
 use boss_testing::RecordingEventBus;
 use http_body_util::BodyExt;
@@ -727,8 +728,8 @@ fn backlog_v14() -> WorkflowSpec {
 }
 
 /// backlog-item v2 as the live registry served it on 2026-09-28
-/// (`GET /api/workflows/backlog-item/versions/2`): no `prove-delivery`,
-/// and every branch read `triage` alone — so a `verify` route proved
+/// (`GET /api/workflows/backlog-item/versions/2`): no `prove-delivery` or
+/// `readmission`, and every branch read `triage` alone — so a `verify` route proved
 /// them all unsatisfiable the moment triage completed, and the engine
 /// SKIPPED them while `measure` was still to run. Only the predicates
 /// and the step set are v2's; the rest is the target's, so the move
@@ -763,7 +764,8 @@ fn backlog_v2() -> WorkflowSpec {
     ];
     let mut spec = backlog_v14();
     spec.version = 2;
-    spec.steps.retain(|s| s.title != "prove-delivery");
+    spec.steps
+        .retain(|s| s.title != "prove-delivery" && s.title != "readmission");
     for (slug, ready_when) in V2 {
         spec.steps
             .iter_mut()
@@ -846,6 +848,126 @@ async fn backlog_item_routed(app: &App, route: &str) -> String {
         .expect("retire v2");
     app.kinds.seed(backlog_v14()).expect("seed v14");
     id
+}
+
+#[tokio::test]
+async fn an_open_backlog_item_enters_admission_only_when_it_names_a_batch() {
+    for (batch, expected) in [(Some("first-ten"), "ready"), (None, "pending")] {
+        let app = app();
+        let id = backlog_item_routed(&app, "build").await;
+        let before = get_job(&app.router, &id).await;
+        let build = step_named(&before, "build");
+        assert_eq!(build["status"], "ready", "{before}");
+        if let Some(batch) = batch {
+            let (status, body) = send(
+                &app.router,
+                req(
+                    "PATCH",
+                    &format!("/api/jobs/{id}/metadata"),
+                    serde_json::json!({ "readmitted_in": batch }),
+                ),
+            )
+            .await;
+            assert!(status.is_success(), "{status}: {body}");
+        }
+
+        let (status, body) = convert(&app.router, &id, 14).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["converted"], true, "{body}");
+
+        let after = get_job(&app.router, &id).await;
+        let entry = step_named(&after, "readmission");
+        assert_eq!(entry["kind"], "at-station", "{entry}");
+        assert_eq!(entry["status"], expected, "{batch:?}: {entry}");
+        assert_eq!(
+            entry["metadata"]["station"], "f337ece7-8cb3-46b2-830b-14f9c0e079e9",
+            "{entry}"
+        );
+        let retained = step_named(&after, "build");
+        assert_eq!(retained["id"], build["id"], "{retained}");
+        assert_eq!(retained["status"], "ready", "{retained}");
+        let admissions = app
+            .jobs
+            .recorded_events()
+            .iter()
+            .filter(|event| {
+                event.kind == "step.ready.at-station" && event.payload["step_id"] == entry["id"]
+            })
+            .count();
+        assert_eq!(admissions, usize::from(batch.is_some()), "{batch:?}");
+    }
+}
+
+/// The write a station frame's return makes on its hand-off step, then a
+/// packet write that settles what waited on it. No frame runs in memory:
+/// `station_hand_off_pg` drives the return itself.
+async fn returned(app: &App, id: &str, slug: &str) {
+    let job = get_job(&app.router, id).await;
+    let step = step_named(&job, slug);
+    let step_id: StepId = serde_json::from_value(step["id"].clone()).expect("step id");
+    let mut row = app.jobs.get_step(&step_id).await.unwrap().expect("step");
+    row.status = StepStatus::Completed;
+    app.jobs.update_step(&row).await.expect("return");
+    let (status, body) = send(
+        &app.router,
+        req(
+            "PATCH",
+            &format!("/api/jobs/{id}/metadata"),
+            serde_json::json!({ "readmission_read": "yes" }),
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+}
+
+/// A WITHDRAWAL WAITS FOR THE RETURN TOO (backlog 753f931b). Closing skips
+/// every step still open, so a marked item withdrawn at its build lost the
+/// hand-off to Admission before a frame could record it. Only `closed`
+/// waited. An unmarked item took no hand-off and closes at once.
+#[tokio::test]
+async fn a_withdrawn_backlog_item_closes_only_after_its_admission_returns() {
+    for (disposition, terminal) in [
+        ("duplicate", "duplicate"),
+        ("stale", "stale"),
+        ("decline", "declined"),
+    ] {
+        for marked in [true, false] {
+            let app = app();
+            let id = backlog_item_routed(&app, "build").await;
+            if marked {
+                let (status, body) = send(
+                    &app.router,
+                    req(
+                        "PATCH",
+                        &format!("/api/jobs/{id}/metadata"),
+                        serde_json::json!({ "readmitted_in": "first-ten" }),
+                    ),
+                )
+                .await;
+                assert!(status.is_success(), "{status}: {body}");
+            }
+            let (status, body) = convert(&app.router, &id, 14).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let withdrawn = serde_json::json!({ "disposition": disposition });
+            complete(&app.router, &id, "build", withdrawn).await;
+            if marked {
+                let waits = get_job(&app.router, &id).await;
+                assert_eq!(waits["status"], "open", "{disposition}: {waits}");
+                assert_eq!(status_of(&waits, "readmission"), "ready", "{waits}");
+                assert_eq!(status_of(&waits, terminal), "pending", "{waits}");
+                returned(&app, &id, "readmission").await;
+            }
+
+            let after = get_job(&app.router, &id).await;
+            assert_eq!(status_of(&after, terminal), "ready", "{marked}: {after}");
+            for other in ["duplicate", "stale", "declined", "closed"] {
+                if other != terminal {
+                    assert_ne!(status_of(&after, other), "ready", "{other}: {after}");
+                }
+            }
+        }
+    }
 }
 
 fn status_of(job: &serde_json::Value, slug: &str) -> String {
@@ -948,7 +1070,13 @@ async fn a_backlog_item_at_measure_on_v2_converts_and_its_branches_are_re_derive
             .any(|c| c == "status"),
         "{build}"
     );
-    assert_eq!(repins[0]["inserted"][0]["step"], "prove-delivery");
+    let inserted: Vec<&str> = repins[0]["inserted"]
+        .as_array()
+        .expect("inserted steps")
+        .iter()
+        .map(|step| step["step"].as_str().expect("step slug"))
+        .collect();
+    assert_eq!(inserted, ["prove-delivery", "readmission"]);
     assert_eq!(
         repins[0]["unskipped"],
         serde_json::json!(BRANCHES),
@@ -979,7 +1107,6 @@ async fn a_backlog_item_at_measure_on_v2_converts_and_its_branches_are_re_derive
 /// repin_writes_the_move_whole_pg.rs).
 #[tokio::test]
 async fn a_packet_that_closed_after_the_move_was_judged_is_not_written() {
-    use boss_jobs::JobsRepository;
     let app = app();
     let id = backlog_item_routed(&app, "verify").await;
     let job_id = boss_core::job::JobId::from_uuid(uuid::Uuid::parse_str(&id).expect("job id"));

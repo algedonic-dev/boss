@@ -72,7 +72,7 @@
   .layer-network  .layer-n { background: var(--ink-raised); }
 </style>
 
-<div class="catalog theme-it">
+<div class="catalog theme-exec">
   <!-- A breadcrumb names the page's parent. It was the IT department,
        at /it (846f0b51), until IT retired as a department (design
        df0ecd8b); the page is Engineering's now, and the tree the root

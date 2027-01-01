@@ -439,7 +439,7 @@ pub(crate) fn chain_refused_alert_body(
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": {
@@ -682,7 +682,7 @@ pub(crate) fn watch_alert_body(
         ),
         "subject": subject,
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(metadata, InputChannel::PipelineFailure),
@@ -1662,7 +1662,7 @@ mod tests {
             filed[0]["kind"], "backlog-item",
             "a --for-real must not ride a measurement that did not finish: {w:?}"
         );
-        assert_eq!(filed[0]["priority"], "urgent");
+        assert_eq!(filed[0]["priority"], "critical");
         let m = &filed[0]["metadata"];
         assert_eq!(m[FOR_REQUEST], CHECK, "the dedup key names the check");
         assert_eq!(m["exit"], "1");
@@ -1794,7 +1794,7 @@ mod tests {
         assert_eq!(filed.len(), 1, "one alarm and nothing else: {w:?}");
         let alarm = &filed[0];
         assert_eq!(alarm["kind"], "backlog-item");
-        assert_eq!(alarm["priority"], "urgent");
+        assert_eq!(alarm["priority"], "critical");
         let title = alarm["title"].as_str().unwrap();
         assert!(
             title.contains(WATCHED) && title.contains("exit 2"),
@@ -2215,7 +2215,7 @@ mod tests {
         let filed = posts(&w);
         assert_eq!(filed.len(), 1, "{w:?}");
         assert_eq!(filed[0]["kind"], "backlog-item", "the alarm, not a read");
-        assert_eq!(filed[0]["priority"], "urgent");
+        assert_eq!(filed[0]["priority"], "critical");
         assert!(
             filed[0]["metadata"]["failed"]
                 .as_str()

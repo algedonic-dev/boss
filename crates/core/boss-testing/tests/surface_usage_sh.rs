@@ -340,7 +340,7 @@ const ROOT: &str = "algedonic";
 const TOPOLOGY: &[(&str, Option<&str>)] = &[
     ("algedonic", None),
     ("engineering", Some("algedonic")),
-    ("design", Some("engineering")),
+    ("architecture", Some("engineering")),
     ("finance", Some("algedonic")),
     ("operations", Some("algedonic")),
     ("estate", Some("operations")),

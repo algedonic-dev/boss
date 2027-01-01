@@ -23,6 +23,7 @@
 //! is redundant and this stays true without it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -90,7 +91,83 @@ async fn refuse_a_step_put_carrying_metadata(req: Request, next: Next) -> Respon
         .await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishResponse {
+    Normal,
+    Refused,
+    RowLanded,
+    AnswerLost,
+    RegistryUnreadable,
+}
+
+#[derive(Clone)]
+struct PublishFixture {
+    jobs: Arc<InMemoryJobs>,
+    kinds: Arc<InMemoryWorkflows>,
+    response: PublishResponse,
+    publish_attempted: Arc<AtomicBool>,
+}
+
+/// Exercise interruptions on either side of the packet write that
+/// follows the registry write (review 8df28ce1 F1).
+async fn vary_publish_response(
+    axum::extract::State(fixture): axum::extract::State<PublishFixture>,
+    req: Request,
+    next: Next,
+) -> Response {
+    use boss_jobs::JobsRepository;
+    let path = req.uri().path().to_string();
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if fixture.response == PublishResponse::RegistryUnreadable
+        && req.method() == axum::http::Method::GET
+        && matches!(segments.as_slice(), ["api", "workflows", KIND])
+        && fixture.publish_attempted.load(Ordering::Relaxed)
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if req.method() == axum::http::Method::PUT
+        && let ["api", "jobs", job, "steps", step] = segments.as_slice()
+        && let Ok(id) = serde_json::from_value(Value::from(*step))
+        && let Ok(Some(step)) = fixture.jobs.get_step(&id).await
+        && step.kind == "workflow-publish"
+    {
+        fixture.publish_attempted.store(true, Ordering::Relaxed);
+        match fixture.response {
+            PublishResponse::Refused | PublishResponse::RegistryUnreadable => {
+                return (StatusCode::CONFLICT, "this protocol is passkey-protected")
+                    .into_response();
+            }
+            PublishResponse::RowLanded => {
+                let spec = serde_json::from_value(step.metadata["workflow_spec"].clone())
+                    .expect("spec for the publish step");
+                let job = serde_json::from_value(Value::from(*job)).expect("authoring job");
+                fixture
+                    .kinds
+                    .publish_authored(
+                        spec,
+                        job,
+                        &boss_core::actor::ActorId::Automation("bootstrap".into()),
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    .expect("registry write before the step write");
+                return (StatusCode::CONFLICT, "publish step changed").into_response();
+            }
+            PublishResponse::AnswerLost => {
+                assert!(next.run(req).await.status().is_success());
+                return (StatusCode::BAD_GATEWAY, "publish answer lost").into_response();
+            }
+            PublishResponse::Normal => {}
+        }
+    }
+    next.run(req).await
+}
+
 async fn serve() -> (String, Arc<InMemoryWorkflows>) {
+    serve_where(PublishResponse::Normal).await
+}
+
+async fn serve_where(response: PublishResponse) -> (String, Arc<InMemoryWorkflows>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     for spec in seedable_platform_workflows() {
         kinds.seed(spec).expect("seed platform kind");
@@ -111,6 +188,7 @@ async fn serve() -> (String, Arc<InMemoryWorkflows>) {
                 Resource::job(),
                 Scope::All,
             )
+            .allow("platform-admin", Action::Close, Resource::job(), Scope::All)
             .allow(
                 "platform-admin",
                 Action::Update,
@@ -133,6 +211,7 @@ async fn serve() -> (String, Arc<InMemoryWorkflows>) {
     );
     let bus = RecordingEventBus::new();
     let bus_dyn: Arc<dyn EventBus> = bus.clone();
+    let stored = jobs.clone();
     let state = JobsApiState {
         kind_registry: Some(kinds.clone() as Arc<dyn WorkflowRegistry>),
         ..JobsApiState::minimal(
@@ -146,6 +225,19 @@ async fn serve() -> (String, Arc<InMemoryWorkflows>) {
     let app = router(state).layer(axum::middleware::from_fn(
         refuse_a_step_put_carrying_metadata,
     ));
+    let app = if response != PublishResponse::Normal {
+        app.layer(axum::middleware::from_fn_with_state(
+            PublishFixture {
+                jobs: stored,
+                kinds: kinds.clone(),
+                response,
+                publish_attempted: Arc::new(AtomicBool::new(false)),
+            },
+            vary_publish_response,
+        ))
+    } else {
+        app
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -169,15 +261,13 @@ fn get(base: &str, path: &str) -> Value {
     resp.json().expect("json")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_walk_publishes_with_no_step_put_carrying_metadata() {
-    let (base, kinds) = serve().await;
-    let dir = boss_testing::scratch_dir("tenant-walk-merge-door");
-    let seeds = dir.join("workflows.toml");
-    boss_testing::write_file(&seeds, SEEDS);
-
-    let walk_base = base.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+async fn walk(
+    base: &str,
+    seeds: &std::path::Path,
+    dev: bool,
+) -> anyhow::Result<boss_jobs::bootstrap::WorkflowPublishOutcome> {
+    let (base, seeds) = (base.to_string(), seeds.to_path_buf());
+    tokio::task::spawn_blocking(move || {
         // A FIXED source holding no token, never the process's live one:
         // a failing test prints the request heads it captured, and a
         // mounted Secret must not reach a gate log that way (backlog
@@ -188,11 +278,73 @@ async fn the_walk_publishes_with_no_step_put_carrying_metadata() {
         )
         .expect("a blocking client");
         boss_jobs::bootstrap::publish_workflows(
-            &client, &walk_base, &seeds, "platform", true, false, None,
+            &client, &base, &seeds, "platform", dev, false, None,
         )
     })
     .await
-    .expect("walk thread");
+    .expect("walk thread")
+}
+
+async fn design_packets(base: &str) -> Vec<Value> {
+    let base = base.to_string();
+    let list = tokio::task::spawn_blocking(move || get(&base, "/api/jobs?kind=workflow-design"))
+        .await
+        .expect("read thread");
+    list["data"].as_array().expect("jobs list").clone()
+}
+
+/// A refused publish ends the packet it opened (backlog 6c9e0a57). Two
+/// stood open at `publish` with nobody to end them; completing one later
+/// would have published its old spec.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_publish_cancels_its_design_packet_and_says_why() {
+    let (base, kinds) = serve_where(PublishResponse::Refused).await;
+    let dir = boss_testing::scratch_dir("tenant-walk-refused");
+    let seeds = dir.join("workflows.toml");
+    boss_testing::write_file(&seeds, SEEDS);
+
+    let refusal = walk(&base, &seeds, true).await.expect_err("refused");
+    let said = format!("{refusal:#}");
+    assert!(said.contains("passkey-protected"), "{said}");
+    assert!(kinds.get_active(KIND).await.is_err(), "nothing published");
+
+    let packets = design_packets(&base).await;
+    assert_eq!(packets.len(), 1, "{packets:#?}");
+    let packet = &packets[0];
+    assert_eq!(packet["status"], "cancelled", "{packet:#?}");
+    let why = packet["metadata"]["walk_refused"]
+        .as_str()
+        .expect("a reason");
+    assert!(why.contains("passkey-protected"), "{why}");
+    assert!(
+        said.contains(packet["id"].as_str().expect("id")) && said.contains("cancelled"),
+        "the refusal names the packet it ended: {said}"
+    );
+}
+
+/// A walk that may not sign leaves its packet open for the reviewer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_that_may_not_sign_leaves_its_packet_for_a_reviewer() {
+    let (base, _) = serve().await;
+    let dir = boss_testing::scratch_dir("tenant-walk-reviewer");
+    let seeds = dir.join("workflows.toml");
+    boss_testing::write_file(&seeds, SEEDS);
+
+    let refusal = walk(&base, &seeds, false).await.expect_err("unsigned");
+    assert!(format!("{refusal:#}").contains("real reviewer"));
+    let packets = design_packets(&base).await;
+    assert_eq!(packets.len(), 1, "{packets:#?}");
+    assert_eq!(packets[0]["status"], "open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_walk_publishes_with_no_step_put_carrying_metadata() {
+    let (base, kinds) = serve().await;
+    let dir = boss_testing::scratch_dir("tenant-walk-merge-door");
+    let seeds = dir.join("workflows.toml");
+    boss_testing::write_file(&seeds, SEEDS);
+
+    let outcome = walk(&base, &seeds, true).await;
     let outcome = outcome.unwrap_or_else(|e| panic!("the walk must publish: {e:#}"));
     assert_eq!(outcome.published, [KIND]);
 
@@ -242,4 +394,56 @@ async fn the_walk_publishes_with_no_step_put_carrying_metadata() {
         md("publish", "workflow_spec").and_then(|s| s.get("kind").cloned()),
         Some(Value::from(KIND))
     );
+}
+
+async fn landed_publish_keeps_its_packet(response: PublishResponse, expected: &str, error: &str) {
+    let (base, kinds) = serve_where(response).await;
+    let dir = boss_testing::scratch_dir(expected);
+    let seeds = dir.join("workflows.toml");
+    boss_testing::write_file(&seeds, SEEDS);
+
+    let refusal = walk(&base, &seeds, true).await.expect_err("publish error");
+    let said = format!("{refusal:#}");
+    let packets = design_packets(&base).await;
+    assert_eq!(packets.len(), 1, "{packets:#?}");
+    let packet = &packets[0];
+    let live = kinds.get_active(KIND).await.expect("published row");
+    let job_id = live.authoring_job_id.expect("authoring job").to_string();
+    assert_eq!(packet["id"], job_id);
+    assert_eq!(packet["status"], expected, "{packet:#?}");
+    assert!(packet["metadata"]["walk_refused"].is_null(), "{packet:#?}");
+    assert!(said.contains(&job_id) && said.contains("live"), "{said}");
+    assert!(
+        said.contains(error) && !said.contains("cancelled"),
+        "{said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_publish_is_not_cancelled_after_a_step_write_error() {
+    landed_publish_keeps_its_packet(PublishResponse::RowLanded, "open", "publish step changed")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_publish_answer_names_the_live_row_and_preserves_the_terminal() {
+    landed_publish_keeps_its_packet(PublishResponse::AnswerLost, "closed", "publish answer lost")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_leaves_its_packet_untouched_when_the_registry_cannot_be_read() {
+    let (base, _) = serve_where(PublishResponse::RegistryUnreadable).await;
+    let dir = boss_testing::scratch_dir("tenant-walk-unreadable");
+    let seeds = dir.join("workflows.toml");
+    boss_testing::write_file(&seeds, SEEDS);
+
+    let refusal = walk(&base, &seeds, true).await.expect_err("publish error");
+    let said = format!("{refusal:#}");
+    let packets = design_packets(&base).await;
+    assert_eq!(packets.len(), 1, "{packets:#?}");
+    assert_eq!(packets[0]["status"], "open");
+    assert!(packets[0]["metadata"]["walk_refused"].is_null());
+    assert!(said.contains("could not read live workflow"), "{said}");
+    assert!(said.contains("passkey-protected"), "{said}");
 }

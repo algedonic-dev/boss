@@ -7,6 +7,17 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const KEY: &str = "findings_items";
+pub const CLASSES_KEY: &str = "findings_classes";
+/// What each class code means, as the review study counted them (backlog
+/// e74b9161, `finding_classes`). Rule 21 of the builder's document numbers
+/// its own classes, and no number there is a letter here.
+pub const CLASS_MEANINGS: &str = "A interrupted between two writes, or two at once; \
+     B a failed or partial read taken as a fact; C does not assemble with main or its base; \
+     D departs from the decision or finish line; E a sentence a person reads is false or \
+     missing; F the test or proof does not hold the claim; G a second reader or door judges \
+     the same fact otherwise; H authority or evidence the caller can write; I an older reader, \
+     a rollback or the rollout order; J no bound on size, memory, time or room; K a wrong \
+     answer for one input; U not readable from the claim";
 pub const PRIOR_KEY: &str = "findings_prior";
 /// Marks a record written since a RELEASE must answer (#2265, 2026-12-10).
 /// It says whether a record's ANSWERS count, never whether its findings
@@ -25,6 +36,9 @@ pub const MAX_TEXT_BYTES: usize = 2048;
 pub struct Finding {
     pub id: String,
     pub severity: Severity,
+    /// Filing input only. Older readers require the field set of `findings_items`.
+    #[serde(skip_serializing)]
+    pub class: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +179,13 @@ pub fn validate(items: &[Finding]) -> Result<()> {
         let id = item.id.as_str();
         check_id(id)?;
         ensure!(ids.insert(id), "finding {id}: duplicate id");
+        if let Some(class) = &item.class {
+            // Codes from the measured review corpus on e74b9161. U means unclassified.
+            ensure!(
+                matches!(class.as_bytes(), [b'A'..=b'K' | b'U']),
+                "finding {id}: class must be A–K or U. {CLASS_MEANINGS}."
+            );
+        }
         let check =
             |field, value| check_text(field, value).with_context(|| format!("finding {id}"));
         check("claim", &item.claim)?;
@@ -536,6 +557,37 @@ reproduce = 'Read the write path'
                     .contains("at least one blocking finding")
             );
         }
+    }
+
+    #[test]
+    fn a_finding_class_is_optional_and_keeps_the_historical_item_shape() {
+        let plain = parse(BLOCKING).unwrap();
+        let classified = parse(&format!("{BLOCKING}\nclass = 'A'")).unwrap();
+        assert_eq!(
+            serde_json::to_value(classified).unwrap(),
+            serde_json::to_value(plain).unwrap(),
+        );
+
+        let error = parse(&format!("{BLOCKING}\nclass = 'Z'"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("finding F1") && error.contains("A–K or U"));
+        assert!(error.contains(CLASS_MEANINGS), "{error}");
+    }
+
+    /// Every code the check takes is explained, once, and no other is: a
+    /// reviewer reads the letters here and nowhere else.
+    #[test]
+    fn every_class_code_the_check_takes_is_explained() {
+        let explained: Vec<&str> = CLASS_MEANINGS
+            .split("; ")
+            .map(|part| part.split_once(' ').unwrap().0)
+            .collect();
+        let taken: Vec<String> = ('A'..='Z')
+            .map(String::from)
+            .filter(|code| parse(&format!("{BLOCKING}\nclass = '{code}'")).is_ok())
+            .collect();
+        assert_eq!(explained, taken);
     }
 
     #[test]

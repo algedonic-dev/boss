@@ -56,14 +56,29 @@ pub enum Cmd {
     /// `merged`, an item's `build`). The dispatcher clears the block when
     /// it does, and the item is ready work again with no order.
     ///
+    /// `--until '<condition>'` instead DEFERS the item: no packet ends the
+    /// wait, so nothing ends it but `boss unblock <item> --until`, and no
+    /// date does either (design d77b448d D6). Pulls and dispatch pass
+    /// over it. An urgent item is refused: a deferral is no way round
+    /// urgent-first.
+    ///
     /// SINGLE-quote `--why`, or use `--why-file`: inside double quotes a
     /// backticked word is run by the shell (backlog 2376b89e).
     Block {
         /// The item that waits: the full uuid, or 8+ characters of it.
         item: String,
         /// What it waits on: `<packet>` or `<packet>:<step-slug>`.
+        #[arg(long, required_unless_present = "until", conflicts_with = "until")]
+        on: Option<String>,
+        /// The condition or date the item is deferred to, in words. Nothing parses it.
         #[arg(long)]
-        on: String,
+        until: Option<String>,
+        /// Whose decision the deferral is, when it is not yours. Needs --said-in.
+        #[arg(long, requires = "until", requires = "said_in")]
+        decided_by: Option<String>,
+        /// The packet that holds that person's words.
+        #[arg(long, requires = "decided_by")]
+        said_in: Option<String>,
         /// Why it waits — the sequencing reason an order used to carry.
         #[arg(long, conflicts_with = "why_file")]
         why: Option<String>,
@@ -72,9 +87,19 @@ pub enum Cmd {
         why_file: Option<std::path::PathBuf>,
     },
     /// End an item's block by hand, on the record: the edge is cleared and `waiting_on_cleared` keeps what it was and why it ended.
+    ///
+    /// `--until` ends its deferral instead, and `waiting_until_cleared`
+    /// keeps that. A deferral a person decided is ended by that person, or
+    /// with `--said-in <packet>` naming the packet that holds their words.
     Unblock {
         /// The blocked item: the full uuid, or 8+ characters of it.
         item: String,
+        /// End the item's deferral, not its block on a packet.
+        #[arg(long)]
+        until: bool,
+        /// The packet holding the words of the person whose deferral this ends.
+        #[arg(long, requires = "until")]
+        said_in: Option<String>,
         /// Why the block ends now rather than when its blocker is done.
         #[arg(long, conflicts_with = "why_file")]
         why: Option<String>,
@@ -91,19 +116,35 @@ pub async fn dispatch(cmd: Cmd, now: chrono::DateTime<chrono::Utc>) -> Result<()
         Cmd::Block {
             item,
             on,
+            until,
+            decided_by,
+            said_in,
             why,
             why_file,
         } => {
             let why = crate::prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
-            block_item(&wire, &item, &on, &why, &at).await?
+            match (on, until) {
+                (Some(on), None) => block_item(&wire, &item, &on, &why, &at).await?,
+                (None, Some(until)) => {
+                    let said = decided_by.as_deref().zip(said_in.as_deref());
+                    defer_item(&wire, &item, &until, &why, said, &at).await?
+                }
+                _ => bail!("boss block takes one of --on and --until"),
+            }
         }
         Cmd::Unblock {
             item,
+            until,
+            said_in,
             why,
             why_file,
         } => {
             let why = crate::prose::text_or_file("--why", "--why-file", why, why_file.as_deref())?;
-            unblock_item(&wire, &item, &why, &at).await?
+            if until {
+                end_deferral(&wire, &item, &why, said_in.as_deref(), &at).await?
+            } else {
+                unblock_item(&wire, &item, &why, &at).await?
+            }
         }
     };
     println!("{out}");
@@ -472,8 +513,15 @@ pub(crate) async fn unblock_item(wire: &Wire, item: &str, why: &str, at: &str) -
         .to_string();
     let md = metadata(&waiter);
     let Some(was) = block::describe(&md) else {
+        let deferred = match md.get(block::WAITING_UNTIL) {
+            Some(_) => format!(
+                ". It is deferred: `boss unblock {} --until --why '<reason>'` ends that",
+                short(&item_id)
+            ),
+            None => String::new(),
+        };
         bail!(
-            "boss unblock: refused — {} waits on nothing; there is no block to end",
+            "boss unblock: refused — {} waits on nothing; there is no block to end{deferred}",
             short(&item_id)
         );
     };
@@ -507,6 +555,197 @@ pub(crate) async fn unblock_item(wire: &Wire, item: &str, why: &str, at: &str) -
     Ok(format!(
         "boss unblock: {} no longer waits on {was} — ended by {by}",
         short(&item_id)
+    ))
+}
+
+/// The agents registry, whole. It says who the caller signs as (the
+/// server records an agent's registered id, not the login it signed
+/// with) and whether a decider is an agent.
+async fn agents(wire: &Wire) -> Result<Vec<Value>> {
+    let read = wire
+        .call(reqwest::Method::GET, "/api/agents", None)
+        .await?
+        .context("the agents registry read back empty")?;
+    let rows = read["data"]
+        .as_array()
+        .context("the agents registry answered no rows")?;
+    if read["total"].as_u64() != Some(rows.len() as u64) {
+        bail!(
+            "the agents registry answered {} rows of {}",
+            rows.len(),
+            read["total"]
+        );
+    }
+    Ok(rows.clone())
+}
+
+/// `id` as the server records it: an agent's one registered id, and any
+/// other name as it is written.
+fn recorded_name(agents: &[Value], id: &str) -> String {
+    crate::dispatch::resolve_agent(agents, id).unwrap_or_else(|| id.to_string())
+}
+
+/// The rule the verb keeps on ending a deferral (design d77b448d Q1):
+/// anyone ends one an agent or an automaton decided; one a person decided
+/// is ended by that person, or on their words in a named packet. A decider
+/// the record does not name reads as a person.
+fn may_end(agents: &[Value], decided_by: &str, by: &str, said_in: Option<&str>) -> bool {
+    recorded_name(agents, decided_by) == by
+        || crate::dispatch::resolve_agent(agents, decided_by).is_some()
+        || decided_by.starts_with("automation:")
+        || said_in.is_some()
+}
+
+/// The full id of the packet that holds a person's words.
+async fn words_in(wire: &Wire, packet: &str) -> Result<String> {
+    let packet = read(wire, packet).await?;
+    Ok(crate::envelope::job_id(&packet)
+        .context("the --said-in packet has no id")?
+        .to_string())
+}
+
+/// What a deferral write needs of the item and its writer.
+struct Judged {
+    item: Value,
+    id: String,
+    agents: Vec<Value>,
+    by: String,
+}
+
+async fn judge(wire: &Wire, item: &str) -> Result<Judged> {
+    let caller = wire
+        .caller_id()
+        .context(
+            "nothing names the actor running this verb: set BOSS_ACTOR (a deferral records who)",
+        )?
+        .to_string();
+    let item = read(wire, item).await?;
+    let id = crate::envelope::job_id(&item)
+        .context("the item has no id")?
+        .to_string();
+    let agents = agents(wire).await?;
+    let by = recorded_name(&agents, &caller);
+    Ok(Judged {
+        item,
+        id,
+        agents,
+        by,
+    })
+}
+
+/// Send a deferral write that lands only on the deferral it read.
+async fn write_deferral(wire: &Wire, judged: &Judged, verb: &str, patch: Value) -> Result<Value> {
+    let command = block::guarded_deferral(&metadata(&judged.item), patch, uuid::Uuid::new_v4());
+    match write_guarded(wire, &judged.id, &command).await? {
+        Wrote::Landed(row) => Ok(row),
+        Wrote::Moved(said) => bail!(
+            "{verb}: refused — nothing was written on {} (the door: {said})",
+            short(&judged.id)
+        ),
+    }
+}
+
+/// Record that the item is deferred. `said` is whose decision it is and
+/// the packet holding their words, when the decision is not the caller's.
+pub(crate) async fn defer_item(
+    wire: &Wire,
+    item: &str,
+    until: &str,
+    why: &str,
+    said: Option<(&str, &str)>,
+    at: &str,
+) -> Result<String> {
+    let why = checked_why(why).map_err(|e| anyhow!(e))?;
+    let until = checked_why(until).map_err(|e| anyhow!("--until: {e}"))?;
+    let judged = judge(wire, item).await?;
+    let id8 = short(&judged.id);
+    let row: boss_core::job::Job = serde_json::from_value(judged.item.clone())
+        .context("the item does not read as a packet")?;
+    if row.kind != "backlog-item" || row.status != boss_core::job::JobStatus::Open {
+        bail!("boss block: refused — only an open backlog item is deferred, and {id8} is not one");
+    }
+    if let Some(now) = row.metadata.get(block::WAITING_UNTIL) {
+        bail!(
+            "boss block: refused — {id8} is already deferred until {}; end that first with \
+             `boss unblock {id8} --until --why '<reason>'`",
+            text(now, "until")
+        );
+    }
+    if block::hurries(&row) {
+        bail!(
+            "boss block: refused — {id8} is urgent, and a deferral holds no urgent item back. \
+             When it is not urgent now, say so first: `boss job priority {id8} high --why '<reason>'`"
+        );
+    }
+    let (decided_by, said_in) = match said {
+        Some((who, packet)) => (
+            recorded_name(&judged.agents, who),
+            Some(words_in(wire, packet).await?),
+        ),
+        None => (judged.by.clone(), None),
+    };
+    let patch = block::defer_patch(until, why, &decided_by, said_in.as_deref(), &judged.by, at);
+    let after = write_deferral(wire, &judged, "boss block", patch).await?;
+    // A deferral stops no run that already holds a step (D2).
+    let running: Vec<&str> = judged.item["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|step| text(step, "status") == "active")
+        .map(|step| {
+            step.pointer("/metadata/agent_run")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| text(step, "title"))
+        })
+        .collect();
+    let running = match running.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\n  already under way and NOT stopped by this: {}",
+            running.join(", ")
+        ),
+    };
+    Ok(format!(
+        "boss block: {id8} \"{}\" is deferred until {until} — decided by {decided_by}, recorded by {}\n  \
+         pulls and dispatch pass over it; no date ends it: `boss unblock {id8} --until --why '<reason>'` does{running}",
+        crate::envelope::job_title(&after).unwrap_or("?"),
+        judged.by,
+    ))
+}
+
+/// End the item's deferral on the record, by the rule of [`may_end`].
+pub(crate) async fn end_deferral(
+    wire: &Wire,
+    item: &str,
+    why: &str,
+    said_in: Option<&str>,
+    at: &str,
+) -> Result<String> {
+    let why = checked_why(why).map_err(|e| anyhow!(e))?;
+    let judged = judge(wire, item).await?;
+    let id8 = short(&judged.id);
+    let md = metadata(&judged.item);
+    let Some(was) = md.get(block::WAITING_UNTIL) else {
+        bail!("boss unblock: refused — {id8} is not deferred");
+    };
+    let decided_by = text(was, "decided_by");
+    let said_in = match said_in {
+        Some(packet) => Some(words_in(wire, packet).await?),
+        None => None,
+    };
+    if !may_end(&judged.agents, decided_by, &judged.by, said_in.as_deref()) {
+        bail!(
+            "boss unblock: refused — {decided_by:?} decided this deferral of {id8}, and only they \
+             end it. When they have said so, name the packet that holds their words: \
+             `boss unblock {id8} --until --said-in <packet> --why '<reason>'`"
+        );
+    }
+    let until = text(was, "until").to_string();
+    let patch = block::end_deferral_patch(&md, why, said_in.as_deref(), &judged.by, at);
+    write_deferral(wire, &judged, "boss unblock", patch).await?;
+    Ok(format!(
+        "boss unblock: {id8} is no longer deferred until {until} — ended by {}",
+        judged.by
     ))
 }
 
@@ -658,6 +897,16 @@ mod tests {
         let bus = boss_testing::RecordingEventBus::new();
         let bus_dyn: Arc<dyn boss_core::port::EventBus> = bus.clone();
         let publisher = boss_core::publisher::DomainPublisher::new(bus_dyn, "jobs");
+        // The registry names the login's agent, as the live door does: a
+        // write signed with the login is recorded under the agent's id.
+        let agents = Arc::new(
+            boss_jobs::agents::InMemoryAgents::new()
+                .with_agent("agent-claude-b", ["claude-b@algedonic.dev"]),
+        );
+        let login = Arc::new(boss_jobs::agents::LoginDoor::new(
+            agents.clone(),
+            publisher.clone(),
+        ));
         let policy: Arc<dyn PolicyClient> = Arc::new(
             FakePolicyClient::builder()
                 .allow(
@@ -675,6 +924,19 @@ mod tests {
             publisher,
             policy,
             Arc::new(boss_clock_client::WallClockClient),
+        ))
+        .merge(boss_jobs::agents::http::router(
+            boss_jobs::agents::http::AgentsApiState {
+                registry: agents,
+                classes: None,
+                departments: None,
+                pools: None,
+                stations: None,
+            },
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            login,
+            boss_jobs::agents::resolve_login,
         ));
         let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let store = jobs.clone();
@@ -926,5 +1188,118 @@ mod tests {
             .expect_err("closed");
         assert!(err.to_string().contains("the blocker is closed"), "{err}");
         assert_eq!(item_md(&jobs).await, json!({}));
+    }
+
+    async fn lowered(jobs: &boss_jobs::InMemoryJobs) {
+        let mut item = jobs.get_job(&id(ITEM)).await.unwrap().unwrap();
+        item.priority = Priority::Standard;
+        jobs.update_job(&item).await.unwrap();
+    }
+
+    /// A WAIT FOR A DATE (backlog f1e06d91): 7fe00359 and 312c9917 waited
+    /// only for a day, `--on` takes a packet, and each pull opened a run on
+    /// them. Recorded under the agent's own id, read as deferred by the
+    /// pulls' predicate, and ended on the record beside a block it leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dated_wait_is_recorded_read_and_ended_on_the_record() {
+        let (base, jobs) = serve(json!({})).await;
+        let wire = Wire::at(base, named()).unwrap();
+        let defer = || {
+            defer_item(
+                &wire,
+                "5c58d393",
+                "2027-01-05",
+                "a week of readings",
+                None,
+                AT,
+            )
+        };
+
+        let urgent = defer().await.unwrap_err().to_string();
+        assert!(urgent.contains("is urgent"), "{urgent}");
+        assert_eq!(item_md(&jobs).await, json!({}), "nothing written");
+
+        lowered(&jobs).await;
+        let out = defer().await.expect("recorded");
+        assert!(out.contains("deferred until 2027-01-05"), "{out}");
+        let row = jobs.get_job(&id(ITEM)).await.unwrap().unwrap();
+        assert_eq!(row.metadata[block::WAITING_UNTIL]["by"], "agent-claude-b");
+        assert!(matches!(
+            block::withheld(&row),
+            block::Withheld::Deferred(_)
+        ));
+
+        let again = defer().await.unwrap_err().to_string();
+        assert!(again.contains("already deferred"), "{again}");
+        let packet = unblock_item(&wire, ITEM, "no packet", AT)
+            .await
+            .unwrap_err();
+        assert!(packet.to_string().contains("--until"), "{packet}");
+
+        block_item(&wire, ITEM, "b13b8de9:merged", "both at once", AT)
+            .await
+            .expect("an item can hold both");
+        end_deferral(&wire, ITEM, "the week is read", None, AT)
+            .await
+            .expect("ended");
+        let row = jobs.get_job(&id(ITEM)).await.unwrap().unwrap();
+        assert!(row.metadata.get(block::WAITING_UNTIL).is_none());
+        let ended = &row.metadata[block::WAITING_UNTIL_CLEARED];
+        assert_eq!(ended["was"]["until"], "2027-01-05");
+        assert_eq!(ended["why"], "the week is read");
+        assert_eq!(block::waits_on(&row.metadata), Some(CAR), "the block stays");
+    }
+
+    /// A PERSON'S DECISION (design d77b448d Q1): recorded for them only
+    /// with the packet holding their words, and ended only on their words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_persons_deferral_is_ended_only_on_their_words() {
+        let (base, jobs) = serve(json!({})).await;
+        lowered(&jobs).await;
+        let wire = Wire::at(base, named()).unwrap();
+        let said = Some(("emp-1", "35f828cf"));
+        defer_item(&wire, ITEM, "the spring", "not now", said, AT)
+            .await
+            .expect("recorded for them");
+        let record = item_md(&jobs).await[block::WAITING_UNTIL].clone();
+        assert_eq!(record["decided_by"], "emp-1");
+        assert_eq!(record["said_in"], OTHER, "the full id");
+
+        let refused = end_deferral(&wire, ITEM, "I think so", None, AT)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("emp-1") && refused.contains("--said-in"),
+            "{refused}"
+        );
+        assert_eq!(item_md(&jobs).await[block::WAITING_UNTIL], record);
+        end_deferral(&wire, ITEM, "they said go", Some("35f828cf"), AT)
+            .await
+            .expect("on their words");
+        assert_eq!(
+            item_md(&jobs).await[block::WAITING_UNTIL_CLEARED]["said_in"],
+            OTHER
+        );
+    }
+
+    #[test]
+    fn who_may_end_a_deferral() {
+        let agents = [json!({ "id": "agent-a", "aliases": ["a@example.test"] })];
+        for (decided_by, by, said_in, may) in [
+            ("agent-a", "agent-b", None, true),
+            ("a@example.test", "agent-b", None, true),
+            ("automation:rule:x", "agent-b", None, true),
+            ("emp-1", "emp-1", None, true),
+            ("emp-1", "agent-a", None, false),
+            ("emp-1", "agent-a", Some("35f828cf"), true),
+            ("", "agent-a", None, false),
+        ] {
+            assert_eq!(
+                may_end(&agents, decided_by, by, said_in),
+                may,
+                "{decided_by} {by}"
+            );
+        }
     }
 }

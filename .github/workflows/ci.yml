@@ -190,7 +190,25 @@ jobs:
           bunx playwright install --with-deps chromium
 
       - name: Gate
-        run: infra/gate.sh
+        # With a process list of its own, as the cluster's gate has in its
+        # pod (backlog 317074a4). The build launcher calls a robot ended
+        # only when it can read every process started since, and one that
+        # another account starts on this runner cannot be read: four of its
+        # tests waited their whole minute on PR 273. The gate itself still
+        # runs as the runner's own account.
+        #
+        # On PR 275, the first gate started this way, forty-seven tests of one
+        # program failed with "Too many open files". sudo's session can have
+        # a lower limit than the runner's shell, so the gate is given the
+        # shell's. That log named no limit; the line before the gate now
+        # says all three.
+        run: |
+          files=$(ulimit -n)
+          echo "open files: runner $files, sudo $(sudo -E sh -c 'ulimit -n')," \
+            "gate $(sudo -E prlimit "--nofile=$files" sh -c 'ulimit -n')"
+          sudo -E prlimit "--nofile=$files" unshare --pid --fork --kill-child --mount-proc \
+            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups \
+            env "HOME=$HOME" "PATH=$PATH" infra/gate.sh
 
       - name: The gate's receipt
         # The receipt names every check and its verdict. Printed on

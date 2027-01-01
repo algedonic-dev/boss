@@ -3,7 +3,10 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Deserialize)]
+/// No `Debug`: this struct holds the broker's root credentials and the
+/// database URL, and one log line of it would print them all (backlog
+/// 92c5b880). A line that needs a setting names that setting.
+#[derive(Clone, Deserialize)]
 pub struct DispatcherConfig {
     pub nats_url: String,
     pub jobs_api_url: String,
@@ -187,5 +190,23 @@ impl Default for DispatcherConfig {
             broker_github_app_installation_id: env_value("BOSS_BROKER_GITHUB_APP_INSTALLATION_ID"),
             broker_github_app_private_key: env_value("BOSS_BROKER_GITHUB_APP_PRIVATE_KEY"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The root credentials cannot reach a log line through this struct.
+    /// Compiling is the assertion: were `DispatcherConfig` ever `Debug`,
+    /// both impls below would apply and the call would be ambiguous.
+    #[test]
+    fn the_config_cannot_be_printed() {
+        trait Printable<Marker> {
+            fn refused() {}
+        }
+        impl<T> Printable<()> for T {}
+        impl<T: std::fmt::Debug> Printable<u8> for T {}
+        <DispatcherConfig as Printable<_>>::refused();
     }
 }

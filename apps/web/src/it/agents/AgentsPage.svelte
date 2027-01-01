@@ -28,6 +28,7 @@
     RUN_WINDOW,
     seatAgent,
     seatsText,
+    UNSEATED_TEXT,
     type Agent,
     type AgentDetail,
     type SeatOutcome,
@@ -49,11 +50,13 @@
     roster = { kind: 'ready', data: roster.data.map((x) => (x.id === row.id ? row : x)) };
   }
 
-  async function seat(a: Agent): Promise<void> {
+  const seat = (a: Agent): Promise<void> => write(a, parseSeats(drafts[a.id] ?? a.stations.join(', ')));
+
+  async function write(a: Agent, stations: ReadonlyArray<string>): Promise<void> {
     seating = { ...seating, [a.id]: 'sending' };
     // `expected` is the seats this card SHOWS: the door writes only while
     // the registry still holds them (review 1a49c3a7 finding 1).
-    const out = await seatAgent(a.id, a.stations, parseSeats(drafts[a.id] ?? a.stations.join(', ')));
+    const out = await seatAgent(a.id, a.stations, stations);
     seating = { ...seating, [a.id]: out };
     if (out.kind === 'applied') {
       show(out.after);
@@ -79,7 +82,7 @@
   const when = (iso: string | null): string => (iso ? `${iso.slice(0, 10)} ${iso.slice(11, 16)}Z` : '—');
 </script>
 
-<div class="ag-root">
+<div class="theme-exec ag-root">
   <PageHeader
     eyebrow="IT · Registry · who runs work besides people"
     title="Agents"
@@ -153,16 +156,31 @@
           <p class="ag-quiet">
             Changes this row's seats and nothing else, through the agents registry's seat door, and only
             while the registry still holds the seats shown above; signed by your session. The door admits
-            an operator-tier session only: yours after Operator access with your passkey. An empty list
-            unseats it.
+            an operator-tier session only: yours after Operator access with your passkey.
           </p>
         </form>
+        <!-- UNSEATING HAS ITS OWN NAME (backlog cca65d43): it was the Seat
+             button with the field cleared. Same door, same seats shown. -->
+        {#if a.stations.length > 0}
+          <div class="ag-unseat" role="group" aria-label="Unseat {a.id}">
+            {#if a.stations.length > 1}
+              {#each a.stations as station, i (i)}
+                {@const rest = a.stations.filter((_, j) => j !== i)}
+                <button type="button" disabled={sent === 'sending'} onclick={() => void write(a, rest)}
+                  title="Leaves it seated at {seatsText(rest)}">Unseat {a.id} from {station}</button>
+              {/each}
+            {/if}
+            <button type="button" disabled={sent === 'sending'} onclick={() => void write(a, [])}>Unseat {a.id}{a.stations.length > 1 ? ' from every station' : ` from ${a.stations[0]}`}</button>
+            <p class="ag-quiet">{UNSEATED_TEXT}</p>
+          </div>
+        {/if}
         {#if sent === 'sending'}
           <p class="ag-quiet">Sending to the agents registry…</p>
         {:else if sent?.kind === 'applied'}
           <div class="ag-seat-result">
             <p class="mono">Before: {seatsText(sent.before.stations)}</p>
             <p class="mono">After: {seatsText(sent.after.stations)}</p>
+            {#if sent.after.stations.length === 0}<p>{UNSEATED_TEXT}</p>{/if}
             {#if sent.changes.length === 0}
               <p>The registry already held these seats; the door changed nothing.</p>
             {:else}
@@ -249,7 +267,6 @@
 </div>
 
 <style>
-  .ag-root { padding: 0 32px 32px; }
   .ag-quiet { color: var(--static); font-size: 13px; }
   .ag-fail {
     color: var(--warn); border: 1px solid var(--warn);
@@ -274,6 +291,8 @@
   .ag-seat label { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; color: var(--static); }
   .ag-seat input { min-width: 16ch; flex: 1 1 24ch; max-width: 60ch; }
   .ag-seat button { margin-top: 6px; }
+  .ag-unseat { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; font-size: 13px; }
+  .ag-unseat p { flex-basis: 100%; margin: 2px 0; }
   .ag-seat-result { border: 1px solid var(--hairline); padding: 8px 12px; margin-top: 8px; font-size: 13px; }
   .ag-seat-result p, .ag-seat-result ul { margin: 2px 0; }
   .ag-tbl { overflow-x: auto; }

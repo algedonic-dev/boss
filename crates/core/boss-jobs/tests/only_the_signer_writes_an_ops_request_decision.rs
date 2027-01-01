@@ -54,7 +54,7 @@ use boss_core::publisher::DomainPublisher;
 use boss_jobs::http::{FixtureGatewayVerifier, JobsApiState, router};
 use boss_jobs::owner_resolution::RosterLookup;
 use boss_jobs::registry::WorkflowSpec;
-use boss_jobs::{InMemoryJobs, InMemoryWorkflows, WorkflowRegistry};
+use boss_jobs::{InMemoryJobs, InMemoryWorkflows, JobsRepository, WorkflowRegistry};
 use boss_policy_client::{Action, FakePolicyClient, PolicyClient, Resource, Scope};
 use boss_testing::RecordingEventBus;
 use hmac::{Hmac, KeyInit, Mac};
@@ -83,7 +83,11 @@ fn declared_row() -> WorkflowSpec {
 /// publishing the row that was live.
 fn no_writer_row() -> WorkflowSpec {
     let mut spec = declared_row();
-    for step in spec.steps.iter_mut().filter(|s| s.title == "approve") {
+    for step in spec
+        .steps
+        .iter_mut()
+        .filter(|s| s.title == "approve" || s.title == "settle")
+    {
         step.fields
             .retain(|f| !SIGNER_KEYS.contains(&f.name.as_str()));
     }
@@ -548,7 +552,12 @@ fn the_car_adds_two_signer_fields_and_nothing_else() {
                 .filter(|f| f.writer.is_some())
                 .map(move |f| format!("{}.{}", s.title, f.name))
         })
-        .filter(|name| name != "approve.decision" && name != "approve.comment")
+        .filter(|name| {
+            // `settle` closes a lost answer (2956a189); its two are the signer's too.
+            !["approve", "settle"]
+                .iter()
+                .any(|s| SIGNER_KEYS.iter().any(|k| *name == format!("{s}.{k}")))
+        })
         .collect();
     assert!(elsewhere.is_empty(), "no other writer: {elsewhere:?}");
     assert!(
@@ -1082,4 +1091,229 @@ async fn publish_then_both_controls_then_the_road_back() {
         StatusCode::NO_CONTENT,
         "after the road back a request filed now answers as it did before the car: {body}"
     );
+}
+
+/// A PASSKEY SETTLES A LOST ANSWER (backlog 2956a189): the way out that
+/// the refusals in the runner's file have to leave open. The person writes
+/// what they found and signs; the request closes on `indeterminate`; and
+/// the execute nobody answered is skipped, not completed in the runner's
+/// name.
+#[tokio::test]
+async fn a_passkey_settles_a_request_whose_answer_was_lost() {
+    settles_a_lost_answer(false).await;
+}
+
+#[tokio::test]
+async fn a_request_marked_before_the_step_existed_is_moved_and_settled() {
+    settles_a_lost_answer(true).await;
+}
+
+fn row_without_settle() -> WorkflowSpec {
+    let mut row = declared_row();
+    row.steps.retain(|step| step.title != "settle");
+    let terminal = row
+        .steps
+        .iter_mut()
+        .find(|step| step.title == "indeterminate")
+        .expect("indeterminate");
+    terminal.ready_when = terminal
+        .ready_when
+        .strip_prefix("steps.settle.done OR (")
+        .and_then(|predicate| predicate.strip_suffix(')'))
+        .expect("settle is one way to indeterminate")
+        .to_owned();
+    row
+}
+
+async fn settles_a_lost_answer(marked_before_the_step: bool) {
+    let row = if marked_before_the_step {
+        row_without_settle()
+    } else {
+        declared_row()
+    };
+    let Fixture { app, jobs } = fixture(row, HEALTHY);
+    let job = uuid::Uuid::new_v4().to_string();
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/api/jobs",
+        "emp-david",
+        None,
+        Some(json!({
+            "id": job, "kind": "ops-request",
+            "subject": {"subject_kind": "custom", "id": "forge"},
+            "title": "a request whose host went down", "owner_id": "emp-david",
+            "status": "open", "priority": "standard",
+            "metadata": {"host": "forge", "verb": "unit-status", "args": ["boss-ops-runner.service"]},
+            "tags": [], "opened_on": "2026-12-27",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // A pass of the runner takes it, and is never heard from again.
+    let id = settle_step(&app, &job, "execute").await["id"].clone();
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/api/jobs/{job}/steps/{}/claim", id.as_str().unwrap()),
+        "automation:ops-runner",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "the claim: {status} {body}");
+    assert_eq!(settle_step(&app, &job, "execute").await["status"], "active");
+    if marked_before_the_step {
+        mark_the_loss(&app, &job).await;
+        let version = publish(&app, &jobs, &declared_row()).await;
+        let (status, body) = send(
+            &app,
+            "POST",
+            &format!("/api/jobs/{job}/convert"),
+            "emp-david",
+            None,
+            Some(json!({"to_version": version})),
+        )
+        .await;
+        assert!(status.is_success(), "convert: {status} {body}");
+        let settle = settle_step(&app, &job, "settle").await;
+        assert_eq!(settle["status"], "ready", "{settle}");
+        assert!(settle["metadata"].get("claimed_by").is_none(), "{settle}");
+        assert_eq!(settle_step(&app, &job, "execute").await["status"], "active");
+    }
+    let id = settle_step(&app, &job, "settle").await["id"].clone();
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &format!("/api/jobs/{job}/steps/{}/metadata", id.as_str().unwrap()),
+        "automation:ops-runner",
+        None,
+        Some(json!({"verb": "unit-status", "host": "forge",
+            "args": ["boss-ops-runner.service"], "claimed_by": "automation:ops-runner:forge:1"})),
+    )
+    .await;
+    assert!(status.is_success(), "what was claimed: {status} {body}");
+    if !marked_before_the_step {
+        mark_the_loss(&app, &job).await;
+    }
+
+    let settle = settle_step(&app, &job, "settle").await;
+    assert_eq!(settle["status"], "ready", "{settle}");
+    let id = settle["id"].as_str().unwrap().to_string();
+    let door = format!("/api/jobs/{job}/steps/{id}");
+    let found = json!({"decision": "approved", "comment": "the node is off: it ran"});
+    let (status, _) = send(
+        &app,
+        "PATCH",
+        &format!("{door}/metadata"),
+        "agent-claude",
+        None,
+        Some(found.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "an agent wrote the finding");
+    let (status, body) = as_david(&app, "PATCH", &format!("{door}/metadata"), found).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // The signer's own session, with no passkey, does not close it.
+    let role = json!({"role": "platform-admin"});
+    let _ = as_david(&app, "POST", &format!("{door}/sign-offs"), role).await;
+    let (status, body) = as_david(&app, "PUT", &door, json!({"status": "completed"})).await;
+    assert!(
+        status.is_client_error(),
+        "settled without a passkey: {status} {body}"
+    );
+    assert_eq!(settle_step(&app, &job, "settle").await["status"], "ready");
+
+    let step_id = boss_core::job::StepId::from_uuid(uuid::Uuid::parse_str(&id).unwrap());
+    let shown = jobs.get_step(&step_id).await.unwrap().expect("settle");
+    let ticket = boss_core::presence::PresenceTicket {
+        i: "emp-david".into(),
+        s: id.clone(),
+        h: shown.shape_hash(),
+        n: "settle-ceremony".into(),
+        e: boss_core::presence::now_epoch() + 60,
+    }
+    .encode(KEY)
+    .expect("a ticket signs");
+    for (method, uri, body) in [
+        (
+            "POST",
+            format!("{door}/sign-offs"),
+            json!({"role": "platform-admin"}),
+        ),
+        ("PUT", door.clone(), json!({"status": "completed"})),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header("x-boss-user", identity("emp-david"))
+            .header("cookie", session_cookie(KEY))
+            .header("x-boss-presence", &ticket)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let said = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            status.is_success(),
+            "{method} {uri}: {status} {}",
+            String::from_utf8_lossy(&said)
+        );
+    }
+
+    // The dispatcher's complete-on-ready rule does this for any outcome.
+    let terminal = settle_step(&app, &job, "indeterminate").await;
+    assert_eq!(terminal["status"], "ready", "{terminal}");
+    let (status, body) = send(
+        &app,
+        "PUT",
+        &format!("/api/jobs/{job}/steps/{}", terminal["id"].as_str().unwrap()),
+        "automation:dispatcher",
+        None,
+        Some(json!({"status": "completed"})),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, closed) = send(
+        &app,
+        "GET",
+        &format!("/api/jobs/{job}"),
+        "emp-david",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(closed["status"], "closed", "{closed}");
+    let execute = settle_step(&app, &job, "execute").await;
+    assert_eq!(execute["status"], "skipped", "{execute}");
+    assert!(
+        execute["metadata"].get("disposition").is_none(),
+        "nothing was written in the runner's name: {execute}"
+    );
+}
+
+async fn mark_the_loss(app: &axum::Router, job: &str) {
+    let (status, body) = send(
+        app,
+        "PATCH",
+        &format!("/api/jobs/{job}/metadata"),
+        "automation:ops-runner",
+        None,
+        Some(json!({"execute_outcome_unknown": {"state": "claimed, outcome unknown"}})),
+    )
+    .await;
+    assert!(status.is_success(), "the runner's mark: {status} {body}");
+}
+
+async fn settle_step(app: &axum::Router, job: &str, slug: &str) -> Value {
+    let uri = format!("/api/jobs/{job}/steps");
+    let (status, steps) = send(app, "GET", &uri, "emp-david", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{steps}");
+    steps
+        .as_array()
+        .and_then(|all| all.iter().find(|s| s["spec_slug"] == slug))
+        .cloned()
+        .unwrap_or_else(|| panic!("no {slug} step: {steps}"))
 }

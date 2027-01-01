@@ -27,9 +27,9 @@
 #     claimed at 17:53Z.
 #
 # THE ARGS ARE THE DECLARATION, as registry data:
-#   - priorities: `urgent,emergency`. Nothing else is read — a standard
+#   - priorities: `critical`. Nothing else is read — a standard
 #     item is never released and never alarmed, and the handler's test
-#     holds this shipped row to exactly these two.
+#     holds this shipped row to exactly that.
 #   - release_after_hours, 6: an agent-claimed `build` with no open
 #     agent-run and no car in flight (open, not landed), and nothing on
 #     the item, its runs or its cars moved for six hours, goes back to
@@ -41,6 +41,15 @@
 #     past three days (the measured p90 was 3.6) that has landed a car,
 #     or carried more than ten runs, gets an outstanding rescope request
 #     on the item itself (47c74967 D2). A finish-line write answers it.
+#
+# AND A PRIORITY LAPSES (design fe4a08fc D4, backlog 0e13e3b4). An item
+# whose priority was last set or reaffirmed longer ago than its band's
+# `expires_after_hours` (infra/platform/priority-bands/critical.toml, 72)
+# and that no car in flight names goes one band down through the priority
+# door, with the reason on its `priority_changes`. An alarm a machine
+# filed waits until a machine has read its fault ended (D5). The window is the band
+# row's, so it is not an arg here; setting the item to its band again,
+# with a reason, restarts it.
 #
 # HOURLY: the release bound is hours, and a daily read would let a dead
 # claim sit up to a day past it — the handler refuses a firing with no
@@ -59,10 +68,14 @@ doing it keeps not finishing it. Measured 2026-10-18 (backlog
 run. It adds no routing beyond the release, which returns a claimed
 step to the state a claim takes it from. The rescope request asks for a
 finish line on that item and is shown in the next dispatch brief.
+It also lets an urgency nobody renews lapse to the band below: urgent was
+set by whoever filed and nothing ever took it away. On 2026-12-30, 14 of
+the 16 open urgent items had last been set or reaffirmed more than the 72
+hours ago that David chose; 3 of those had a car in flight.
 """
-version = 3
+version = 5
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-10-18" }
 [[rule.do]]
 handler = "jobs.urgent_item_watch"
-args = { priorities = "\"urgent,emergency\"", release_after_hours = "6", rescope_after_days = "3", rescope_runs_over = "10" }
+args = { priorities = "\"critical\"", release_after_hours = "6", rescope_after_days = "3", rescope_runs_over = "10" }

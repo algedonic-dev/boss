@@ -14,6 +14,11 @@
 //! nothing at all on most ticks. That difference is what makes a
 //! five-minute cadence reasonable.
 //!
+//! Then the kept count of the log's rows (`boss_events::log_counts`,
+//! backlog aad6c5db), which `/api/events/stats` answers from. It follows
+//! the same log at the same pace, so it rides this run instead of a timer
+//! of its own; bounded, because the first runs have the whole log to count.
+//!
 //! Oneshot, fired by `boss-views-catchup.timer`. Exits non-zero on
 //! failure so a broken projection surfaces in `systemctl
 //! list-units --failed` rather than silently freezing at a watermark.
@@ -62,6 +67,26 @@ async fn main() -> Result<()> {
         high_water = report.high_water,
         elapsed_ms = started.elapsed().as_millis(),
         "event_facts catch-up complete"
+    );
+
+    let started = std::time::Instant::now();
+    let counted = {
+        use boss_events::log_counts::{PAUSE, PIECE, PIECES_A_RUN, catch_up};
+        catch_up(&pool, PIECE, PIECES_A_RUN, PAUSE)
+            .await
+            .context("counting audit_log rows")?
+    };
+    // The car's own probe reads these words off the run's packet.
+    let standing = if counted.level {
+        "audit_log row count is level with the log"
+    } else {
+        "audit_log row count is behind the log; the next run goes on"
+    };
+    tracing::info!(
+        rows_counted = counted.events_processed,
+        through_id = counted.through_id,
+        elapsed_ms = started.elapsed().as_millis(),
+        "{standing}"
     );
     Ok(())
 }

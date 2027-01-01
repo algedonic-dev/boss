@@ -53,13 +53,17 @@ CHECKS_TOKEN_MARGIN_S=120
 # LOG_MAX_BYTES within LOG_READ_SECONDS. Recorded per log: the first
 # FAILED_TESTS_MAX failed tests (the rest counted), and the receipt whole
 # when it encodes within RECEIPT_ALLOWANCE bytes — over it, stated not
-# recorded with its size, its failed checks still named. The log itself
+# recorded with its size, its failed checks still named. Each failed
+# test's own words are held to SAID_MAX_BYTES, and all of a log's to
+# SAID_TOTAL_BYTES. The log itself
 # is never stored: GitHub keeps it, and the reading says where.
 LOGS_PER_RUN=2
 LOG_MAX_BYTES=67108864
 LOG_READ_SECONDS=40
 FAILED_TESTS_MAX=50
 RECEIPT_ALLOWANCE=32768
+SAID_MAX_BYTES=3072
+SAID_TOTAL_BYTES=24576
 
 # THE CHECKS SLOT ON EVERY EXIT PATH (review f5a9b7f8, B1). The slot is
 # on the forge's persistent disk, under /etc, so a run that renders it
@@ -226,15 +230,62 @@ read_job_log() {
 }
 
 # The failed tests of a job log already stripped of GitHub's framing, as
-# TSV: test, the binary cargo was Running, the rerun selector.
+# TSV: test, the binary cargo was Running, the rerun selector. A test that
+# should panic is listed as `<test> - should panic` and heads its output as
+# `<test>`, which is also what a rerun takes, so the bare name is kept.
 failed_tests_tsv() {
     awk '
         function flush(r,   i) { for (i = 1; i <= n; i++) printf "%s\t%s\t%s\n", t[i], b[i], r; n = 0 }
         /^[[:space:]]*Running / { flush(""); bin = $0; sub(/^[[:space:]]*Running /, "", bin); sub(/ \(.*$/, "", bin); next }
         /^[[:space:]]*Doc-tests / { flush(""); bin = "doctests"; next }
-        /^test .* \.\.\. FAILED$/ { s = $0; sub(/^test /, "", s); sub(/ \.\.\. FAILED$/, "", s); n++; t[n] = s; b[n] = bin; next }
+        /^test .* \.\.\. FAILED$/ { s = $0; sub(/^test /, "", s); sub(/( - should panic)? \.\.\. FAILED$/, "", s); n++; t[n] = s; b[n] = bin; next }
         /^error: test failed, to rerun pass `/ { r = $0; sub(/^error: test failed, to rerun pass `/, "", r); sub(/`.*$/, "", r); flush(r); next }
         END { flush("") }' "$1"
+}
+# What each failed test SAID, as TSV: the binary, the test, 1 when lines
+# were left out (else 0), the line. cargo prints a failed test's captured
+# output once its binary ends, under `---- <test> stdout ----`, hundreds
+# of lines past the `... FAILED` line that names it, so a tail around the
+# first failure held neither (backlog 317074a4: five tests of mirror PR
+# 273 were named and not one of their panics was read). Kept from the
+# first `panicked at` line on, SAID_LINES at most; a test that failed
+# without a panic keeps its last SAID_LINES. A header counts only when it
+# names a test this binary said FAILED, so a test that prints such a
+# header itself does not cut its own words short. cargo's closing list
+# (`failures:` and the names) ends the last block and is not kept. A line
+# is cut to what one test may keep before jq sees it: jq 1.6 took 31 s to
+# take the colours off one of 200 KB (review ce9c6895 A2).
+SAID_LINES=60
+failed_tests_said_tsv() {
+    awk -v keep="$SAID_LINES" -v wide="$SAID_MAX_BYTES" '
+        function flush(last,   i, from, to, cut) {
+            if (name == "") return
+            to = (last && closing > 0 ? closing - 1 : n)
+            while (to > 0 && l[to] ~ /^[[:space:]]*$/) to--
+            from = 1
+            while (from < to && l[from] ~ /^[[:space:]]*$/) from++
+            cut = 0
+            if (panic > 0 && panic <= to) { if (panic > from) { from = panic; cut = 1 } }
+            else if (to - from + 1 > keep) { from = to - keep + 1; cut = 1 }
+            if (to - from + 1 > keep) { to = from + keep - 1; cut = 1 }
+            for (i = from; i <= to; i++) if (length(l[i]) > wide) { l[i] = substr(l[i], 1, wide); cut = 1 }
+            for (i = from; i <= to; i++) printf "%s\t%s\t%s\t%s\n", bin, name, cut, l[i]
+            name = ""
+        }
+        /^[[:space:]]*Running / { flush(); bin = $0; sub(/^[[:space:]]*Running /, "", bin); sub(/ \(.*$/, "", bin); split("", failed); next }
+        /^[[:space:]]*Doc-tests / { flush(); bin = "doctests"; split("", failed); next }
+        name == "" && /^test .* \.\.\. FAILED$/ { s = $0; sub(/^test /, "", s); sub(/( - should panic)? \.\.\. FAILED$/, "", s); failed[s] = 1; next }
+        /^---- .* stdout ----$/ {
+            s = $0; sub(/^---- /, "", s); sub(/ stdout ----$/, "", s)
+            if (s in failed) { flush(); name = s; n = 0; panic = 0; closing = 0; split("", l); next }
+        }
+        /^test result: FAILED\./ { flush(1); next }
+        name != "" {
+            l[++n] = $0
+            if (!panic && / panicked at /) panic = n
+            if ($0 == "failures:") closing = n
+        }
+        END { flush(1) }' "$1"
 }
 # The receipt step's output: after its `##[group]Run …` header and that
 # group's `##[endgroup]`, up to the next `##[` line or the runner's own
@@ -251,12 +302,15 @@ receipt_text() {
 # job_log_reading <stripped log> <log path> — the reading of one log as
 # one JSON object on stdout: `failed_tests` (each {test, in, rerun}, the
 # same test named twice once, at most FAILED_TESTS_MAX, the rest counted
-# as `failed_tests_more`), and the receipt — `receipt_failed_checks` and
+# as `failed_tests_more`; `said`, its own words, bounded, control
+# characters off, with `said_cut` when the log holds more of them, or
+# `said_unread` when they were found and not kept), and the receipt — `receipt_failed_checks` and
 # `receipt` (or `receipt_unrecorded` over RECEIPT_ALLOWANCE), or
 # `receipt_unread` saying why there is none.
 job_log_reading() {
     local log="$1" path="$2" rrc=0 receipt='null' receipt_why="" unparsed=0 objects=""
     failed_tests_tsv "$log" > "$workdir/failed-tests.tsv"
+    failed_tests_said_tsv "$log" > "$workdir/failed-said.tsv"
     receipt_text "$log" > "$workdir/receipt.txt" || rrc=$?
     # The receipt is ONE JSON object. Two are not a receipt (review
     # f5a9b7f8, N1): handed to `--argjson r` below they ended the run under
@@ -279,13 +333,36 @@ job_log_reading() {
         esac
     fi
     jq -R -s -c --argjson max "$FAILED_TESTS_MAX" --argjson r "$receipt" --arg why "$receipt_why" \
-            --argjson allow "$RECEIPT_ALLOWANCE" --arg p "$path" '
+            --argjson allow "$RECEIPT_ALLOWANCE" --arg p "$path" \
+            --argjson each "$SAID_MAX_BYTES" --argjson whole "$SAID_TOTAL_BYTES" \
+            --rawfile said "$workdir/failed-said.tsv" '
+        # Terminal escapes and control characters do not reach the record.
+        def plain: gsub("\u001b\\[[0-9;?]*[ -/]*[@-~]"; "") | gsub("[\\x00-\\x08\\x0b-\\x1f\\x7f]"; "");
+        def held($cap): until(utf8bytelength <= $cap; .[0:(length * 9 / 10 | floor)]);
+        # {"<binary>\t<test>": {cut, text}}
+        (reduce ($said | split("\n")[] | select(length > 0) | split("\t")) as $f ({};
+            ($f[0] + "\t" + $f[1]) as $k
+            | .[$k] = {cut: ($f[2] == "1"),
+                       lines: ((.[$k].lines // []) + [$f[3:] | join("\t") | plain])})) as $words |
         [split("\n")[] | select(length > 0) | split("\t")
          | {test: .[0]} + (if (.[1] // "") != "" then {in: .[1]} else {} end)
                         + (if (.[2] // "") != "" then {rerun: .[2]} else {} end)] as $all
         # The same test named twice (a binary re-run) is one entry.
         | [range($all | length) as $i | select([$all[:$i][] == $all[$i]] | any | not) | $all[$i]] as $t
-        | {failed_tests: $t[:$max]}
+        | (reduce $t[:$max][] as $e ({left: $whole, out: []};
+              $words[($e.in // "") + "\t" + $e.test] as $w
+              | if $w == null then .out += [$e]
+                else ($w.lines | join("\n")) as $all_said
+                | ($all_said | held($each)) as $s
+                | ($s | utf8bytelength) as $n
+                | if $n > .left
+                  then .out += [$e + {said_unread: "not kept: the words of the tests above it fill the \($whole) bytes a reading allows them; GET \($p) holds them"}]
+                  else .left -= $n
+                  | .out += [$e + {said: $s}
+                             + (if $w.cut or $s != $all_said then {said_cut: true} else {} end)]
+                  end
+                end) | .out) as $named
+        | {failed_tests: $named}
         + (if ($t | length) > $max then {failed_tests_more: (($t | length) - $max)} else {} end)
         + (if $r == null then {receipt_unread: $why}
            else {receipt_failed_checks: [$r.checks[]? | select(.result == "fail") | .name]}

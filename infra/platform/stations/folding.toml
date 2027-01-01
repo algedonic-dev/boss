@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # folding — the decided designs waiting to be folded into the decision
 # record (backlog 84d94505; design 47c74967 Q1, decided by David
-# 2026-11-28). Its address is /algedonic/engineering/design/folding,
+# 2026-11-28). Its address is /algedonic/engineering/architecture/folding,
 # derived from `parent` and stored nowhere.
 #
 # WHY. A design-doc's `fold` step is the record of the fold, and no station

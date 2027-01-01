@@ -130,7 +130,7 @@ pub(crate) fn pile(yard: &Value) -> Pile {
 
 /// The rank the urgent-first door judges this dispatch at, and the line
 /// that says why when a lift applied or could not be judged. `rank` is
-/// the step's own ([`crate::urgent_first::effective_priority`]); a CHANGES
+/// the packet's ([`crate::urgent_first::worked_at`]); a CHANGES
 /// repair keeps it (backlog 8756ed61).
 pub(crate) async fn door_priority<F, Fut>(
     get: &F,

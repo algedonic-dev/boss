@@ -16,7 +16,8 @@
 //! earlier — and records the `jobs.job.updated` state event built from
 //! the post-write row. A finished packet is refused (its priority orders
 //! nothing any more, and a closed record does not move); asking for the
-//! priority a packet already has writes nothing and says so.
+//! priority a packet already has writes nothing and says so, unless its
+//! band lapses, where it is a reaffirmation ([`reaffirms`]).
 //!
 //! The list is append-only and has this one writer: the metadata merge
 //! door refuses the key, and the job PUT carries the stored list
@@ -78,8 +79,10 @@ where
 
 /// What a priority write did: the row as it now stands, the priority it
 /// held before, and whether anything was written (`false` when the
-/// packet already had the priority asked for). `parent` is the bundle
-/// parent the same write raised with it, when it raised one.
+/// packet already had the priority asked for and its band does not lapse;
+/// a reaffirmation is written, with `from` the priority it keeps).
+/// `parent` is the bundle parent the same write raised with it, when it
+/// raised one.
 #[derive(Debug, Clone)]
 pub struct PriorityMove {
     pub job: boss_core::job::Job,
@@ -109,6 +112,129 @@ pub struct ParentRaise {
 // raise (`Update` matched against the parent's row at the door), and an
 // adapter refuses the whole move when the parent must rise and was not
 // named. The member's own authority never covers a second packet.
+
+/// Is setting a packet to the priority it already has worth a record?
+/// In a band whose priorities lapse it is: the entry, with `from` equal
+/// to `to`, says who holds the packet still belongs there, and its lapse
+/// is counted from it (design fe4a08fc D5). Elsewhere no clock runs and
+/// the write is none.
+pub fn reaffirms(p: Priority) -> Result<bool, String> {
+    boss_core::priority::band_of(p)
+        .map(|band| band.expires_after_hours.is_some())
+        .map_err(|error| format!("priority {p}: {error}"))
+}
+
+// A BAND MAY BE FULL (design fe4a08fc D2 and D3, backlog 0e13e3b4).
+//
+// Critical means the factory is stopped or degraded now, and 41 items said
+// so at once on 2026-12-02: whoever filed set it and nothing bounded how
+// many did. So a band row may carry `max_open`, the open backlog items it
+// holds, and each door that can put one more there asks [`enters`] first:
+// the filing, the priority door and the whole-job PUT, which writes the
+// column too. The doors count and answer in `http::priority_limit`.
+
+/// The kind a band's limit counts: the one urgent-first ranks.
+const LIMITED_KIND: &str = "backlog-item";
+
+/// A band with a limit, and the numbers it runs over.
+#[derive(Debug, Clone, Copy)]
+pub struct Limited {
+    pub band: &'static boss_core::priority::Band,
+    pub range: (u16, u16),
+    pub max_open: u16,
+}
+
+/// By how much a band was over when a machine's packet was let into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct OverBound {
+    pub count: u64,
+    pub max_open: u16,
+}
+
+/// The limited band `job` counts in, as it stands: an open backlog item
+/// whose priority falls in one.
+pub fn counted_in(job: &boss_core::job::Job) -> Result<Option<Limited>, String> {
+    if job.kind != LIMITED_KIND || job.status != boss_core::job::JobStatus::Open {
+        return Ok(None);
+    }
+    let bands = boss_core::priority::bands().map_err(|e| e.to_string())?;
+    let band = bands
+        .band_of(job.priority.number())
+        .map_err(|e| e.to_string())?;
+    Ok(band.max_open.map(|max_open| Limited {
+        band,
+        range: (band.floor, bands.ceiling(band)),
+        max_open,
+    }))
+}
+
+/// The limited band a write brings `after` into, `None` when `before`
+/// already counted there: a reaffirmation or a move inside the band adds
+/// nothing. `before` is absent for a filing.
+pub fn enters(
+    before: Option<&boss_core::job::Job>,
+    after: &boss_core::job::Job,
+) -> Result<Option<Limited>, String> {
+    let was = before.map(counted_in).transpose()?.flatten();
+    Ok(counted_in(after)?.filter(|now| was.is_none_or(|was| was.band.name != now.band.name)))
+}
+
+/// `entry` carrying the excess it was let in with, when there was one.
+fn record_over(mut entry: Value, over: Option<&OverBound>) -> Value {
+    if let Some(over) = over {
+        entry["over_bound"] = json!(over);
+    }
+    entry
+}
+
+/// The list a packet filed into a full band is born with: one entry from
+/// its priority to itself, carrying the excess. Refused, as [`appended`]
+/// refuses, over a value that is not the door's list.
+pub fn filed_over(
+    metadata: &Value,
+    p: Priority,
+    by: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    over: &OverBound,
+) -> Result<Map<String, Value>, String> {
+    let why = "filed by a machine into a full band: an alarm is never refused";
+    appended(metadata, record_over(record(p, p, by, why, at), Some(over)))
+}
+
+/// Is the packet's whole list the entry it was filed with
+/// ([`filed_over`])? Then nobody has moved or reaffirmed its priority
+/// since, and a reader asking whether anyone acted on it must not read the
+/// list as an act.
+pub fn only_filed_over(metadata: &Value) -> bool {
+    match metadata[PRIORITY_CHANGES_KEY].as_array().map(Vec::as_slice) {
+        Some([entry]) => {
+            entry["over_bound"].is_object()
+                && entry["from"] == entry["to"]
+                && entry["by"] == metadata[crate::opened_by::OPENED_BY_KEY]
+                && entry["by"].is_string()
+        }
+        _ => false,
+    }
+}
+
+/// When a packet's priority was last set or reaffirmed: the newest entry
+/// of its list, or `opened` when it has none. `None` when that entry
+/// carries no readable instant.
+pub fn last_set(
+    metadata: &Value,
+    opened: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match metadata[PRIORITY_CHANGES_KEY]
+        .as_array()
+        .and_then(|list| list.last())
+    {
+        Some(entry) => entry["at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc)),
+        None => opened,
+    }
+}
 
 /// Is `a` more pressing than `b`? Compare the priority number in the
 /// same direction as the station's discipline (design 67f17da0 D1).
@@ -156,8 +282,9 @@ pub fn move_patch(
     by: &str,
     why: &str,
     at: chrono::DateTime<chrono::Utc>,
+    over: Option<&OverBound>,
 ) -> Result<Map<String, Value>, String> {
-    let entry = record(current.priority, to, by, why, at);
+    let entry = record_over(record(current.priority, to, by, why, at), over);
     let patch = appended(&current.metadata, entry)?;
     crate::metadata_immutability::patch(&current.metadata, &patch)?;
     Ok(patch)
@@ -167,14 +294,15 @@ pub fn move_patch(
 /// `p`'s own word when it is one of the four, else the legacy word with
 /// the highest number at or below `p` (`scheduled` below 100). The Pg
 /// adapter writes `jobs.priority_number` itself, and that is the column
-/// every read selects (car 2b-2b-2c); the word stays only because its
+/// every job read selects (car 2b-2b-2c); the word stays only because its
 /// column is NOT NULL behind a CHECK of the four, until the car that
 /// drops it (design 67f17da0 D6).
 ///
-/// WHY THE WORD AT OR BELOW. Nothing reads the word since 0dab1d3d — every
-/// image a deploy can roll back to selects the number — so the word is
-/// never a priority anyone acts on. At or below means a stray reader of
-/// it can only under-read a packet (a High 500 as `standard`, a Critical
+/// WHY THE WORD AT OR BELOW. No job read selects the word since 0dab1d3d
+/// — every image a deploy can roll back to selects the number — so the
+/// word is never a priority a guard or a queue acts on, and the last
+/// reader of the column, a saved view, reads the number too (backlog
+/// 9ca42fe5). At or below means a stray reader can only under-read a packet (a High 500 as `standard`, a Critical
 /// 750 as `standard`), never escalate one; and the word is a function of
 /// the number, so a write that keeps the number keeps the word, and the
 /// migration's trigger (which renumbers only a word that changed while

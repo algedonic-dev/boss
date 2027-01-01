@@ -395,6 +395,13 @@ if declare -F secret_header_close >/dev/null; then secret_header_close; fi
 run_summary_field node_id "$NODE_ID"
 run_summary_field node_roles "${BOSS_NODE_ROLES:-}"
 
+# Use the same root-tree account as the reader installer. A generation
+# preceding the audit has no audit to run.
+if [ -n "$TREE_NOW" ] && [ -f "$RUN_FROM/gcp/audit-recovery-kit-keys.sh" ]; then
+    run_summary_field recovery_key_verdict unverified
+    timeout -k 5 25 bash "$RUN_FROM/gcp/audit-recovery-kit-keys.sh" forge "${INSTALL_KIT_USER:-$OWNER}" || true
+fi
+
 # install.sh needs root (writes /etc/systemd/system). This script runs
 # as root; git already finished above, so install.sh's bytes are stable
 # for the duration of its run and it needs no snapshot of its own. Its

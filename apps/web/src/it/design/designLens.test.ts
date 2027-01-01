@@ -31,12 +31,12 @@ function packet(over: Partial<QueuePacket>): QueuePacket {
 describe('pageHeader', () => {
   test('renders the header the station row declares', () => {
     const lens: StationLens = {
-      eyebrow: 'Design station',
+      eyebrow: 'Architecture station',
       title: 'Decided designs',
       subtitle: 'Designs being folded or settled',
     };
     expect(pageHeader(lens)).toEqual({
-      eyebrow: 'Design station',
+      eyebrow: 'Architecture station',
       title: 'Decided designs',
       subtitle: 'Designs being folded or settled',
     });
@@ -48,9 +48,9 @@ describe('pageHeader', () => {
     expect(pageHeader(null)).toEqual(FALLBACK_HEADER);
   });
 
-  test('the fallback names the Design station and describes the queue', () => {
+  test('the fallback names the Architecture station and describes the queue', () => {
     expect(pageHeader(undefined)).toEqual({
-      eyebrow: 'Design station',
+      eyebrow: 'Architecture station',
       title: 'Design review',
       subtitle: 'Design documents waiting for review',
     });
@@ -61,7 +61,7 @@ describe('pageHeader', () => {
     const { station } = Bun.TOML.parse(readFileSync(file, 'utf8')) as {
       station: ReadonlyArray<{ lens: StationLens }>;
     };
-    expect(station.map(({ lens }) => pageHeader(lens).eyebrow)).toEqual(['Design station']);
+    expect(station.map(({ lens }) => pageHeader(lens).eyebrow)).toEqual(['Architecture station']);
   });
 
   test('a blank title is treated as undeclared, not as an empty heading', () => {
@@ -88,6 +88,11 @@ describe('panelsFor', () => {
     expect(DECIDED_STATION).toBe('design-decided');
   });
 
+  test('declares a separate panel for decision records without questions', () => {
+    expect(panelsFor({ title: 'Design review', panels: ['queue', 'decided', 'recorded'] }))
+      .toEqual(['queue', 'decided', 'recorded']);
+  });
+
   test('skips a key this build does not know rather than blanking the page', () => {
     // The registry runs ahead of the bundle during a rollout. A page
     // that throws on an unpublished panel key fails exactly when
@@ -100,10 +105,10 @@ describe('panelsFor', () => {
     ]);
   });
 
-  test('no lens keeps the whole page', () => {
-    expect(panelsFor(undefined)).toEqual(KNOWN_PANELS);
-    expect(panelsFor({ title: 't' })).toEqual(KNOWN_PANELS);
-    expect(panelsFor({ title: 't', panels: [] })).toEqual(KNOWN_PANELS);
+  test('no lens keeps the original panels before the recorded station ships', () => {
+    expect(panelsFor(undefined)).toEqual(['queue', 'decided']);
+    expect(panelsFor({ title: 't' })).toEqual(['queue', 'decided']);
+    expect(panelsFor({ title: 't', panels: [] })).toEqual(['queue', 'decided']);
   });
 
   test('a row declaring ONLY unknown panels falls back rather than blanking', () => {
@@ -114,8 +119,8 @@ describe('panelsFor', () => {
     // nothing and declaring only unknowns are the same state from the
     // renderer's side — no honourable instruction — so they fall back
     // the same way.
-    expect(panelsFor({ title: 't', panels: ['corpus'] })).toEqual(KNOWN_PANELS);
-    expect(panelsFor({ title: 't', panels: ['rejections', 'corpus'] })).toEqual(KNOWN_PANELS);
+    expect(panelsFor({ title: 't', panels: ['corpus'] })).toEqual(['queue', 'decided']);
+    expect(panelsFor({ title: 't', panels: ['rejections', 'corpus'] })).toEqual(['queue', 'decided']);
   });
 });
 
@@ -313,9 +318,9 @@ describe('decidedRows — WORKING and OUT', () => {
 
 describe('reviewHref', () => {
   test('goes to the full-page step surface when the step is known', () => {
-    const href = reviewHref('job-1', 'step-9', '/engineering/design');
+    const href = reviewHref('job-1', 'step-9', '/engineering/architecture');
     expect(href).toStartWith('/jobs/job-1/steps/step-9?');
-    expect(href).toContain('from=%2Fengineering%2Fdesign');
+    expect(href).toContain('from=%2Fengineering%2Farchitecture');
     expect(href).toContain('from_label=Design%20Review');
   });
 
@@ -329,7 +334,7 @@ describe('reviewHref', () => {
   });
 
   test('falls back to the job page for a packet whose steps have not materialized', () => {
-    expect(reviewHref('job-1', undefined, '/engineering/design')).toBe('/jobs/job-1');
-    expect(reviewHref('job-1', null, '/engineering/design')).toBe('/jobs/job-1');
+    expect(reviewHref('job-1', undefined, '/engineering/architecture')).toBe('/jobs/job-1');
+    expect(reviewHref('job-1', null, '/engineering/architecture')).toBe('/jobs/job-1');
   });
 });

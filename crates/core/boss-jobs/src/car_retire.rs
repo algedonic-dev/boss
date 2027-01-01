@@ -48,6 +48,7 @@ use serde_json::{Value, json};
 
 use crate::car::{BUILD, BUILD_SLUG, REVIEW, REVIEW_SLUG, StepWrite, find_step, is_open};
 use crate::car_fold::FoldWrites;
+use crate::stranded::marked_value;
 
 /// The `landed-twin` outcome's slug and title — the terminal a carried
 /// car closes through.
@@ -353,17 +354,6 @@ impl RetireWrites {
     }
 }
 
-/// A marker that is present, read the way the dock reads `hold`
-/// (`metadata_unmarked`): an empty string or `false` is released.
-fn marked(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(_) => true,
-    }
-}
-
 fn status(step: &Value) -> &str {
     step.get("status").and_then(Value::as_str).unwrap_or("?")
 }
@@ -397,7 +387,7 @@ pub fn retire_writes(car: &Value, r: &Retirement) -> Result<RetireWrites, String
     }
     if let Some(train) = car
         .pointer("/metadata/train")
-        .filter(|t| marked(Some(t)))
+        .filter(|t| marked_value(t).is_some())
         .map(|t| t.as_str().unwrap_or("?").to_string())
     {
         return Err(format!(
@@ -483,7 +473,7 @@ pub fn retire_writes(car: &Value, r: &Retirement) -> Result<RetireWrites, String
         .ok_or_else(|| format!("car {id}'s `{slug}` step has no id"))?;
     let held_review = find_step(car, REVIEW_SLUG, REVIEW)
         .filter(|s| matches!(status(s), "pending" | "ready" | "active"))
-        .filter(|s| marked(s.pointer("/metadata/hold")))
+        .filter(|s| s.pointer("/metadata/hold").and_then(marked_value).is_some())
         .and_then(|s| s.get("id").and_then(Value::as_str))
         .map(str::to_string);
     // A REJECTION IS BOUND TO THE HEAD ITS REVIEW JUDGED (review 4cfc2534

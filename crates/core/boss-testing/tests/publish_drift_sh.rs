@@ -1639,7 +1639,7 @@ fn file_held_files_one_packet_for_each_held_kind_the_tree_moved_ahead_of() {
     assert!(c.publishes().is_empty(), "{:?}", c.calls());
 }
 
-/// ONE PACKET PER SPEC, EVER: a packet for the same kind and bytes —
+/// ONE CURRENT REQUEST PER SPEC: a packet for the same kind and bytes —
 /// declined here — files nothing, so a declined spec is not asked again
 /// on every converge; a newer edit (other bytes) is filed, and the open
 /// packet for the older bytes is marked superseded by it.
@@ -1693,6 +1693,70 @@ fn file_held_asks_each_spec_once_and_a_newer_edit_supersedes_the_open_one() {
             "publish-drift: filed 1 publish-a-protocol packet(s), already asked 0, superseded 1"
         ),
         "{out}"
+    );
+}
+
+#[test]
+fn file_held_asks_again_after_the_previous_request_is_closed_as_superseded() {
+    if !ready() {
+        return;
+    }
+    let c = Case::new("file-held-replaced");
+    c.verdicts(&[("maintenance-beta", 9, 13)]);
+    c.hold_file("maintenance-beta.toml", HOLD);
+    file_held_curl(&c);
+    let sha = kind_sha(&c, "maintenance-beta");
+    let replacement = "33333333-0000-4000-8000-000000000003";
+    let mut previous = serde_json::json!({
+        "id": "11111111-0000-4000-8000-000000000001",
+        "status": "open",
+        "metadata": {
+            "protocol_kind": "maintenance-beta",
+            "spec_sha256": sha,
+            "superseded_by": "design:fixture"
+        }
+    });
+    let env = file_held_env(
+        &c,
+        &serde_json::json!({"data": [&previous], "total": 1}).to_string(),
+    );
+    let (rc, out) = c.run_env(&["--file-held"], &env);
+    assert_eq!(rc, 0, "{out}");
+    assert!(posts(&c).is_empty(), "the previous request is still open");
+
+    previous["status"] = serde_json::json!("closed");
+    previous["metadata"]["outcome"] = serde_json::json!("superseded");
+    let env = file_held_env(
+        &c,
+        &serde_json::json!({"data": [&previous], "total": 1}).to_string(),
+    );
+    let (rc, out) = c.run_env(&["--file-held"], &env);
+    assert_eq!(rc, 0, "{out}");
+    let posted = posts(&c);
+    assert_eq!(
+        posted.len(),
+        1,
+        "the superseded request was not replaced: {out}"
+    );
+    assert_eq!(posted[0]["kind"], "publish-a-protocol");
+    assert_eq!(posted[0]["status"], "open");
+    assert_eq!(posted[0]["metadata"]["spec_sha256"], sha);
+    assert!(c.publishes().is_empty(), "{:?}", c.calls());
+
+    let current = serde_json::json!({
+        "id": replacement,
+        "status": "open",
+        "metadata": {"protocol_kind": "maintenance-beta", "spec_sha256": sha}
+    });
+    let env = file_held_env(
+        &c,
+        &serde_json::json!({"data": [previous, current], "total": 2}).to_string(),
+    );
+    let (rc, out) = c.run_env(&["--file-held"], &env);
+    assert_eq!(rc, 0, "{out}");
+    assert!(
+        posts(&c).is_empty(),
+        "the replacement was already open: {out}"
     );
 }
 

@@ -160,9 +160,26 @@ pub(crate) fn envelope(
         },
         "owner_id": owner_id,
         "status": "open",
-        "priority": priority.unwrap_or("standard"),
+        "priority": priority.map_or_else(|| json!("standard"), filed_priority),
         "metadata": metadata.unwrap_or_else(|| json!({})),
     })
+}
+
+/// PURE: a `--priority` token as a filing sends it. A decimal token goes
+/// as the JSON NUMBER it is; any other token as the text typed, so a band
+/// name or a stored word reaches the wire exactly as before and a word is
+/// not turned into a number here (that is the writers car's, design
+/// 67f17da0 D4). The wire's typed reader refuses a number in quotes, so
+/// `--priority 650` sent as "650" answered 422 at the create and was
+/// logged on a follow-up as a priority nothing reads (review 48d91cdd
+/// F1, 2026-12-18). Range is the server's to judge: 1001 goes as 1001
+/// and is refused naming the range.
+pub(crate) fn filed_priority(token: &str) -> Value {
+    let t = token.trim();
+    match t.parse::<u64>() {
+        Ok(n) if t.bytes().all(|b| b.is_ascii_digit()) => json!(n),
+        _ => json!(token),
+    }
 }
 
 /// One list line: 8-char id, kind, status, title — cut to `width` so a
@@ -883,6 +900,29 @@ pub(crate) fn list_query(
     Ok(path)
 }
 
+fn with_unassigned_ready_step(path: String, slug: &str) -> String {
+    format!(
+        "{path}&unassigned_ready_step={}",
+        percent_encoding::utf8_percent_encode(slug, QUERY_VALUE)
+    )
+}
+
+fn list_total(body: Option<&Value>, unassigned_ready_step: Option<&str>) -> Result<Option<u64>> {
+    let total = body.and_then(|b| b.get("total")).and_then(Value::as_u64);
+    if let Some(slug) = unassigned_ready_step {
+        let echoed = body
+            .and_then(|b| b.get("unassigned_ready_step"))
+            .and_then(Value::as_str);
+        if echoed != Some(slug) {
+            bail!("--unassigned-ready-step {slug:?}: jobs API did not confirm the exact filter");
+        }
+        if total.is_none() {
+            bail!("--unassigned-ready-step {slug:?}: jobs API did not return the filtered total");
+        }
+    }
+    Ok(total)
+}
+
 /// The list's closing line. When the page is smaller than the answer
 /// it says so — `showing N of TOTAL` — because a truncated page that
 /// looks complete answers a smaller question without telling the
@@ -900,14 +940,16 @@ pub async fn list(
     limit: u32,
     wheres: Vec<String>,
     has: Vec<String>,
+    unassigned_ready_step: Option<String>,
 ) -> Result<()> {
-    let path = list_query(kind.as_deref(), &status, limit, &wheres, &has)?;
+    let slug = unassigned_ready_step.as_deref();
+    let mut path = list_query(kind.as_deref(), &status, limit, &wheres, &has)?;
+    if let Some(slug) = slug {
+        path = with_unassigned_ready_step(path, slug);
+    }
     let http = crate::sor_client::machine_client()?;
     let body = crate::sor_client::api(&http, reqwest::Method::GET, &path, None).await?;
-    let total = body
-        .as_ref()
-        .and_then(|b| b.get("total"))
-        .and_then(Value::as_u64);
+    let total = list_total(body.as_ref(), slug)?;
     let rows = crate::train::rows(body)?;
     let w = width();
     for r in &rows {
@@ -987,6 +1029,40 @@ pub struct Origin {
     pub not_duplicate: crate::near_duplicate::Waiver,
 }
 
+/// The metadata key `--decider` records: the field the approval
+/// protocol's decide step is bound to (`audience = { individual =
+/// "{metadata.decider}" }`, backlog 65396fb4). Admission judges it; this
+/// verb only carries it.
+pub(crate) const DECIDER_KEY: &str = "decider";
+
+/// `--decider` merged into the metadata the filing sends. Said twice —
+/// the flag and the metadata file disagreeing — is refused rather than
+/// one silently winning; a blank flag names no one and is refused here,
+/// before the POST, as admission would.
+pub(crate) fn with_decider(md: Option<Value>, decider: Option<&str>) -> Result<Option<Value>> {
+    let Some(decider) = decider else {
+        return Ok(md);
+    };
+    let decider = decider.trim();
+    if decider.is_empty() {
+        bail!("--decider names no one — give the id of a registered person or agent");
+    }
+    let mut md = md.unwrap_or_else(|| json!({}));
+    let Some(o) = md.as_object_mut() else {
+        bail!("--metadata must be a JSON object to carry --decider");
+    };
+    if let Some(said) = o.get(DECIDER_KEY)
+        && said.as_str().map(str::trim) != Some(decider)
+    {
+        bail!(
+            "--decider {decider} disagrees with the metadata's {DECIDER_KEY} {said} — say it once"
+        );
+    }
+    o.insert(DECIDER_KEY.to_string(), json!(decider));
+    Ok(Some(md))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn file(
     kind: &str,
     title: &str,
@@ -994,6 +1070,7 @@ pub async fn file(
     metadata: Option<std::path::PathBuf>,
     subject_id: Option<String>,
     channel: Option<String>,
+    decider: Option<String>,
     origin: Origin,
 ) -> Result<()> {
     let md = match &metadata {
@@ -1006,6 +1083,7 @@ pub async fn file(
         ),
         None => None,
     };
+    let md = with_decider(md, decider.as_deref())?;
     let filing = Filing {
         kind,
         title,
@@ -1690,18 +1768,13 @@ pub(crate) async fn move_judged(
         .context("the moved packet reads back with no workflow_version")
 }
 
-/// What `boss job priority` sets (design 67f17da0 D4): a word the jobs
-/// API reads (the type's own deserializer, which since 2026-12-17 takes
-/// a band's name as its default too), else a number 0..=1000 through the
-/// registry — so `high` sets 500 either way (backlog 9ca42fe5, the
-/// writers car). Legacy words are
-/// still taken until the car that refuses them (D4, car 2b-2b-3).
-/// Anything else is refused naming the bands, never guessed.
+/// What `boss job priority` and `boss job file --priority` set (design
+/// 67f17da0 D4): a number 0..=1000 or a band's name, read by the registry,
+/// so `high` sets 500. A word of the old enum is refused as the door
+/// refuses it, naming its band and number. Anything else is refused naming
+/// the bands, never guessed.
 pub(crate) fn parse_priority(word: &str) -> Result<boss_core::job::Priority> {
     let word = word.trim();
-    if let Ok(p) = serde_json::from_value(json!(word)) {
-        return Ok(p);
-    }
     let bands = boss_core::priority::bands()
         .map_err(|e| anyhow!("the tree's priority bands do not validate: {e}"))?;
     let names = bands
@@ -1715,10 +1788,7 @@ pub(crate) fn parse_priority(word: &str) -> Result<boss_core::job::Priority> {
         .setting(word)
         .and_then(boss_core::job::Priority::try_from)
         .map_err(|e| {
-            anyhow!(
-                "{word:?} is not a priority — a number 0..=1000, a band ({names}), or one of \
-                 emergency, urgent, standard, scheduled: {e}"
-            )
+            anyhow!("{word:?} is not a priority — a number 0..=1000 or a band ({names}): {e}")
         })
 }
 
@@ -1769,6 +1839,13 @@ pub(crate) fn confirm_priority(
         .and_then(|l| l.last());
     match last {
         Some(r) if Some(r) == answer.get("record") && r.get("why") == Some(&json!(why)) => {
+            if r.get("from") == r.get("to") {
+                return Ok(format!(
+                    "boss job priority: {id} is still {asked}, reaffirmed by {}, why: {why} — its \
+                     lapse is counted from now, confirmed by reading it back",
+                    r.get("by").and_then(Value::as_str).unwrap_or("?"),
+                ));
+            }
             Ok(format!(
                 "boss job priority: {id} {} -> {asked}, by {}, why: {why} — confirmed by reading it back",
                 spelt(r.get("from")),
@@ -1948,16 +2025,21 @@ pub async fn outcome(job_ref: &str, dry_run: bool) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// eb26059d: `boss job priority` takes the API's own words and
-    /// refuses any other before a request is made, naming the four.
+    /// eb26059d: `boss job priority` takes a band's name or a number and
+    /// refuses anything else before a request is made. A word of the old
+    /// enum is refused as the door refuses it, naming its band and number
+    /// (design 67f17da0 D4).
     #[test]
     fn a_priority_word_is_the_apis_or_refused_by_name() {
         use boss_core::job::Priority;
-        assert_eq!(super::parse_priority("urgent").unwrap(), Priority::Urgent);
-        assert_eq!(
-            super::parse_priority(" emergency ").unwrap(),
-            Priority::Emergency
-        );
+        for (word, band, number) in [
+            ("urgent", "`critical`", "800"),
+            (" emergency ", "`critical`", "900"),
+            ("scheduled", "`standard`", "100"),
+        ] {
+            let err = super::parse_priority(word).unwrap_err().to_string();
+            assert!(err.contains(band) && err.contains(number), "{word}: {err}");
+        }
         // A band's name sets its default, and a number 0..=1000 sets
         // itself (design 67f17da0 D4; backlog 9ca42fe5, the writers car).
         assert_eq!(super::parse_priority("high").unwrap().number(), 500);
@@ -2001,6 +2083,19 @@ pub(crate) mod tests {
         let said = super::confirm_priority(&answer, &after, Priority::Urgent, "blocked").unwrap();
         assert!(
             said.contains("standard -> urgent, by agent-claude-b, why: blocked"),
+            "{said}"
+        );
+
+        // Set to the band it is in: reaffirmed, never "urgent -> urgent".
+        let again = json!({"from": 800, "to": 800, "by": "agent-claude-b",
+                           "why": "still blocked", "at": "2026-10-21T08:00:00+00:00"});
+        let kept = json!({"id": "eb26059d", "priority": 800,
+                          "metadata": {"priority_changes": [record, again]}});
+        let answer_kept = json!({"changed": true, "from": 800, "priority": 800, "record": again});
+        let said = super::confirm_priority(&answer_kept, &kept, Priority::Urgent, "still blocked")
+            .unwrap();
+        assert!(
+            said.contains("still urgent, reaffirmed by agent-claude-b, why: still blocked"),
             "{said}"
         );
 
@@ -2259,6 +2354,14 @@ pub(crate) mod tests {
         assert_eq!(e["priority"], "urgent");
         assert_eq!(e["subject"]["id"], "boss-dev-0");
         assert_eq!(e["metadata"]["x"], 1);
+
+        // A decimal token is sent as its number, range left to the
+        // server; anything else as typed (review 48d91cdd F1).
+        assert_eq!(filed_priority(" 650 "), json!(650));
+        assert_eq!(filed_priority("1001"), json!(1001));
+        for typed in ["high", "-1", "+5", "6.5", "1e3", ""] {
+            assert_eq!(filed_priority(typed), json!(typed), "{typed}");
+        }
     }
 
     /// The create handler stamps `metadata.opened_at` — the precise
@@ -2816,6 +2919,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn list_query_encodes_the_unassigned_ready_step_as_one_value() {
+        let path = list_query(Some("approval"), "open", 10, &[], &[]).unwrap();
+        assert_eq!(
+            with_unassigned_ready_step(path, "decide&other=+"),
+            "/api/jobs?status=open&limit=10&kind=approval&unassigned_ready_step=decide%26other%3D%2B"
+        );
+    }
+
+    #[test]
+    fn filtered_list_requires_the_unassigned_ready_step_and_total_receipts() {
+        let matches = json!({"data": [], "total": 0, "unassigned_ready_step": "decide"});
+        assert_eq!(list_total(Some(&matches), Some("decide")).unwrap(), Some(0));
+        for unread in [
+            json!({"data": [], "total": 0}),
+            json!({"data": [], "total": 0, "unassigned_ready_step": "other"}),
+            json!({"data": [], "unassigned_ready_step": "decide"}),
+        ] {
+            assert!(
+                list_total(Some(&unread), Some("decide")).is_err(),
+                "{unread}"
+            );
+        }
+        assert_eq!(list_total(None, None).unwrap(), None);
+    }
+
+    #[test]
     fn a_where_value_keeps_everything_after_the_first_equals() {
         let doc = where_object(&["note=a=b".to_string()]).unwrap();
         assert_eq!(doc, json!({"note": "a=b"}));
@@ -2936,6 +3065,38 @@ pub(crate) mod tests {
     // ------------------------------------------------------------------
     // `pub(crate)` so `boss job early` drives its filing through this
     // same router rather than a second copy of it (backlog 66304b06).
+    /// `--decider` lands as `metadata.decider` (backlog 65396fb4): said
+    /// once it is merged, said twice and disagreeing it is refused, and a
+    /// blank names no one.
+    #[test]
+    fn decider_is_merged_once_and_refused_blank_or_contradicted() {
+        use super::with_decider;
+        use serde_json::json;
+        assert_eq!(with_decider(None, None).unwrap(), None);
+        assert_eq!(
+            with_decider(None, Some(" emp-alice ")).unwrap(),
+            Some(json!({"decider": "emp-alice"}))
+        );
+        assert_eq!(
+            with_decider(Some(json!({"question": "q"})), Some("agent-codex")).unwrap(),
+            Some(json!({"question": "q", "decider": "agent-codex"}))
+        );
+        assert_eq!(
+            with_decider(Some(json!({"decider": "emp-alice"})), Some("emp-alice")).unwrap(),
+            Some(json!({"decider": "emp-alice"}))
+        );
+        let err = with_decider(Some(json!({"decider": "emp-bob"})), Some("emp-alice"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("say it once"), "{err}");
+        let err = with_decider(None, Some("  ")).unwrap_err().to_string();
+        assert!(err.contains("names no one"), "{err}");
+        let err = with_decider(Some(json!([1])), Some("emp-alice"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("JSON object"), "{err}");
+    }
+
     pub(crate) mod filing_meets_admission {
         use std::sync::Arc;
 
@@ -3063,6 +3224,77 @@ pub(crate) mod tests {
                 report.contains(AGENT),
                 "the report names the filer: {report}"
             );
+        }
+
+        /// AN APPROVAL NAMES WHO DECIDES (backlog 65396fb4), through the
+        /// real router and the shipped approval row: filed with no
+        /// decider it is refused naming the field and nothing lands;
+        /// filed with `--decider` its decide step opens put to them, read
+        /// back off the stored step; and the filer cannot ask itself.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_approval_is_filed_with_its_decider_and_refused_without_one() {
+            let (base, jobs) = serve().await;
+            let approval = |md: Option<serde_json::Value>| Filing {
+                kind: "approval",
+                title: "Withdraw the car?",
+                priority: None,
+                subject_id: None,
+                channel: None,
+                metadata: md,
+            };
+            let err = file_on(&wire(base.clone()), approval(None), no_origin())
+                .await
+                .expect_err("an approval asking no one is refused");
+            let err = format!("{err:#}");
+            assert!(err.contains("422"), "{err}");
+            assert!(err.contains("metadata.decider"), "{err}");
+            assert!(stored(&jobs).await.is_empty(), "nothing landed: {err}");
+
+            let md = super::super::with_decider(None, Some(AGENT)).unwrap();
+            let err = file_on(&wire(base.clone()), approval(md), no_origin())
+                .await
+                .expect_err("the filer cannot be the decider");
+            assert!(format!("{err:#}").contains("filer"), "{err:#}");
+            assert!(stored(&jobs).await.is_empty(), "nothing landed");
+
+            let md = super::super::with_decider(None, Some("emp-david")).unwrap();
+            let report = file_on(&wire(base), approval(md), no_origin())
+                .await
+                .expect("an approval naming its decider files");
+            assert!(report.contains("boss job: filed"), "{report}");
+            let rows = stored(&jobs).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].metadata["decider"], "emp-david");
+            let steps = jobs.list_steps(&rows[0].id).await.unwrap();
+            let decide = steps
+                .iter()
+                .find(|s| s.spec_slug.as_deref() == Some("decide"))
+                .expect("a decide step");
+            assert_eq!(decide.assignee_id.as_deref(), Some("emp-david"));
+        }
+
+        /// Review 48d91cdd F1 (2026-12-18): `boss job file --priority 650`
+        /// sent the token as the JSON string "650", which the create's
+        /// typed reader refuses (a quoted number is no priority), so the
+        /// number the help offers answered 422. Through the real router, a
+        /// decimal token files as that number.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_number_filed_through_the_verb_is_stored_as_that_number() {
+            let (base, jobs) = serve().await;
+            let at = |priority| Filing {
+                priority: Some(priority),
+                ..filing(None)
+            };
+            let report = file_on(&wire(base.clone()), at("650"), no_origin())
+                .await
+                .expect("a number 0..=1000 files");
+            assert!(report.contains("boss job: filed"), "{report}");
+            let numbers: Vec<u16> = stored(&jobs)
+                .await
+                .iter()
+                .map(|j| j.priority.number())
+                .collect();
+            assert_eq!(numbers, vec![650]);
         }
 
         /// SUPERSEDED AREAS REFUSE NEW ITEMS (backlog f4b0ad41 rule 1),
@@ -4197,7 +4429,7 @@ pub(crate) mod tests {
             let follow_up = Filing {
                 kind: "backlog-item",
                 title: "A probe run before the merge records FAILED, again",
-                priority: Some("urgent"),
+                priority: Some("critical"),
                 subject_id: None,
                 channel: Some("review-finding"),
                 metadata: Some(json!({"description": "seen on car 24e68a38"})),
@@ -4213,7 +4445,7 @@ pub(crate) mod tests {
                 report.contains("NOT filed") && report.contains(&item),
                 "{report}"
             );
-            assert!(report.contains("asked urgent"), "{report}");
+            assert!(report.contains("asked critical"), "{report}");
             let rows = stored(&jobs).await;
             assert_eq!(rows.len(), 1, "no second item: {report}");
             let md = &rows[0].metadata;

@@ -29,7 +29,7 @@ use boss_policy_client::AccessTier;
 use boss_policy_client::CurrentUser;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool, Row};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -108,8 +108,8 @@ pub struct AuditEntry {
 /// 2026-09-02: "We need size and growth stats on audit log to make
 /// sure it isn't growing unsustainably." Until now the only size
 /// reading was `total_rows` inside the nightly integrity checker's
-/// pod log — a number nobody reads is a number nobody has. One read,
-/// six SQL statements, all over the log itself; the per-day buckets
+/// pod log — a number nobody reads is a number nobody has. All its
+/// queries see the same snapshot of the log. The per-day buckets
 /// and top kinds cover the last 30 days, which is the horizon a trend
 /// needs and cheap enough to answer on demand.
 ///
@@ -146,61 +146,60 @@ pub struct KindRows {
 }
 
 pub async fn audit_stats(pool: &PgPool) -> Result<AuditStats, String> {
-    let (total_rows, oldest_at, newest_at): (i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
-        sqlx::query_as("SELECT COUNT(*)::BIGINT, MIN(timestamp), MAX(timestamp) FROM audit_log")
-            .fetch_one(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let (table_bytes,): (i64,) =
-        sqlx::query_as("SELECT pg_total_relation_size('audit_log')::BIGINT")
-            .fetch_one(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    let Some(head) = newest_at else {
-        return Ok(AuditStats {
-            total_rows,
-            table_bytes,
-            oldest_at,
-            newest_at,
-            rows_last_24h: 0,
-            rows_last_7d: 0,
-            per_day: Vec::new(),
-            top_kinds: Vec::new(),
-        });
+    // An event committed after MAX must not change the count or buckets
+    // anchored to it (0f472144), and the kept count moves while this
+    // reads. Keep every read on one snapshot.
+    let mut snapshot = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|e| e.to_string())?;
+    let (oldest_at, newest_at, table_bytes): (Option<DateTime<Utc>>, Option<DateTime<Utc>>, i64) =
+        sqlx::query_as(
+            "SELECT (SELECT MIN(timestamp) FROM audit_log), \
+             (SELECT MAX(timestamp) FROM audit_log), pg_total_relation_size('audit_log')::BIGINT",
+        )
+        .fetch_one(&mut *snapshot)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Rows up to this id are taken from the kept count, the rest from the
+    // log (backlog aad6c5db): walking thirty days of it took 4 to 6 s a
+    // read. 0 is nothing counted, and then every row is read from the log.
+    let counted = crate::log_counts::counted_through(&mut snapshot)
+        .await
+        .map_err(|e| e.to_string())?;
+    // NOT PERSISTENT, here and below: a plan kept without the values does
+    // not know how few rows lie past `counted`.
+    let total_rows: i64 = sqlx::query_scalar(
+        "SELECT (COALESCE((SELECT SUM(rows) FROM audit_log_hours WHERE $1 > 0), 0) \
+         + (SELECT COUNT(*) FROM audit_log WHERE id > $1))::BIGINT",
+    )
+    .persistent(false)
+    .bind(counted)
+    .fetch_one(&mut *snapshot)
+    .await
+    .map_err(|e| e.to_string())?;
+    // An empty log has no newest row, so no row is inside its windows.
+    let cells = match newest_at {
+        Some(newest) => window_cells(&mut snapshot, counted, newest).await?,
+        None => Vec::new(),
     };
-    let (rows_last_24h,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*)::BIGINT FROM audit_log \
-         WHERE timestamp >= $1::timestamptz - INTERVAL '24 hours'",
-    )
-    .bind(head)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let (rows_last_7d,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*)::BIGINT FROM audit_log \
-         WHERE timestamp >= $1::timestamptz - INTERVAL '7 days'",
-    )
-    .bind(head)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let per_day: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT to_char(date_trunc('day', timestamp AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day, \
-         COUNT(*)::BIGINT FROM audit_log \
-         WHERE timestamp >= $1::timestamptz - INTERVAL '30 days' GROUP BY 1 ORDER BY 1",
-    )
-    .bind(head)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let top_kinds: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT kind, COUNT(*)::BIGINT FROM audit_log \
-         WHERE timestamp >= $1::timestamptz - INTERVAL '30 days' GROUP BY kind ORDER BY 2 DESC LIMIT 12",
-    )
-    .bind(head)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    snapshot.commit().await.map_err(|e| e.to_string())?;
+    let mut per_day = std::collections::BTreeMap::<String, i64>::new();
+    let mut per_kind = std::collections::BTreeMap::<String, i64>::new();
+    let (mut rows_last_24h, mut rows_last_7d) = (0, 0);
+    for (day, kind, rows, last_day, last_week) in cells {
+        *per_day.entry(day).or_default() += rows;
+        *per_kind.entry(kind).or_default() += rows;
+        rows_last_24h += last_day;
+        rows_last_7d += last_week;
+    }
+    // Busiest first, and by name where two kinds wrote the same number.
+    let mut top_kinds: Vec<_> = per_kind
+        .into_iter()
+        .map(|(kind, rows)| KindRows { kind, rows })
+        .collect();
+    top_kinds.sort_by_key(|kind| std::cmp::Reverse(kind.rows));
+    top_kinds.truncate(12);
     Ok(AuditStats {
         total_rows,
         table_bytes,
@@ -212,11 +211,55 @@ pub async fn audit_stats(pool: &PgPool) -> Result<AuditStats, String> {
             .into_iter()
             .map(|(day, rows)| DayRows { day, rows })
             .collect(),
-        top_kinds: top_kinds
-            .into_iter()
-            .map(|(kind, rows)| KindRows { kind, rows })
-            .collect(),
+        top_kinds,
     })
+}
+
+/// The thirty days up to `newest` by UTC day and kind: rows, and how many
+/// of them lie in the last day and the last seven.
+///
+/// Four parts that share no row. Hours that begin inside the thirty days
+/// come from the kept count. Each window starts inside an hour, and the
+/// counted rows of that part hour are read from the log: for the thirty
+/// days they are rows the first part left out, for the two shorter windows
+/// rows it has counted, but not as theirs. Last, every row past `counted`.
+async fn window_cells(
+    snapshot: &mut sqlx::PgConnection,
+    counted: i64,
+    newest: DateTime<Utc>,
+) -> Result<Vec<(String, String, i64, i64, i64)>, String> {
+    let start = |days| newest - chrono::Duration::days(days);
+    sqlx::query_as(
+        "SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD'), kind, SUM(rows)::BIGINT, \
+         SUM(in_day)::BIGINT, SUM(in_week)::BIGINT FROM ( \
+             SELECT hour AS at, kind, rows, \
+                    CASE WHEN hour >= $4 THEN rows ELSE 0 END AS in_day, \
+                    CASE WHEN hour >= $3 THEN rows ELSE 0 END AS in_week \
+             FROM audit_log_hours WHERE $1 > 0 AND hour >= $2 \
+             UNION ALL \
+             SELECT timestamp, kind, 1, 0, 0 FROM audit_log WHERE id <= $1 \
+                AND timestamp >= $2 AND timestamp < date_trunc('hour', $2 + $5, 'UTC') \
+             UNION ALL \
+             SELECT timestamp, kind, 0, 0, 1 FROM audit_log WHERE id <= $1 \
+                AND timestamp >= $3 AND timestamp < date_trunc('hour', $3 + $5, 'UTC') \
+             UNION ALL \
+             SELECT timestamp, kind, 0, 1, 0 FROM audit_log WHERE id <= $1 \
+                AND timestamp >= $4 AND timestamp < date_trunc('hour', $4 + $5, 'UTC') \
+             UNION ALL \
+             SELECT timestamp, kind, 1, (timestamp >= $4)::INT, (timestamp >= $3)::INT \
+             FROM audit_log WHERE id > $1 AND timestamp >= $2 \
+         ) AS parts GROUP BY 1, 2",
+    )
+    .persistent(false)
+    .bind(counted)
+    .bind(start(30))
+    .bind(start(7))
+    .bind(start(1))
+    // To the next whole hour, and nowhere from a whole one.
+    .bind(chrono::Duration::hours(1) - chrono::Duration::microseconds(1))
+    .fetch_all(snapshot)
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// `GET /api/events/stats` — the same door as the tail: operator or
@@ -278,115 +321,108 @@ async fn events_health() -> Json<boss_core::startup::HealthResponse> {
 ///
 /// `total` is the count of the WINDOW, not of the page, so a caller can
 /// tell a whole answer (rows == total) from the head of a longer one —
-/// the comparison a bare `limit=` read never makes (e7cf78c6). It is a
-/// second statement, not a transaction with the first: a row appended
-/// between them can make `total` one ahead of an unbounded page, never
-/// behind, and an `until`-bounded window is closed and cannot move.
+/// the comparison a bare `limit=` read never makes (e7cf78c6). Both come
+/// from one statement, so from one state of the log.
 ///
 /// One statement per question with nullable binds rather than the
 /// tail's dynamic composition — `$n IS NULL` says "no filter" without
 /// building SQL by hand.
+///
+/// `latest_per` reduces the window to the newest row of each distinct
+/// `payload->>key`, and `total` to the number of those groups (backlog
+/// 725532ab). The grouping is in the same statement as the WHERE and
+/// BEFORE the LIMIT, for the reason the scope filter is: measured
+/// 2026-09-25, `scope=host&limit=50` held 50 of 768 host rows, all
+/// forge's, because forge compares every fifteen minutes and boss-gcp
+/// once a day. Collapsing that page per host in the reader still has
+/// no boss-gcp row to collapse. A row with no such key is in the one
+/// NULL group, so rows == total is a whole answer here too. The group is
+/// [`group_by`]'s, so `host` groups by [`ROW_HOST`] and an observation is
+/// its first node's row, not the NULL group's (4579f9b5).
+///
+/// `event_id` breaks a timestamp tie so the same log always answers the
+/// same rows (determinism).
 pub async fn recent_by_kind(
     pool: &PgPool,
     kind: &str,
     window: &KindWindow<'_>,
     limit: i64,
 ) -> Result<KindPage, String> {
-    // `$5` is the host (backlog 111996f5), read as [`ROW_HOST`].
-    let filter = format!(
-        "WHERE kind = $1 \
-         AND ($2::text IS NULL OR payload->>'scope' = $2) \
-         AND ($3::timestamptz IS NULL OR timestamp >= $3) \
-         AND ($4::timestamptz IS NULL OR timestamp < $4) \
-         AND ($5::text IS NULL OR {ROW_HOST} = $5)"
-    );
-    if let Some(key) = window.latest_per {
-        return newest_per_key(pool, kind, window, key, &filter, limit).await;
+    let sql = kind_page_sql(window.latest_per.is_some());
+    let query = sqlx::query(&sql)
+        .bind(kind)
+        .bind(window.scope)
+        .bind(window.since)
+        .bind(window.until)
+        .bind(window.host)
+        .bind(limit);
+    let found = match window.latest_per {
+        Some(key) => query.bind(key),
+        None => query,
     }
-    let rows = sqlx::query_as::<_, AuditEntry>(&format!(
-        "SELECT event_id, timestamp, source, kind, payload FROM audit_log {filter} \
-         ORDER BY timestamp DESC LIMIT $6"
-    ))
-    .bind(kind)
-    .bind(window.scope)
-    .bind(window.since)
-    .bind(window.until)
-    .bind(window.host)
-    .bind(limit)
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let (total,): (i64,) =
-        sqlx::query_as(&format!("SELECT COUNT(*)::BIGINT FROM audit_log {filter}"))
-            .bind(kind)
-            .bind(window.scope)
-            .bind(window.since)
-            .bind(window.until)
-            .bind(window.host)
-            .fetch_one(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    Ok(KindPage { rows, total })
+    let mut page = KindPage {
+        rows: Vec::with_capacity(found.len()),
+        total: 0,
+    };
+    for row in &found {
+        page.total = row.try_get("total").map_err(|e| e.to_string())?;
+        // An empty page is one row that carries the total and no event.
+        let event: Option<Uuid> = row.try_get("event_id").map_err(|e| e.to_string())?;
+        if event.is_some() {
+            page.rows
+                .push(AuditEntry::from_row(row).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(page)
 }
 
-/// [`recent_by_kind`] with `latest_per` set: the newest row of each
-/// distinct `payload->>key` inside the window, newest first, and
-/// `total` the number of those groups (backlog 725532ab).
+/// The statement [`recent_by_kind`] runs, `grouped` when it is asked for
+/// `latest_per`.
 ///
-/// The grouping is `DISTINCT ON` in the same statement as the WHERE
-/// and BEFORE the LIMIT, for the reason the scope filter is: measured
-/// 2026-09-25, `scope=host&limit=50` held 50 of 768 host rows, all
-/// forge's, because forge compares every fifteen minutes and boss-gcp
-/// once a day. Collapsing that page per host in the reader still has
-/// no boss-gcp row to collapse. `event_id` breaks a timestamp tie so
-/// the same log always answers the same row (determinism).
+/// THE KIND'S OWN ROWS ARE FOUND FIRST, by `audit_log_kind`, and only then
+/// put in order (backlog aad6c5db). As one `ORDER BY timestamp LIMIT` the
+/// page was read down the whole log by time until it was full, and a
+/// series younger or rarer than its page never fills it: measured live
+/// 2026-12-28, the 41 rows of a scope one night old took 3 to 9 s to
+/// answer `limit=20` or `limit=50`, and 0.8 s under `latest_per`, which
+/// reads every row of the kind. MATERIALIZED holds the planner to it:
+/// left to choose, it supposes a scope is spread evenly through the log
+/// and cannot know that it is not.
 ///
-/// `COUNT(*)` over `SELECT DISTINCT` counts a row with no such key as
-/// one group, exactly as `DISTINCT ON` returns one row for it — so
-/// rows == total is a whole answer and rows < total a truncated one.
-///
-/// The group is [`group_by`]'s, so `host` groups by [`ROW_HOST`] and an
-/// observation is its first node's row, not the NULL group's (4579f9b5).
-async fn newest_per_key(
-    pool: &PgPool,
-    kind: &str,
-    window: &KindWindow<'_>,
-    key: &str,
-    filter: &str,
-    limit: i64,
-) -> Result<KindPage, String> {
-    let group = group_by("$7");
-    let rows = sqlx::query_as::<_, AuditEntry>(&format!(
-        "SELECT event_id, timestamp, source, kind, payload FROM ( \
-           SELECT DISTINCT ON ({group}) event_id, timestamp, source, kind, payload \
-           FROM audit_log {filter} \
-           ORDER BY {group}, timestamp DESC, event_id DESC \
-         ) newest ORDER BY timestamp DESC, event_id DESC LIMIT $6"
-    ))
-    .bind(kind)
-    .bind(window.scope)
-    .bind(window.since)
-    .bind(window.until)
-    .bind(window.host)
-    .bind(limit)
-    .bind(key)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let (total,): (i64,) = sqlx::query_as(&format!(
-        "SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT {} FROM audit_log {filter}) groups",
-        group_by("$6")
-    ))
-    .bind(kind)
-    .bind(window.scope)
-    .bind(window.since)
-    .bind(window.until)
-    .bind(window.host)
-    .bind(key)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(KindPage { rows, total })
+/// The total needs every row of the window in any case, so it is counted
+/// from the same pass instead of a second one. That pass carries ids, not
+/// payloads; the page's own are fetched last, by primary key.
+fn kind_page_sql(grouped: bool) -> String {
+    let (group, newest, kept) = if grouped {
+        (
+            group_by("$7"),
+            ", newest AS (SELECT DISTINCT ON (grp) id, timestamp, event_id FROM own \
+             ORDER BY grp, timestamp DESC, event_id DESC)",
+            "newest",
+        )
+    } else {
+        ("NULL".to_string(), "", "own")
+    };
+    // `$5` is the host (backlog 111996f5), read as [`ROW_HOST`].
+    format!(
+        "WITH own AS MATERIALIZED ( \
+             SELECT id, timestamp, event_id, {group} AS grp FROM audit_log \
+             WHERE kind = $1 \
+               AND ($2::text IS NULL OR payload->>'scope' = $2) \
+               AND ($3::timestamptz IS NULL OR timestamp >= $3) \
+               AND ($4::timestamptz IS NULL OR timestamp < $4) \
+               AND ($5::text IS NULL OR {ROW_HOST} = $5) \
+         ){newest}, \
+         page AS (SELECT id FROM {kept} ORDER BY timestamp DESC, event_id DESC LIMIT $6) \
+         SELECT (SELECT COUNT(*) FROM {kept}) AS total, \
+                found.event_id, found.timestamp, found.source, found.kind, found.payload \
+         FROM (SELECT) AS once \
+         LEFT JOIN (page JOIN audit_log found ON found.id = page.id) ON true \
+         ORDER BY found.timestamp DESC, found.event_id DESC"
+    )
 }
 
 /// A row's host, as every read of [`recent_by_kind`] takes it: its
@@ -592,11 +628,14 @@ pub async fn packet_events(
 /// answers with its most recent `limit` events in the order they
 /// happened — not its first `limit`, which would hide the completion
 /// the reader came for.
-pub async fn recent_for_job(
-    pool: &PgPool,
+pub async fn recent_for_job<'e, E>(
+    executor: E,
     job_id: &str,
     limit: i64,
-) -> Result<Vec<AuditEntry>, String> {
+) -> Result<Vec<AuditEntry>, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let mut rows = sqlx::query_as::<_, AuditEntry>(
         "SELECT event_id, timestamp, source, kind, payload FROM audit_log \
          WHERE payload->>'job_id' = $1 OR payload->>'id' = $1 \
@@ -604,7 +643,7 @@ pub async fn recent_for_job(
     )
     .bind(job_id)
     .bind(limit)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|e| e.to_string())?;
     rows.reverse();

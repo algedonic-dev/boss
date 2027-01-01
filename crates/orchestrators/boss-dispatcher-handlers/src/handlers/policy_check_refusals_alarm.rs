@@ -289,7 +289,7 @@ fn body(finding: &str, title: String, detail: String, extra: Json, owner: &str) 
         "title": title,
         "subject": {"subject_kind": "custom", "id": finding},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -1080,7 +1080,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].0, "POST /api/jobs");
         let b = &sent[0].1;
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
         assert_eq!(b["metadata"][FINDING_KEY], LAPSED);
         assert_eq!(b["metadata"]["area"], "policy");
         let detail = b["metadata"]["detail"].as_str().unwrap();
@@ -1370,14 +1370,12 @@ mod tests {
             2,
             "still only one short retry"
         );
-        let urgent = boss_core::priority::word(boss_core::job::Priority::Urgent)
-            .expect("urgent is a stored word");
         assert!(
             stub.sent()
                 .iter()
                 .any(|(method, body)| method == "PUT /api/jobs/al-1/priority"
-                    && body["priority"] == urgent),
-            "two distinct failed ticks must become urgent through the priority door: {:?}",
+                    && body["priority"] == "critical"),
+            "two distinct failed ticks must become critical through the priority door: {:?}",
             stub.sent()
         );
         assert!(

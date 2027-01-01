@@ -555,11 +555,9 @@ pub(crate) fn choose_step<'a>(
         .collect();
     match slug {
         Some(slug) => {
-            let step = steps
-                .iter()
-                .copied()
-                .find(|s| s.get("spec_slug").and_then(Value::as_str) == Some(slug))
-                .ok_or_else(|| format!("packet {short} has no step `{slug}`"))?;
+            let step =
+                crate::envelope::step_named(job, slug, |s| crate::envelope::step_line(s).now)?
+                    .ok_or_else(|| format!("packet {short} has no step `{slug}`"))?;
             let line = crate::envelope::step_line(step);
             if !line.now {
                 return Err(format!(
@@ -612,7 +610,7 @@ pub(crate) const PATHS_KEY: &str = "paths";
 /// names one (`tenant_repo = "david/algedonic-llc"`). Absent, the
 /// deliverable is this tree, which is every packet filed before
 /// backlog 10b07b73.
-pub(crate) const TENANT_REPO_KEY: &str = "tenant_repo";
+pub(crate) use boss_jobs::agent_spec::TENANT_REPO_KEY;
 
 /// The run-packet key a tenant run records the ref it branched from
 /// under — the instance's `tenant_ref`, which its branch must not be.
@@ -625,7 +623,7 @@ pub(crate) const TENANT_RECEIPT_KEY: &str = "tenant_receipt";
 /// The profile a tenant car is built by (design fd8b5143, backlog
 /// 6a34e9bc): its document, `infra/platform/documents/tenant-builder-
 /// rules.md`, declares the `tenant` lane.
-pub(crate) const TENANT_BUILDER_PROFILE: &str = "tenant-builder";
+pub(crate) const TENANT_BUILDER_PROFILE: &str = boss_jobs::agent_spec::TENANT_BUILDER_PROFILE;
 
 /// Where a run builds, as THE VENUE DOOR decides it: the profile it is
 /// briefed under, and the instance's tenant source when the deliverable
@@ -744,9 +742,7 @@ pub(crate) fn venue(
 /// at the builder feed is the profile the run is filed under (review
 /// 0895a394 F1).
 pub(crate) fn declared_tenant_repo(job: &Value) -> Option<&Value> {
-    job.get("metadata")
-        .and_then(|m| m.get(TENANT_REPO_KEY))
-        .filter(|v| !v.is_null())
+    boss_jobs::agent_spec::declared_tenant_repo(job.get("metadata")?)
 }
 
 /// [`venue`] over the checkout in `repo`: the lane `profile`'s document
@@ -1291,21 +1287,12 @@ impl Decided {
 /// head than this, or when this is `None` — never in place of it (review
 /// d109ceeb N-B1).
 fn review_head(car: &Value) -> Option<(String, &'static str)> {
-    if let Some(held_at) = boss_jobs::car_release::hold_sha(car) {
-        return Some((held_at.to_string(), "hold now stands at"));
-    }
-    boss_jobs::car::select_receipt(car)
-        .as_ref()
-        .and_then(|r| r.get("head"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(|h| {
-            (
-                h.to_string(),
-                "hold names no head, and its green vouches for",
-            )
-        })
+    let bound = boss_jobs::car_release::hold_sha(car).is_some();
+    let on = match bound {
+        true => "hold now stands at",
+        false => "hold names no head, and its green vouches for",
+    };
+    boss_jobs::car_release::standing_head(car).map(|head| (head, on))
 }
 
 /// PURE: has `car`'s review already been DECIDED at the head its hold
@@ -1333,9 +1320,9 @@ fn review_head(car: &Value) -> Option<(String, &'static str)> {
 /// fresh review — so this is `None` and the fresh review is admitted
 /// (review b01eec95 B1). Refusing it named `boss release --review` for a
 /// release the release door refuses (`released_already`), and the two
-/// doors pointed at each other. The id compares without case, as that
-/// door's does. A CHANGES verdict never writes a release, so it needs no
-/// such guard.
+/// doors pointed at each other. The test is the nominator's and the age
+/// watch's too ([`boss_jobs::car_release::release_spent`]). A CHANGES
+/// verdict never writes a release, so it needs no such guard.
 ///
 /// And only while the step still NAMES its run: a RELEASE whose claim
 /// `boss step release` freed is owed a fresh review, where a freed CHANGES
@@ -1356,9 +1343,7 @@ pub(crate) fn review_already_decided(car: &Value, run: &Value) -> Option<Decided
     }
     let (head, _) = review_head(car)?;
     let head = head.as_str();
-    let spent = verdict == cr::RELEASE
-        && crate::review_verdict::release_on(car)
-            .is_some_and(|r| r.review.trim().eq_ignore_ascii_case(run_id));
+    let spent = verdict == cr::RELEASE && cr::release_spent(car, run_id);
     (cr::VERDICTS.contains(&verdict) && s(recorded, "/reviewed_sha") == head && !spent).then(|| {
         Decided {
             review: run_id.to_string(),
@@ -1988,14 +1973,14 @@ fn open_partial_cars_query(item_id: &str) -> String {
 /// `boss dispatch 47601829` could not see and would have briefed as a
 /// fresh build of the whole item.
 ///
-/// A REPAIR TARGET, NEVER A REFUSAL. A partial car is by definition not
-/// the whole fix (65a753b7), and an item may stand with many open ones —
+/// A partial car is one piece of an item (65a753b7). An item may have
+/// many open pieces —
 /// 6bc062b1 had twelve that evening — so a partial car not owed a repair
 /// does not stop the item's next piece: it is `None` here, and
 /// `prior_work` still prints it in the brief. The first car owed a
-/// repair is the answer; failing that, the first whose repair could not
-/// be READ, because a failed read is not "not owed" (review 097cb662 B1)
-/// and refuses unforced as a closing car's does.
+/// repair is the answer. Without one, surface the first repair whose
+/// verdict is pending or whose read failed. Either can leave the same
+/// piece owing a repair (backlog 4b316c56, review 097cb662 B1).
 ///
 /// ONLY A REVIEW'S OR THE DOCK'S RETURN (review 2170bf0a N1). An
 /// UNFINISHED partial car reads as owed a `build` or `returned-gate`
@@ -2023,7 +2008,7 @@ where
     let parts = open_partial_cars(item_id, fetch)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    let mut unread = None;
+    let mut deferred = None;
     for car in parts
         .iter()
         .filter(|c| in_flight_under(boss_jobs::car::PARTIAL_ITEM, item_id, c))
@@ -2038,13 +2023,15 @@ where
             {
                 return Ok(Some((car.clone(), RepairRead::Owed(r))));
             }
-            RepairRead::Unread(why) if unread.is_none() => {
-                unread = Some((car.clone(), RepairRead::Unread(why)));
+            read @ (RepairRead::Unread(_) | RepairRead::ReviewPending { .. })
+                if deferred.is_none() =>
+            {
+                deferred = Some((car.clone(), read));
             }
-            RepairRead::Owed(_) | RepairRead::Unread(_) | RepairRead::NotOwed(_) => {}
+            _ => {}
         }
     }
-    Ok(unread)
+    Ok(deferred)
 }
 
 /// EVERY open partial car of an item, page by page (review 2170bf0a B1):
@@ -2114,9 +2101,9 @@ impl CarriedByACar {
         }
     }
 
-    /// A car listing failed, or the in-flight
-    /// car's repair read failed ([`RepairRead::Unread`]): refused all the
-    /// same, but nothing about the packet was judged.
+    /// A car listing or repair read failed, or a current review still
+    /// owes its verdict. Refuse without passing over the packet in
+    /// later pulls, since a completed read or verdict can make it ready.
     fn unread(packet: &str, said: String) -> Self {
         Self {
             judged: false,
@@ -2176,7 +2163,8 @@ impl std::fmt::Display for NoDispatchRoom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "boss dispatch: {}; nothing claimed or filed and no place held",
+            "boss dispatch: {}; nothing claimed or filed and no place held. Take other ready \
+             work, or dispatch this with `--wait`, which waits for room and holds nothing",
             no_room_at(&self.pool, &self.why)
         )
     }
@@ -2382,6 +2370,8 @@ pub(crate) struct Repair {
     pub continuation_head: Option<String>,
     /// The CHANGES run for Review; empty and omitted from the record otherwise.
     pub review: String,
+    /// Actors from the selected current verdict, read only for admission.
+    reviewers: Vec<String>,
     /// The red dock re-gate for DockRed; empty and omitted otherwise.
     pub gate_run: String,
     pub findings: String,
@@ -2410,6 +2400,22 @@ impl Repair {
     }
 }
 
+fn changes_repair_independent(repair: &Repair, actor: &str, agents: &[Value]) -> Result<()> {
+    anyhow::ensure!(
+        !repair.reviewers.is_empty(),
+        "CHANGES review run {} names no reviewer, so independence cannot be verified",
+        repair.review
+    );
+    anyhow::ensure!(
+        !repair.reviewers.iter().any(|reviewer| {
+            boss_jobs::car_release::BuilderActor::of(reviewer, agents).ties(actor)
+        }),
+        "the reviewer cannot take their own CHANGES repair (review run {})",
+        repair.review
+    );
+    Ok(())
+}
+
 /// PURE: is `car` owed a repair on the strength of `run`'s review? The
 /// in-flight door refused every open car alike, so a car whose
 /// adversarial review returned `changes` — which cannot board until it is
@@ -2436,7 +2442,7 @@ impl Repair {
 #[cfg(test)]
 pub(crate) fn repair_owed_at_head(car: &Value, run: &Value, head: &str) -> Result<Repair, String> {
     let recorded = changes_review(car, run)?;
-    repair_at(car, run, recorded, head)
+    repair_at(car, run, recorded, head, None)
 }
 
 /// PURE: every fact a review repair of `car` stands on SHORT OF THE HEAD
@@ -2519,7 +2525,7 @@ fn structured_review_findings_render_in_the_repair_brief() {
              "claim": "The check is absent", "reproduce": "Read the check", "fix": "Validate before writing"}
         ]
     });
-    let brief = repair_section(&repair_at(&car, &run, &review, &head).unwrap());
+    let brief = repair_section(&repair_at(&car, &run, &review, &head, None).unwrap());
     let blocking = brief
         .find("F1 [blocking] src/lib.rs:17 — The check is absent")
         .unwrap();
@@ -2529,14 +2535,21 @@ fn structured_review_findings_render_in_the_repair_brief() {
     assert!(brief.contains("Fix: Validate before writing"));
 
     review["findings_items"][1]["line"] = json!(0);
-    let brief = repair_section(&repair_at(&car, &run, &review, &head).unwrap());
+    let brief = repair_section(&repair_at(&car, &run, &review, &head, None).unwrap());
     assert!(brief.contains("Narrative from the reviewer"));
     assert!(!brief.contains("F1 [blocking]"));
 }
 
 /// PURE: the repair `recorded` ([`changes_review`]) owes `car`, judged at
-/// its review binding when it has one, else at `head`.
-fn repair_at(car: &Value, run: &Value, recorded: &Value, head: &str) -> Result<Repair, String> {
+/// its review binding when it has one, else at `head`. `running` is the
+/// car's open review with no verdict yet ([`pending_repair_review`]).
+fn repair_at(
+    car: &Value,
+    run: &Value,
+    recorded: &Value,
+    head: &str,
+    running: Option<&str>,
+) -> Result<Repair, String> {
     use boss_jobs::car_release as cr;
     fn s<'a>(v: &'a Value, p: &str) -> &'a str {
         v.pointer(p).and_then(Value::as_str).unwrap_or("").trim()
@@ -2563,10 +2576,21 @@ fn repair_at(car: &Value, run: &Value, recorded: &Value, head: &str) -> Result<R
         // newest 500 open and 5000 closed packets, and a car held for review
         // is old by construction, so a prefix answered "no job matches"
         // (review 2a262e27 B1). The short form is for reading (0a76509e).
+        // A review already open is named instead: the act is to wait for
+        // it, not to start another (item 7ce824e2).
+        let next = match running {
+            Some(review) => format!(
+                ", and review run {review} is already open on this car without a verdict: \
+                 wait for that verdict, and start no other review and no build"
+            ),
+            None => format!(
+                " and owes a review of that head, not another build:\n    \
+                 boss dispatch {car_id} --step review"
+            ),
+        };
         return Err(format!(
             "review run {} asked for changes at {}, and car {}'s judged head is {} — the \
-             repair is in and owes a review of that head, not another build:\n    \
-             boss dispatch {car_id} --step review",
+             repair is in{next}",
             short(run_id),
             short(reviewed),
             short(car_id),
@@ -2586,6 +2610,10 @@ fn repair_at(car: &Value, run: &Value, recorded: &Value, head: &str) -> Result<R
         head: head.to_string(),
         continuation_head: None,
         review: run_id.to_string(),
+        reviewers: cr::review_run_actors(run)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         gate_run: String::new(),
         findings: s(recorded, "/findings").to_string(),
         findings_items,
@@ -2708,35 +2736,7 @@ pub(crate) fn review_runs_query(car_id: &str) -> String {
     )
 }
 
-/// PURE: the review run a repair is judged on — the newest by
-/// `opened_at` of the runs opened on `car_id`'s review step that CARRY
-/// a verdict (backlog 6ba6bb80). Measured 2026-10-21: seven held cars
-/// had a newer review run that closed `refused` with no verdict, and
-/// reading only the newest run let that refusal mask the standing
-/// `changes` at the same head. A run with no review key is skipped
-/// however new it is; `None` when no run carries one. A run whose key
-/// is PRESENT counts whatever its shape, so a malformed record is the
-/// one judged — and refused by [`changes_review`] — rather than skipped
-/// for an older verdict (review 3335b3aa B1: skipping it failed open
-/// where main refused). Ordered by the run's `opened_at`, not the
-/// record's own `at`: the step is claimed by one run at a time, so
-/// overlapping runs are rare (review 3335b3aa N1).
-pub(crate) fn newest_verdict_run<'a>(car_id: &str, runs: &'a [Value]) -> Option<&'a Value> {
-    let at = |r: &Value| {
-        r.get("opened_at")
-            .and_then(Value::as_str)
-            .and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok())
-    };
-    runs.iter()
-        .filter(|r| {
-            r.pointer("/metadata/packet").and_then(Value::as_str) == Some(car_id)
-                && r.pointer("/metadata/step").and_then(Value::as_str)
-                    == Some(boss_jobs::car::REVIEW_SLUG)
-                && r.pointer(&format!("/metadata/{}", boss_jobs::car_release::REVIEW_KEY))
-                    .is_some()
-        })
-        .max_by_key(|r| at(r))
-}
+pub(crate) use boss_jobs::car_release::newest_verdict_run;
 
 /// Read context for a re-review using the same recorded head and verdict
 /// selection as the repair door. This brief is evidence for the reader.
@@ -2940,8 +2940,7 @@ where
 }
 
 /// What the repair read ([`read_repair`]) learned of the open car naming
-/// a packet. THREE outcomes, not two (review 097cb662 B1): a read that
-/// failed and a judgement that no repair is owed were one `Err(String)`
+/// a packet. A failed read and a judgement that no repair is owed were one `Err(String)`
 /// until 2026-10-20, so the callers that are quiet on "not owed" — a
 /// forced dispatch, a hand-run brief — were just as quiet when nothing
 /// had been judged at all, and a builder repaired blind.
@@ -2955,9 +2954,32 @@ pub(crate) enum RepairRead {
     /// The car and its reviewer were read, and no repair is owed: the
     /// fact that failed ([`changes_review`], [`repair_at`]).
     NotOwed(String),
+    /// The changes a review asked for are in, at a head no review has read
+    /// ([`repair_at`]): the car owes a review, not a build, and the text
+    /// names that review's run when one is already open. A dispatch
+    /// refuses it as it refuses [`Self::NotOwed`]; a brief, quiet on the
+    /// one, says the other (item 3221560c).
+    RepairIn(String),
+    /// A fresh review on the current repair head is still in flight.
+    ReviewPending { repair: Box<Repair>, review: String },
     /// A read the judgement needs failed, naming that read: nothing was
     /// judged, so nothing is known about a repair.
     Unread(String),
+}
+
+impl RepairRead {
+    /// No repair is owed at `head` because the one `reviewed` asked for is
+    /// in. The dock's own record comes first: a build it owes stays owed.
+    fn repaired_since(self, reviewed: &str, head: &str) -> Self {
+        match self {
+            Self::NotOwed(why)
+                if is_full_sha(reviewed) && is_full_sha(head) && reviewed != head =>
+            {
+                Self::RepairIn(why)
+            }
+            read => read,
+        }
+    }
 }
 
 /// Read the car in full (a list row carries no step metadata) and the
@@ -3024,8 +3046,8 @@ where
     let review = boss_jobs::car_release::reviewer_of_record(&car)
         .unwrap_or_default()
         .to_string();
-    let run = if review.is_empty() {
-        Value::Null
+    let (run, pending_review) = if review.is_empty() {
+        (Value::Null, None)
     } else {
         let query = review_runs_query(car_id);
         let listing = match read(query.clone()).await {
@@ -3048,8 +3070,12 @@ where
             .and_then(|r| r.get("id"))
             .and_then(Value::as_str)
             .unwrap_or(&review);
+        let pending_review = match pending_repair_review(&car, judged, runs) {
+            Ok(pending) => pending,
+            Err(why) => return RepairRead::Unread(why),
+        };
         match read(format!("/api/jobs/{judged}")).await {
-            Ok(run) => run,
+            Ok(run) => (run, pending_review),
             Err(why) => return RepairRead::Unread(why),
         }
     };
@@ -3087,15 +3113,20 @@ where
     if let Some((judged, _)) = review_head(&car)
         && (bound || judged == reviewed)
     {
-        return match repair_at(&car, &run, recorded, &judged) {
-            Ok(mut repair) => match continuation_head(&repair.branch, &forge) {
+        let repair = repair_at(&car, &run, recorded, &judged, pending_review.as_deref());
+        return match (repair, pending_review) {
+            (Ok(repair), Some(review)) => RepairRead::ReviewPending {
+                repair: Box::new(repair),
+                review,
+            },
+            (Ok(mut repair), None) => match continuation_head(&repair.branch, &forge) {
                 Ok(head) => {
                     repair.continuation_head = Some(head);
                     RepairRead::Owed(repair)
                 }
                 Err(why) => RepairRead::Unread(why),
             },
-            Err(why) => dock_return_or(&car, why, &forge),
+            (Err(why), _) => dock_return_or(&car, why, &forge).repaired_since(reviewed, &judged),
         };
     }
     // The forge, read twice, for a car whose green names another head or
@@ -3109,13 +3140,61 @@ where
         Ok(head) => head,
         Err(why) => return RepairRead::Unread(why),
     };
-    match repair_at(&car, &run, recorded, &head) {
-        Ok(mut repair) => {
-            repair.continuation_head = Some(head);
-            RepairRead::Owed(repair)
-        }
-        Err(not) => dock_return_or(&car, not, &forge),
+    let mut repair = match repair_at(&car, &run, recorded, &head, pending_review.as_deref()) {
+        Ok(repair) => repair,
+        Err(not) => return dock_return_or(&car, not, &forge).repaired_since(reviewed, &head),
+    };
+    repair.continuation_head = Some(head);
+    match pending_review {
+        Some(review) => RepairRead::ReviewPending {
+            repair: Box::new(repair),
+            review,
+        },
+        None => RepairRead::Owed(repair),
     }
+}
+
+/// Look at the review step's current run in the same complete listing
+/// that selected the historical verdict. A released claim names no
+/// current run. A terminal run without a verdict leaves the older
+/// verdict available (6ba6bb80).
+fn pending_repair_review(
+    car: &Value,
+    judged: &str,
+    runs: &[Value],
+) -> Result<Option<String>, String> {
+    use boss_jobs::car_release::{REVIEW_KEY, dispatched_reviewer};
+    let Some(id) = dispatched_reviewer(car).filter(|id| *id != judged) else {
+        return Ok(None);
+    };
+    let run = runs
+        .iter()
+        .find(|r| r["id"].as_str() == Some(id))
+        .filter(|r| {
+            r["kind"] == "agent-run"
+                && r["metadata"]["packet"] == car["id"]
+                && r["metadata"]["step"] == boss_jobs::car::REVIEW_SLUG
+        })
+        .ok_or_else(|| {
+            format!("the review-run list did not identify the current review run {id}")
+        })?;
+    if run["metadata"].get(REVIEW_KEY).is_some() {
+        return Ok(None);
+    }
+    match run["status"].as_str() {
+        Some("open") => Ok(Some(id.to_string())),
+        Some("closed" | "cancelled") => Ok(None),
+        _ => Err(format!(
+            "current review run {id} has no readable open or terminal status"
+        )),
+    }
+}
+
+pub(crate) fn pending_repair_line(car: &str, review: &str) -> String {
+    format!(
+        "car {car} has a pending repair: current review run {review} records no verdict yet. \
+         Wait for its verdict or closure before dispatching this repair."
+    )
 }
 
 /// A judgement anchor is not a checkout identity (review a82dc281 P1).
@@ -3211,6 +3290,7 @@ fn dock_red_or(car: &Value, not: String) -> RepairRead {
         head: red.head,
         continuation_head: None,
         review: String::new(),
+        reviewers: Vec::new(),
         gate_run: red.gate_run,
         findings_items: Vec::new(),
     })
@@ -3300,6 +3380,7 @@ where
         head: conflict.head,
         continuation_head: Some(head),
         review: String::new(),
+        reviewers: Vec::new(),
         gate_run: String::new(),
         findings_items: Vec::new(),
     })
@@ -3344,6 +3425,7 @@ pub(crate) fn unfinished_repair(car: &Value) -> Option<Repair> {
             .unwrap_or_default()
             .to_string(),
         review: String::new(),
+        reviewers: Vec::new(),
         gate_run: String::new(),
         findings: "Continue the unfinished build or repair the returned gate on this car's branch; its previous building run has ended."
             .into(),
@@ -3395,7 +3477,9 @@ pub(crate) fn unread_partials_line(item_id: &str, why: &str) -> String {
 /// repair could not be read are both refused (99b7ae76). Forced, both
 /// are admitted with no repair; only the UNREAD one is said, because
 /// nothing was judged there, while "not owed" stays quiet (f2b4385a's
-/// excludes; review 097cb662 B1).
+/// excludes; review 097cb662 B1). A pending review already has a judged
+/// repair. An override keeps that repair and requires an observed forge
+/// continuation before it can claim anything (review 1b496914 F1).
 ///
 /// THE REFUSAL IS TYPED HERE, where the two are still apart (review
 /// f20d55b5 B1-residual of car a5395dcd, backlog 68d70af5): "not owed"
@@ -3408,6 +3492,7 @@ pub(crate) fn in_flight_door(
     item_id: &str,
     in_flight: Option<(Value, RepairRead)>,
     force: bool,
+    forge: impl Fn(&str) -> Result<String>,
 ) -> std::result::Result<(Option<Repair>, Option<String>), CarriedByACar> {
     match in_flight {
         None => Ok((None, None)),
@@ -3454,15 +3539,40 @@ pub(crate) fn in_flight_door(
             );
             Ok((Some(r), Some(said)))
         }
-        Some((car, RepairRead::NotOwed(not))) if !force => Err(CarriedByACar::new(
-            item_id,
-            not_a_repair(item_id, &car, &not),
-        )),
+        Some((car, RepairRead::NotOwed(not) | RepairRead::RepairIn(not))) if !force => Err(
+            CarriedByACar::new(item_id, not_a_repair(item_id, &car, &not)),
+        ),
         Some((car, RepairRead::Unread(why))) if !force => Err(CarriedByACar::unread(
             item_id,
             not_a_repair(item_id, &car, &why),
         )),
-        Some((_, RepairRead::NotOwed(_))) => Ok((None, None)),
+        Some((_, RepairRead::NotOwed(_) | RepairRead::RepairIn(_))) => Ok((None, None)),
+        Some((car, RepairRead::ReviewPending { mut repair, review })) => {
+            if !force {
+                return Err(CarriedByACar::unread(
+                    item_id,
+                    not_a_repair(item_id, &car, &pending_repair_line(&repair.car, &review)),
+                ));
+            }
+            if repair.continuation_head.is_none() {
+                let head = continuation_head(&repair.branch, forge).map_err(|why| {
+                    CarriedByACar::unread(
+                        item_id,
+                        format!(
+                            "car {} owes a repair, but its continuation is unread: {why}",
+                            repair.car
+                        ),
+                    )
+                })?;
+                repair.continuation_head = Some(head);
+            }
+            let said = format!(
+                "boss dispatch --force: review run {review} is still open without a verdict. \
+                 Dispatched as the existing repair of car {}.",
+                repair.car
+            );
+            Ok((Some(*repair), Some(said)))
+        }
         Some((car, RepairRead::Unread(why))) => Ok((
             None,
             Some(format!(
@@ -4224,7 +4334,7 @@ async fn dispatch_filing(
             // 097cb662 B1): forced, it is said, never swallowed; unforced,
             // it is refused unjudged, so a pull passes nothing over
             // (review f20d55b5 B1-residual).
-            let (owed, said) = in_flight_door(&id, read.in_flight, force)?;
+            let (owed, said) = in_flight_door(&id, read.in_flight, force, &forge)?;
             if let Some(line) = said {
                 eprintln!("{line}");
             }
@@ -4240,142 +4350,6 @@ async fn dispatch_filing(
             }
             eprintln!("{line}");
         }
-    }
-
-    // THE URGENT-FIRST DOOR (backlog 90bff1f3): a STANDARD step is
-    // refused, before the claim, while the caller holds ready urgent work
-    // it could start instead — `crate::urgent_first` says what counts and
-    // why. Judged on a rendered dispatch only (the verb and `--next`): a
-    // dispatch the PreToolUse hook makes cannot refuse, since the hook
-    // exits 0 whatever this answers. `--force-standard` passes it, and
-    // its why is written to the packet just before the claim — after the
-    // doors below that can still refuse (review e22dd1c6) — so the
-    // override exists only with its record; a write that fails refuses.
-    // A car is judged at its item's rank when that is better (F1). A
-    // CHANGES repair keeps its item's rank, as the queue ranks it (backlog
-    // 8756ed61, design 374a5dac: its lift a level up is gone). A review owed
-    // on a car while the held pile is at its policy bound ranks as urgent
-    // (`crate::owed_review`, backlog 544984e5).
-    let mut urgent_override = None;
-    let mut urgent_passed = None;
-    if matches!(source, BriefSource::Rendered) {
-        use crate::urgent_first::{self as uf, Verdict};
-        // The exits' row and the employee registry are other services of
-        // the same machine door (3eb1d84d); every other read is the jobs
-        // API's.
-        let get = |path: String| {
-            let signature = crate::identity::Signature::As(actor.to_string());
-            async move {
-                let at = match uf::service_of(&path) {
-                    Some(service) => crate::tenant_publish::service_on_door(base, service)?,
-                    None => base.to_string(),
-                };
-                crate::sor_client::api_at_signed(http, &at, Method::GET, &path, None, signature)
-                    .await
-            }
-        };
-        let ranked = match uf::effective_priority(&get, &job).await {
-            Ok(priority) => {
-                let (priority, said) =
-                    crate::owed_review::door_priority(&get, priority, &kind, &slug, &id).await;
-                if let Some(line) = said {
-                    eprintln!("{line}");
-                }
-                uf::guarded(priority).map(|guarded| (priority, guarded))
-            }
-            Err(why) => Err(why),
-        };
-        let verdict = match ranked {
-            Ok((priority, true)) => {
-                if force_standard.is_some() {
-                    eprintln!(
-                        "boss dispatch: {} is {} work — --force-standard overrides nothing and \
-                         records nothing",
-                        &id[..8],
-                        priority
-                    );
-                }
-                None
-            }
-            Ok(_) => Some(uf::judge(&get, &id).await),
-            Err(why) => Some(Verdict::Unread(format!("the rank of {}: {why}", &id[..8]))),
-        };
-        if let Some(verdict) = verdict {
-            match (&verdict, force_standard) {
-                // N1 (review 94c4bb83): a clear door still says the
-                // urgent rows it skipped and why — a decided review's
-                // skip names the release or repair that IS owed.
-                (Verdict::Clear { skipped }, force) => {
-                    if let Some(said) = uf::admitted(skipped) {
-                        eprintln!("{said}");
-                    }
-                    urgent_passed = uf::passed(skipped);
-                    if force.is_some() {
-                        eprintln!(
-                            "boss dispatch: nothing urgent is ready for you — --force-standard \
-                             overrides nothing and records nothing"
-                        );
-                    }
-                }
-                (Verdict::Unread(why), _) => {
-                    // A native pull already holds a claim. Its handback
-                    // reports whether the claim was released or retained.
-                    let no_claim_note = if native_claim.is_none() {
-                        "; nothing claimed, nothing filed"
-                    } else {
-                        ""
-                    };
-                    bail!(
-                        "boss dispatch: the urgent-first door could not judge this dispatch ({why}) \
-                         — refused{no_claim_note} (c4153946)"
-                    );
-                }
-                (
-                    Verdict::Holding {
-                        who,
-                        urgent,
-                        skipped,
-                    },
-                    None,
-                ) => bail!(
-                    "{}",
-                    uf::refusal(
-                        &id,
-                        &slug,
-                        who,
-                        urgent,
-                        skipped,
-                        boss_clock_client::wall_now()
-                    )
-                ),
-                (Verdict::Holding { .. }, Some(_)) => {}
-            }
-            if let Some(why) = force_standard
-                && !matches!(verdict, Verdict::Clear { .. })
-            {
-                urgent_override = Some(uf::note(&slug, actor, why, &verdict));
-            }
-        }
-    }
-
-    // WHAT IS ALREADY NAMED (7562d7a0, 65a753b7): the door above refuses
-    // only on a car naming this packet as its item. A fix filed under the
-    // packet's PARENT, or landed as `partial_item` pieces, passed it and
-    // cost three runs on 2026-09-24/25 — but neither is a verdict (see
-    // `prior_work`), so it is read here, SAID before the claim, and put
-    // in front of the builder rather than refused. Forced or not: a
-    // forced dispatch is exactly "build the rest", and the rest is
-    // measured against what landed.
-    let prior = match crate::prior_work::item_of(&job) {
-        Some(item) => {
-            let cars =
-                crate::prior_work::read_cars(item, |path| api_at(Method::GET, path, None)).await;
-            Some(crate::prior_work::assemble(repo, item, cars))
-        }
-        None => None,
-    };
-    if let Some(line) = prior.as_ref().and_then(crate::prior_work::warning) {
-        eprintln!("{line}");
     }
 
     // The block: the packet's projection, else the active row's step,
@@ -4433,6 +4407,179 @@ async fn dispatch_filing(
         ..settings
     };
 
+    // THE URGENT-FIRST DOOR (backlog 90bff1f3): a STANDARD step is
+    // refused, before the claim, while the caller holds ready urgent work
+    // it could start instead — `crate::urgent_first` says what counts and
+    // why. Judged on a rendered dispatch only (the verb and `--next`): a
+    // dispatch the PreToolUse hook makes cannot refuse, since the hook
+    // exits 0 whatever this answers. `--force-standard` passes it, and
+    // its why is written to the packet just before the claim — after the
+    // doors below that can still refuse (review e22dd1c6) — so the
+    // override exists only with its record; a write that fails refuses.
+    // A car is judged at its item's rank when that is better (F1). A
+    // CHANGES repair keeps its item's rank, as the queue ranks it (backlog
+    // 8756ed61, design 374a5dac: its lift a level up is gone). A review owed
+    // on a car while the held pile is at its policy bound ranks as urgent
+    // (`crate::owed_review`, backlog 544984e5).
+    let mut urgent_override = None;
+    let mut urgent_passed = None;
+    if matches!(source, BriefSource::Rendered) {
+        use crate::urgent_first::{self as uf, Verdict};
+        // The exits' row and the employee registry are other services of
+        // the same machine door (3eb1d84d); every other read is the jobs
+        // API's.
+        let get = |path: String| {
+            let signature = crate::identity::Signature::As(actor.to_string());
+            async move {
+                let at = match uf::service_of(&path) {
+                    Some(service) => crate::tenant_publish::service_on_door(base, service)?,
+                    None => base.to_string(),
+                };
+                crate::sor_client::api_at_signed(http, &at, Method::GET, &path, None, signature)
+                    .await
+            }
+        };
+        // Work something urgent needs is ranked as the pull ranks it
+        // (backlog 95c4b516).
+        let own = uf::packet_priority(&job);
+        let (lent, ranked) = uf::rank_with_loans(&get, &job).await;
+        let ranked = match ranked {
+            Ok(priority) => {
+                if priority != own
+                    && let Some(loan) = lent.as_ref().and_then(|lent| lent.of(&id))
+                {
+                    eprintln!("boss dispatch: {} is {}", &id[..8], loan.said());
+                }
+                let (priority, said) =
+                    crate::owed_review::door_priority(&get, priority, &kind, &slug, &id).await;
+                if let Some(line) = said {
+                    eprintln!("{line}");
+                }
+                uf::guarded(priority).map(|guarded| (priority, guarded))
+            }
+            Err(why) => Err(why),
+        };
+        // Unnamed urgent work at the caller's stations holds back a new
+        // standard start made by name (backlog efe5454e). A native pull
+        // was judged on it by the station selector. A repair, of a car or
+        // of a build returned to its step, and a car review keep the rule
+        // they had, held only by urgent work named to the caller: David's
+        // orders start a sent-back or failed change by naming it
+        // (2026-12-23) and take a ready review first (2026-12-17).
+        let returned = [
+            boss_jobs::station_queue::RETURNED_FOR_CHANGES,
+            boss_jobs::station_queue::RETURNED_FOR_RED,
+        ]
+        .iter()
+        .any(|note| !step["metadata"][*note].is_null());
+        let at_stations = pulled.is_none()
+            && repair.is_none()
+            && !returned
+            && !crate::owed_review::owed_review(&kind, &slug);
+        let verdict = match ranked {
+            Ok((priority, true)) => {
+                if force_standard.is_some() {
+                    eprintln!(
+                        "boss dispatch: {} is {} work — --force-standard overrides nothing and \
+                         records nothing",
+                        &id[..8],
+                        priority
+                    );
+                }
+                None
+            }
+            Ok(_) => Some(
+                uf::judge_for_dispatch(
+                    &get,
+                    &forge,
+                    &id,
+                    settings.profile == boss_jobs::station_feed::FEEDING_PROFILE,
+                    at_stations,
+                    lent.as_ref(),
+                )
+                .await,
+            ),
+            Err(why) => Some(Verdict::Unread(format!("the rank of {}: {why}", &id[..8]))),
+        };
+        if let Some(verdict) = verdict {
+            match (&verdict, force_standard) {
+                // N1 (review 94c4bb83): a clear door still says the
+                // urgent rows it skipped and why — a decided review's
+                // skip names the release or repair that IS owed.
+                (Verdict::Clear { skipped }, force) => {
+                    if let Some(said) = uf::admitted(skipped) {
+                        eprintln!("{said}");
+                    }
+                    urgent_passed = uf::passed(skipped);
+                    if force.is_some() {
+                        eprintln!(
+                            "boss dispatch: nothing urgent is ready for you — --force-standard \
+                             overrides nothing and records nothing"
+                        );
+                    }
+                }
+                (Verdict::Unread(why), _) => {
+                    // A native pull already holds a claim. Its handback
+                    // reports whether the claim was released or retained.
+                    let no_claim_note = if native_claim.is_none() {
+                        "; nothing claimed, nothing filed; `boss dispatch --next` judges urgent \
+                         work at its station and does not make this read"
+                    } else {
+                        ""
+                    };
+                    bail!(
+                        "boss dispatch: the urgent-first door could not judge this dispatch ({why}) \
+                         — refused{no_claim_note} (c4153946)"
+                    );
+                }
+                (
+                    Verdict::Holding {
+                        who,
+                        urgent,
+                        skipped,
+                    },
+                    None,
+                ) => bail!(
+                    "{}",
+                    uf::refusal(
+                        &id,
+                        &slug,
+                        who,
+                        urgent,
+                        skipped,
+                        boss_clock_client::wall_now()
+                    )
+                ),
+                (Verdict::Holding { .. }, Some(_)) => {}
+            }
+            if let Some(why) = force_standard
+                && !matches!(verdict, Verdict::Clear { .. })
+            {
+                urgent_override = Some(uf::note(&slug, actor, why, &verdict));
+            }
+        }
+    }
+
+    // WHAT IS ALREADY NAMED (7562d7a0, 65a753b7): the door above refuses
+    // only on a car naming this packet as its item. A fix filed under the
+    // packet's PARENT, or landed as `partial_item` pieces, passed it and
+    // cost three runs on 2026-09-24/25 — but neither is a verdict (see
+    // `prior_work`), so it is read here, SAID before the claim, and put
+    // in front of the builder rather than refused. Forced or not: a
+    // forced dispatch is exactly "build the rest", and the rest is
+    // measured against what landed.
+    let prior = match crate::prior_work::item_of(&job) {
+        Some(item) => {
+            let cars =
+                crate::prior_work::read_cars(item, |path| api_at(Method::GET, path, None)).await;
+            Some(crate::prior_work::assemble(repo, item, cars))
+        }
+        None => None,
+    };
+    if let Some(line) = prior.as_ref().and_then(crate::prior_work::warning) {
+        eprintln!("{line}");
+    }
+
     // THE LAUNCH IS PLANNED BEFORE THE CLAIM (2f7b8c00): which harness
     // runs this model, whether `boss` can start it, whether it has a
     // sandbox for this profile, whether its executable is here. Each is
@@ -4446,6 +4593,17 @@ async fn dispatch_filing(
     // WHO THE RUN SIGNS AS: the harness's own actor when one is launched
     // for it, else the actor running this verb, as before.
     let run_agent = plan.as_ref().map_or(actor, |p| p.harness.actor.as_str());
+
+    // Dispatch judges the current verdict and head even when the return
+    // has not yet been recorded on the build. Judge the identity of the
+    // actual repairer against that same reviewer before admitting a run.
+    if let Some(repair) = repair.as_ref().filter(|r| r.origin == RepairOrigin::Review) {
+        let agents = boss_jobs::car_release::agents_snapshot(
+            api_at(Method::GET, "/api/agents".into(), None).await?,
+        )
+        .context("reading the agents registry to verify CHANGES repair independence")?;
+        changes_repair_independent(repair, run_agent, &agents)?;
+    }
 
     // THE OPEN-RUN DOOR (backlog 883936f1; 47287631, 2f992323): a step
     // whose edge names a run that is still OPEN is refused, naming it,
@@ -6870,12 +7028,17 @@ pub(crate) async fn next_at(
     let pending_station = crate::station_pull::Journal::open(base, actor)?
         .pending_station()
         .map(str::to_owned);
+    // Nothing is read about it here, settled or not: reconciling is an act
+    // of its own, with no pull after it (design 73e6ed27; review dd77d980
+    // F1 of car 2d14cf3a).
     if let (Some(named), Some(pending)) = (named, pending_station.as_deref())
         && named != pending
     {
         bail!(
             "a pending native pull at {pending} must be reconciled before pulling {named}; \
-             `boss station pending` shows it and what the server holds for it (backlog b1b5c0aa)"
+             `boss station pending` shows it and what the server holds for it, and \
+             `boss station pending --reconcile` retires it once the server shows it settled, \
+             claiming nothing (backlog b1b5c0aa)"
         );
     }
     let pull: Vec<String> = match (named, pending_station) {
@@ -6956,6 +7119,13 @@ pub(crate) async fn next_at(
 /// a packet declined at a seat is passed over at the root too; it is
 /// bounded by the server's own [`boss_jobs::station_claim::MAX_DECLINED`],
 /// and a packet offered again after it was declined stops the pull.
+///
+/// A PULL THAT LOST THE HEAD ASKS ONCE MORE (backlog 7e95b4df). The station
+/// chooses its head, then reads the queue again inside the claim, and refuses
+/// when another seat took that packet between the two. Every other refusal is
+/// an answer; this one says only that the read is out of date, and it ended a
+/// seat's whole pull. Asked again only once the receipt door says the lost
+/// request holds nothing, and only once: a second loss is told.
 #[allow(clippy::too_many_arguments)]
 async fn native_pull_from(
     http: &crate::machine_http::MachineClient,
@@ -6974,8 +7144,10 @@ async fn native_pull_from(
     // A caller's own id meeting another pending request: the server is
     // read about that request, under this lock, before it is refused
     // (backlog b1b5c0aa). Only a settled one is retired; with no receipt
-    // it is refused below, as before.
+    // it is refused below, as before. Another station's entry is never
+    // judged here: `request_as` refuses it, settled or not.
     if let Some(wanted) = request
+        && journal.pending_station() == Some(station)
         && let Some(kept) = journal.retire_settled_at(http, registered, wanted).await?
     {
         eprintln!(
@@ -6984,6 +7156,7 @@ async fn native_pull_from(
             kept.display()
         );
     }
+    let mut lost_the_head = false;
     loop {
         let pending = journal.request_as(station, request)?;
         let request_id = pending.request_id;
@@ -7016,18 +7189,33 @@ async fn native_pull_from(
                 // say, read as its own request. Only its 404 ends the request,
                 // and the next pull opens a fresh one; a recorded original or
                 // an unreadable door keeps it to be replayed.
-                if cause
-                    .downcast_ref::<crate::station_pull::AnsweredRefusal>()
-                    .is_some()
+                if let Some(refusal) = cause.downcast_ref::<crate::station_pull::AnsweredRefusal>()
                 {
+                    let head_moved = refusal.head_moved();
                     use crate::station_pull::ReceiptRead;
                     return Err(
                         match crate::station_pull::receipt_at(
-                            http, base, actor, registered, request_id,
+                            http, base, station, actor, registered, request_id,
                         )
                         .await
                         {
                             Ok(ReceiptRead::None) => match journal.unclaimed() {
+                                Ok(()) if head_moved && !lost_the_head => {
+                                    lost_the_head = true;
+                                    eprintln!(
+                                        "boss station pull: the first item at {station} changed \
+                                         before it could be claimed, usually because another seat \
+                                         took it; request {request_id} claimed nothing, and the \
+                                         station is asked once more"
+                                    );
+                                    continue;
+                                }
+                                Ok(()) if head_moved => cause.context(format!(
+                                    "the first item at {station} changed twice before it could be \
+                                     claimed, usually because another seat took it first; nothing \
+                                     was claimed and nothing is queued, so this is not a full \
+                                     station: pull again"
+                                )),
                                 Ok(()) => cause.context(format!(
                                     "request {request_id} ended: the server holds no receipt for \
                                      it, so nothing was claimed; the next pull opens a fresh request"
@@ -7306,24 +7494,48 @@ pub(crate) struct Report {
     pub spend_usd: Option<f64>,
     /// The count the caller TYPED (`--tokens`), when it typed one.
     pub tokens: Option<Tokens>,
-    /// The run's transcript, read (backlog e6b2066f). When present it
-    /// is the count the record carries ([`Report::counted`]) and the
-    /// typed one rides `detail` beside it for comparison.
-    pub meter: Option<crate::transcript_usage::Metered>,
+    pub meter: ReportMeter,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReportMeter {
+    Measured(Box<crate::transcript_usage::Metered>),
+    Unavailable(Option<String>),
+    Refused(String),
+}
+
+impl ReportMeter {
+    fn metered(&self) -> Option<&crate::transcript_usage::Metered> {
+        match self {
+            Self::Measured(meter) => Some(meter),
+            _ => None,
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Measured(_) => None,
+            Self::Unavailable(reason) => {
+                Some(reason.as_deref().unwrap_or("no transcript was read"))
+            }
+            Self::Refused(reason) => Some(reason),
+        }
+    }
 }
 
 impl Report {
-    /// The count the record carries: the transcript's four counts when
-    /// the run was metered, else what the caller typed.
+    /// A typed estimate can stand in when the transcript is unavailable.
+    /// Once usage is refused, it stays unknown.
     pub(crate) fn counted(&self) -> Option<Tokens> {
         match &self.meter {
-            Some(m) => Some(Tokens::Metered {
+            ReportMeter::Measured(m) => Some(Tokens::Metered {
                 input: m.usage.input,
                 cache_write: m.usage.cache_write,
                 cache_read: m.usage.cache_read,
                 output: m.usage.output,
             }),
-            None => self.tokens,
+            ReportMeter::Unavailable(_) => self.tokens,
+            ReportMeter::Refused(_) => None,
         }
     }
 }
@@ -7335,11 +7547,14 @@ impl Report {
 pub(crate) fn report_patch(r: &Report) -> Value {
     let mut md = serde_json::Map::new();
     md.insert("report".into(), json!(r.summary));
+    md.insert("unmetered_reason".into(), json!(r.meter.reason()));
     if let Some(d) = r.spend_usd {
         md.insert("spend_usd".into(), json!(d));
     }
     if let Some(t) = r.counted() {
         md.insert("tokens".into(), json!(t.total()));
+    } else if matches!(r.meter, ReportMeter::Refused(_)) {
+        md.insert("tokens".into(), Value::Null);
     }
     Value::Object(md)
 }
@@ -7356,11 +7571,11 @@ pub(crate) fn model_observed(run: &Value, r: &Report) -> Value {
         .pointer("/metadata/model")
         .and_then(Value::as_str)
         .unwrap_or("nothing");
-    let observed = r.meter.as_ref().and_then(|m| m.models.recorded());
-    let why = match &r.meter {
-        None => "the run was not metered: no transcript was read",
-        Some(_) => "its transcript names no model on a billed turn of this run",
-    };
+    let observed = r.meter.metered().and_then(|m| m.models.recorded());
+    let why = r
+        .meter
+        .reason()
+        .unwrap_or("its transcript names no model on a billed turn of this run");
     json!({
         "declared": declared,
         "observed": observed,
@@ -7381,6 +7596,8 @@ pub(crate) fn reported_writes(r: &Report) -> Value {
     }
     if let Some(t) = r.counted() {
         md.insert("tokens".into(), json!(t.total().to_string()));
+    } else if matches!(r.meter, ReportMeter::Refused(_)) {
+        md.insert("tokens".into(), Value::Null);
     }
     Value::Object(md)
 }
@@ -7847,14 +8064,9 @@ pub(crate) async fn transcript_source_at(
             .map_err(|e| format!("the agents registry could not be read ({e:#})"))?;
         let id = resolve_agent(&agents, &agent)
             .ok_or_else(|| format!("no agents registry row names {agent}"))?;
-        let harnesses =
-            crate::harness::read_for_the_verb(crate::brief::repo_root().ok().as_deref())
-                .map_err(|e| format!("{e:#}"))?;
+        let harnesses = crate::harness::compiled()?;
         let harness = harnesses.iter().find(|h| h.actor == id).ok_or_else(|| {
-            format!(
-                "no file under {} signs as {id}, so nothing says where its transcripts land",
-                crate::harness::DIR
-            )
+            format!("no compiled harness signs as {id}, so nothing says where its transcripts land")
         })?;
         crate::transcript_usage::Layout::of(harness, env).ok_or_else(|| {
             format!(
@@ -7960,7 +8172,7 @@ pub(crate) fn run_record(
     let declared = text("model");
     let model = r
         .meter
-        .as_ref()
+        .metered()
         .and_then(|m| m.models.recorded())
         .or_else(|| declared.clone());
     let mut body = json!({
@@ -7988,7 +8200,7 @@ pub(crate) fn run_record(
             // `model` column above, which falls back to the declaration
             // for an unmetered run so the card can still price a typed
             // count; this key does not fall back).
-            "observed_model": r.meter.as_ref().and_then(|m| m.models.recorded()),
+            "observed_model": r.meter.metered().and_then(|m| m.models.recorded()),
             "reported_spend_usd": r.spend_usd,
             // No `tokens_reported` flag: the column says it now. The
             // flag existed because a zero could not, and keeping both
@@ -8010,7 +8222,7 @@ pub(crate) fn run_record(
     // The call count the record has carried since its first day and no
     // report ever filled (backlog 2f23f4c6): a metered run's transcript
     // counts them. An unmetered run leaves the key out, as before.
-    if let (Some(m), Some(dst)) = (&r.meter, body.as_object_mut()) {
+    if let (Some(m), Some(dst)) = (r.meter.metered(), body.as_object_mut()) {
         dst.insert(
             "tool_calls".into(),
             json!(u32::try_from(m.profile.tool_calls).unwrap_or(u32::MAX)),
@@ -8023,7 +8235,7 @@ pub(crate) fn run_record(
     // at the card's 5-minute rate, so its count says the price is a
     // floor.
     if let (Some(m), Some(detail)) = (
-        &r.meter,
+        r.meter.metered(),
         body.get_mut("detail").and_then(Value::as_object_mut),
     ) {
         detail.insert(
@@ -8052,6 +8264,14 @@ pub(crate) fn run_record(
                 "zero_reason": m.slice.zero_reason,
             }),
         );
+    }
+    if let Some(why) = r.meter.reason() {
+        body["detail"]["unmetered_reason"] = json!(why);
+    }
+    if matches!(r.meter, ReportMeter::Refused(_))
+        && let Some(typed) = r.tokens
+    {
+        body["detail"]["typed_tokens"] = json!(typed.total());
     }
     Ok(body)
 }
@@ -8379,10 +8599,17 @@ pub(crate) fn analyst_delivery(run: &Value, dispatched: &Value) -> Option<(Strin
         .find(|s| s.get("spec_slug").and_then(Value::as_str) == Some(BUILDING_SLUG))
         .filter(|s| s.get("status").and_then(Value::as_str) == Some("active"))?;
     let slug = md.get("step").and_then(Value::as_str)?;
-    let done = crate::envelope::steps(dispatched)
+    let step_id = md.pointer("/claim_receipt/id").and_then(Value::as_str);
+    let mut named = crate::envelope::steps(dispatched)
         .into_iter()
-        .find(|s| s.get("spec_slug").and_then(Value::as_str) == Some(slug))
-        .filter(|s| s.get("status").and_then(Value::as_str) == Some("completed"))?;
+        .filter(|step| step.get("spec_slug").and_then(Value::as_str) == Some(slug));
+    let done = match step_id {
+        Some(id) => named.find(|step| step.get("id").and_then(Value::as_str) == Some(id)),
+        // Legacy runs name only the slug. A unique match still identifies
+        // the step, but two station frames cannot be distinguished.
+        None => named.next().filter(|_| named.next().is_none()),
+    }
+    .filter(|step| step.get("status").and_then(Value::as_str) == Some("completed"))?;
     let patch = json!({
         "result": "delivered",
         "delivered": {
@@ -9000,7 +9227,7 @@ pub(crate) async fn report_with_receipt_at(
     // Telemetry, so it is written before the terminal check — a
     // profile needs no outcome — and never fatal: losing it costs the
     // measurement, and the line says so rather than going quiet.
-    if let Some(m) = &report.meter {
+    if let Some(m) = report.meter.metered() {
         let body = serde_json::to_value(&m.profile).context("the work profile serializes")?;
         match api_at(
             Method::PUT,
@@ -9095,6 +9322,132 @@ pub(crate) fn profile_line(short: &str, p: &boss_jobs::agent_runs::WorkProfile) 
     )
 }
 
+/// The other ids `text` marks that name no run (backlog 9061a253).
+///
+/// A marker in a tool result can be real, because a batch reads each
+/// prompt as it starts it, so where it stands does not tell. The record
+/// does: an id is no run when it is not a uuid, when the jobs API answers
+/// 404 for it, or when its packet is of another kind. An id whose read
+/// failed keeps bounding the slice, as every marker did before.
+async fn marks_of_no_run_at(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    actor: &str,
+    run_id: &str,
+    text: &str,
+) -> Vec<String> {
+    let mut none = Vec::new();
+    for mark in crate::transcript_usage::markers(text) {
+        if mark.run == run_id {
+            continue;
+        }
+        let no_run = match uuid::Uuid::parse_str(&mark.run) {
+            Err(_) => true,
+            Ok(_) => {
+                let answer = crate::sor_client::api_response_at_signed_with(
+                    http,
+                    base,
+                    reqwest::Method::GET,
+                    &format!("/api/jobs/{}", mark.run),
+                    None,
+                    crate::identity::Signature::As(actor.to_string()),
+                    &[],
+                )
+                .await;
+                match answer {
+                    Ok((status, _)) if status == reqwest::StatusCode::NOT_FOUND => true,
+                    Ok((status, body)) if status.is_success() => {
+                        serde_json::from_slice::<Value>(&body).is_ok_and(|job| {
+                            job.get("kind")
+                                .and_then(Value::as_str)
+                                .is_some_and(|kind| kind != "agent-run")
+                        })
+                    }
+                    _ => false,
+                }
+            }
+        };
+        if no_run {
+            eprintln!(
+                "boss dispatch: the transcript marks {}, which is no run, so its marker bounds \
+                 nothing",
+                mark.run
+            );
+            none.push(mark.run);
+        }
+    }
+    none
+}
+
+async fn report_meter_at(
+    http: &crate::machine_http::MachineClient,
+    base: &str,
+    actor: &str,
+    run_id: &str,
+    transcript: Option<&std::path::Path>,
+    env: &(dyn Fn(&str) -> Option<std::ffi::OsString> + Sync),
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<ReportMeter> {
+    // The week only prunes the search. The run id picks the transcript.
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let since = std::time::SystemTime::now()
+        .checked_sub(week)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let (recorded, layout) = transcript_source_at(http, base, actor, run_id, env).await;
+    let located = crate::transcript_usage::locate(
+        transcript,
+        recorded.as_deref(),
+        layout.as_ref().map_err(String::as_str),
+        run_id,
+        since,
+    );
+    let reading = located.and_then(|path| {
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("could not read transcript {}: {e}", path.display()))
+            .map(|text| (path, text))
+    });
+    let (path, text) = match reading {
+        Err(why) if transcript.is_some() => bail!("{why}"),
+        Err(why) => return Ok(ReportMeter::Unavailable(Some(record_metering_miss(why)))),
+        Ok(read) => read,
+    };
+    // A batch transcript needs run bounds before any attribution. An
+    // explicit file still requires readable bounds, as it did before.
+    let slice = match transcript_slice_at(http, base, actor, run_id, &path, now).await {
+        Ok(mut slice) => {
+            slice.not_runs = marks_of_no_run_at(http, base, actor, run_id, &text).await;
+            slice
+        }
+        Err(e) => {
+            let why = format!(
+                "the part of {} that is this run's could not be bounded ({e:#}), and counting \
+                 the whole file would record another run's turns as this one's",
+                path.display()
+            );
+            if transcript.is_some() {
+                bail!("{why}");
+            }
+            return Ok(ReportMeter::Refused(record_metering_miss(why)));
+        }
+    };
+    match crate::transcript_usage::meter_text(&path, &text, run_id, &slice) {
+        Ok(meter) => Ok(ReportMeter::Measured(Box::new(meter))),
+        Err(why) => Ok(ReportMeter::Refused(record_metering_miss(why))),
+    }
+}
+
+// A discovery error may list paths and a transcript error may quote a
+// turn ID. Bound the persistent copy and keep the full diagnostic here.
+fn record_metering_miss(mut why: String) -> String {
+    const MAX_BYTES: usize = 1024;
+    eprintln!("boss dispatch: not metered — {why}");
+    if why.len() > MAX_BYTES {
+        why.truncate(why.floor_char_boundary(MAX_BYTES - '…'.len_utf8()));
+        why.push('…');
+    }
+    why
+}
+
 /// `boss dispatch --report <run> …` — the handback, by whichever hand
 /// read it. `now` is the finish instant the record carries, read once
 /// at the CLI boundary like every verb's.
@@ -9138,97 +9491,57 @@ pub async fn report(
     let base = crate::sor_client::resolve_jobs_base(None)?;
     let actor = crate::identity::sign(&reqwest::Method::POST, "/api/jobs")?;
     let http = crate::sor_client::machine_client()?;
-    // METER THE RUN (backlog e6b2066f): its transcript's four counts
-    // are what it consumed, and they supersede a typed count. Read here,
-    // at the CLI boundary, because it is filesystem I/O. The week only
-    // prunes the scan — the run-id phrase is what picks the transcript —
-    // and a report arrives within hours of its run.
     let run_id = crate::job::fetch_and_resolve(&http, &run_ref).await?;
-    let week = std::time::Duration::from_secs(7 * 24 * 3600);
-    let since = std::time::SystemTime::now()
-        .checked_sub(week)
-        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    // WHERE TO LOOK (backlog 2f7b8c00): the run's own agent names its
-    // harness, and the harness's file names its transcript layout; a
-    // launched run's receipt names the file outright. Every miss is a
-    // sentence, and the report goes on unmetered saying it.
-    let (recorded, layout) = transcript_source_at(&http, &base, &actor, &run_id, &|name| {
-        std::env::var_os(name)
-    })
-    .await;
-    // WHICH TURNS (backlog 4f74727b): only the run's own slice of the
-    // file, bounded by its start and the reports already metered from
-    // the same file — one agent can run a batch of runs into one
-    // transcript, and each report used to count it from line 1.
-    let located = crate::transcript_usage::locate(
-        transcript.as_deref(),
-        recorded.as_deref(),
-        layout.as_ref().map_err(String::as_str),
+    let meter = report_meter_at(
+        &http,
+        &base,
+        &actor,
         &run_id,
-        since,
-    );
-    let metered = match located {
-        Err(why) => Err(why),
-        Ok(path) => match transcript_slice_at(&http, &base, &actor, &run_id, &path, now).await {
-            Err(e) => Err(format!(
-                "the part of {} that is this run's could not be bounded ({e:#}), and counting \
-                 the whole file would record another run's turns as this one's",
-                path.display()
-            )),
-            Ok(slice) => crate::transcript_usage::meter(&path, &run_id, &slice),
-        },
-    };
-    let meter = match metered {
-        Ok(m) => {
-            let u = m.usage;
-            eprintln!(
-                "boss dispatch: metered run {} from {} (lines {} to {}, after {} by {}, until \
+        transcript.as_deref(),
+        &|name| std::env::var_os(name),
+        now,
+    )
+    .await?;
+    if let Some(m) = meter.metered() {
+        let u = m.usage;
+        eprintln!(
+            "boss dispatch: metered run {} from {} (lines {} to {}, after {} by {}, until \
                  {} by {}{}): model {}, {} turns, {} in / {} cache write / {} cache read / {} out \
                  = {} processed (final context {}{})",
-                &run_id[..8.min(run_id.len())],
-                m.path.display(),
-                m.slice
-                    .first_line
-                    .map_or("-".to_string(), |n| n.to_string()),
-                m.slice.last_line.map_or("-".to_string(), |n| n.to_string()),
-                m.slice
-                    .after
-                    .map_or("the file's start".to_string(), |t| t.to_rfc3339()),
-                m.slice.after_by.as_deref().unwrap_or("nothing"),
-                m.slice
-                    .until
-                    .map_or("the file's end".to_string(), |t| t.to_rfc3339()),
-                m.slice.until_by.as_deref().unwrap_or("nothing"),
-                m.slice
-                    .zero_reason
-                    .as_deref()
-                    .map_or(String::new(), |why| format!("; ZERO — {why}")),
-                m.models
-                    .recorded()
-                    .unwrap_or_else(|| "unnamed by the transcript".to_string()),
-                u.turns,
-                u.input,
-                u.cache_write,
-                u.cache_read,
-                u.output,
-                u.total(),
-                u.final_context,
-                match tokens {
-                    Some(t) => format!("; the typed --tokens {} is kept beside it", t.total()),
-                    None => String::new(),
-                },
-            );
-            Some(m)
-        }
-        // A named transcript that cannot be read is the caller's error;
-        // a search that found none is a fact about this box, and the
-        // report goes on with what it was given.
-        Err(why) if transcript.is_some() => bail!("{why}"),
-        Err(why) => {
-            eprintln!("boss dispatch: not metered — {why}");
-            None
-        }
-    };
+            &run_id[..8.min(run_id.len())],
+            m.path.display(),
+            m.slice
+                .first_line
+                .map_or("-".to_string(), |n| n.to_string()),
+            m.slice.last_line.map_or("-".to_string(), |n| n.to_string()),
+            m.slice
+                .after
+                .map_or("the file's start".to_string(), |t| t.to_rfc3339()),
+            m.slice.after_by.as_deref().unwrap_or("nothing"),
+            m.slice
+                .until
+                .map_or("the file's end".to_string(), |t| t.to_rfc3339()),
+            m.slice.until_by.as_deref().unwrap_or("nothing"),
+            m.slice
+                .zero_reason
+                .as_deref()
+                .map_or(String::new(), |why| format!("; ZERO — {why}")),
+            m.models
+                .recorded()
+                .unwrap_or_else(|| "unnamed by the transcript".to_string()),
+            u.turns,
+            u.input,
+            u.cache_write,
+            u.cache_read,
+            u.output,
+            u.total(),
+            u.final_context,
+            match tokens {
+                Some(t) => format!("; the typed --tokens {} is kept beside it", t.total()),
+                None => String::new(),
+            },
+        );
+    }
     // Where this box keeps worktree targets, and which worktree has
     // which branch — read here, at the boundary, like the transcript.
     let scratch = tokio::task::spawn_blocking(crate::scratch_target::Scratch::from_env)
@@ -9777,11 +10090,35 @@ mod tests {
                         "the bound judgement keeps H1; continuation observes H2"
                     );
                 }
-                ("stale" | "release", RepairRead::NotOwed(_)) => {}
+                ("stale", RepairRead::RepairIn(_)) => {}
+                ("release", RepairRead::NotOwed(_)) => {}
                 ("dark" | "held-dark" | "moved" | "malformed", RepairRead::Unread(_)) => {}
                 (scenario, other) => panic!("{scenario}: {other:?}"),
             }
         }
+    }
+
+    /// ONLY A MOVED HEAD IS A REPAIR (item 3221560c). A car can owe no
+    /// repair at the very head its review read, one with no readable
+    /// branch for instance, and a head that is no commit id shows nothing.
+    #[test]
+    fn a_repair_is_in_only_at_a_head_the_review_did_not_read() {
+        let (h1, h2) = ("1".repeat(40), "2".repeat(40));
+        let read = |reviewed: &str, head: &str| {
+            RepairRead::NotOwed("why".into()).repaired_since(reviewed, head)
+        };
+        assert!(matches!(read(&h1, &h2), RepairRead::RepairIn(why) if why == "why"));
+        for (reviewed, head) in [(h1.as_str(), h1.as_str()), ("", &h2), (&h1, "2222222")] {
+            assert!(
+                matches!(read(reviewed, head), RepairRead::NotOwed(_)),
+                "{reviewed:?} then {head:?}"
+            );
+        }
+        // A failed read stays a failed read whatever the heads are.
+        assert!(matches!(
+            RepairRead::Unread("dark".into()).repaired_since(&h1, &h2),
+            RepairRead::Unread(_)
+        ));
     }
 
     /// A CAR WHOSE REVIEW ASKED FOR CHANGES IS OWED A REPAIR, NOT A
@@ -9837,6 +10174,7 @@ mod tests {
                 head: h1.clone(),
                 continuation_head: None,
                 review: REVIEWER.into(),
+                reviewers: Vec::new(),
                 gate_run: String::new(),
                 findings: "B1: the ref lock races the fetch".into(),
                 findings_items: Vec::new(),
@@ -10111,6 +10449,7 @@ mod tests {
             "22524c6e-c769-4d16-bc6f-6d0898446b72",
             Some((refreshed.clone(), RepairRead::NotOwed(why))),
             false,
+            |reference| bail!("unexpected forge read of {reference}"),
         )
         .expect_err("refused unforced")
         .to_string();
@@ -10631,6 +10970,54 @@ mod tests {
         );
     }
 
+    /// A second station's duty of the same name is the one dispatched,
+    /// and an analyst's run at it is not ended by the first station's
+    /// completed one (backlog c20365e4).
+    #[test]
+    fn same_name_dispatch_selects_only_one_open_step() {
+        let car = |second: &str| {
+            json!({ "id": "39d0b528-ff69-4cb8-ba82-408b641da66c", "steps": [
+                { "id": "d-one", "spec_slug": "belongs-here", "status": "completed" },
+                { "id": "d-two", "spec_slug": "belongs-here", "status": second },
+            ] })
+        };
+        let ready = car("ready");
+        assert_eq!(
+            choose_step(&ready, Some("belongs-here")).unwrap()["id"],
+            "d-two"
+        );
+        let mut ambiguous = car("ready");
+        ambiguous["steps"][0]["status"] = json!("active");
+        let err = choose_step(&ambiguous, Some("belongs-here")).unwrap_err();
+        assert!(err.contains("d-one") && err.contains("d-two"), "{err}");
+        let done = car("completed");
+        assert!(
+            choose_step(&done, Some("belongs-here"))
+                .unwrap_err()
+                .contains("completed")
+        );
+    }
+
+    #[test]
+    fn same_name_analyst_delivery_uses_the_claimed_step_id() {
+        let mut packet = json!({ "id": "packet", "steps": [
+            { "id": "d-one", "spec_slug": "belongs-here", "status": "completed" },
+            { "id": "d-two", "spec_slug": "belongs-here", "status": "active" },
+        ] });
+        let mut run = json!({ "id": "run-1",
+            "metadata": { "profile": "analyst", "step": "belongs-here", "claim_receipt": {"id": "d-two"} },
+            "steps": [{ "id": "r-building", "spec_slug": BUILDING_SLUG, "status": "active" }] });
+        assert!(analyst_delivery(&run, &packet).is_none());
+        packet["steps"][1]["status"] = json!("completed");
+        let (_, patch, _) = analyst_delivery(&run, &packet).expect("claimed step completed");
+        assert_eq!(patch["delivered"]["step"], "d-two");
+        run["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("claim_receipt");
+        assert!(analyst_delivery(&run, &packet).is_none());
+    }
+
     #[test]
     fn the_step_is_the_named_one_or_the_only_open_one() {
         let job = json!({
@@ -10962,7 +11349,7 @@ mod tests {
         let split = Report {
             summary: "done".into(),
             spend_usd: Some(4.2),
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Split {
                 input: 10,
                 output: 5,
@@ -10997,7 +11384,7 @@ mod tests {
         let total = Report {
             summary: "done".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(761_000)),
         };
         let rec = run_record(&run, "agent-claude", &total, at, Some("success")).unwrap();
@@ -11017,7 +11404,7 @@ mod tests {
         let metered = Report {
             summary: "done".into(),
             spend_usd: None,
-            meter: Some(crate::transcript_usage::Metered {
+            meter: ReportMeter::Measured(Box::new(crate::transcript_usage::Metered {
                 path: "/work/home/.claude/projects/p/s/subagents/agent-a1.jsonl".into(),
                 usage: crate::transcript_usage::Usage {
                     input: 40,
@@ -11045,7 +11432,7 @@ mod tests {
                     last_line: Some(185),
                     zero_reason: None,
                 },
-            }),
+            })),
             tokens: Some(Tokens::Total(153_746)),
         };
         let rec = run_record(&run, "agent-claude", &metered, at, Some("success")).unwrap();
@@ -11094,7 +11481,7 @@ mod tests {
         // A transcript that names no model leaves the block's word as
         // the only one there is.
         let mut silent = metered.clone();
-        if let Some(m) = silent.meter.as_mut() {
+        if let ReportMeter::Measured(m) = &mut silent.meter {
             m.models = crate::transcript_usage::RunModels::default();
         }
         let rec = run_record(&run, "agent-claude", &silent, at, Some("success")).unwrap();
@@ -11174,7 +11561,7 @@ mod tests {
         let silent = Report {
             summary: "done".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: None,
         };
         let rec = run_record(&gated, "agent-claude", &silent, at, Some("success")).unwrap();
@@ -11246,7 +11633,7 @@ mod tests {
         let r = Report {
             summary: "done".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(761_000)),
         };
         let rec = run_record(
@@ -11874,7 +12261,7 @@ mod tests {
         let r = Report {
             summary: "packet x, branch y, sha z".into(),
             spend_usd: Some(3.5),
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(1000)),
         };
         let patch = report_patch(&r);
@@ -11896,7 +12283,7 @@ mod tests {
         let bare = Report {
             summary: "s".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: None,
         };
         assert!(report_patch(&bare).get("spend_usd").is_none());
@@ -11925,7 +12312,7 @@ mod tests {
         let r = Report {
             summary: "handback".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Split {
                 input: 300_000,
                 output: 17_000,
@@ -11968,7 +12355,7 @@ mod tests {
         let r = Report {
             summary: "handback".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Split {
                 input: 740_000,
                 output: 21_000,
@@ -12004,7 +12391,7 @@ mod tests {
         let r = Report {
             summary: "handback".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(210_000)),
         };
         let line = record_line("54f43757", "agent-claude", Some(&out), &r)
@@ -12029,7 +12416,7 @@ mod tests {
         let r = Report {
             summary: "s".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Split {
                 input: 740_000,
                 output: 21_000,
@@ -12046,7 +12433,7 @@ mod tests {
         let r = Report {
             summary: "s".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(210_000)),
         };
         let line = record_line("54f43757", "agent-claude", Some(&blended), &r).expect("recorded");
@@ -12071,7 +12458,7 @@ mod tests {
         let r = Report {
             summary: "s".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: None,
         };
         let line = record_line("54f43757", "agent-claude", Some(&unpriced), &r).expect("recorded");
@@ -12098,7 +12485,7 @@ mod tests {
         let r = Report {
             summary: "s".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: None,
         };
         let line = record_line("54f43757", "agent-claude", Some(&out), &r).expect("recorded");
@@ -12142,7 +12529,34 @@ pub(crate) mod wire_tests {
     /// door reads the caller's own rows, `held=own`, and requires its
     /// echo (backlog fa402f71).
     fn no_urgent_work() -> Answer {
-        ("200 OK", json!({"for": {"ids": ["agent-claude", "claude@algedonic.dev"], "roles": [], "held": "own"}, "data": [], "total": 0, "truncated": false}).to_string())
+        no_urgent_work_for(&["agent-claude", "claude@algedonic.dev"])
+    }
+
+    /// [`no_urgent_work`], read for the caller the ids name.
+    fn no_urgent_work_for(ids: &[&str]) -> Answer {
+        ("200 OK", json!({"for": {"ids": ids, "roles": [], "held": "own"}, "data": [], "total": 0, "truncated": false}).to_string())
+    }
+
+    /// Whether a dispatch asked for the urgent work nobody is named on.
+    fn asked_the_stations(log: &Log) -> bool {
+        log.calls.lock().unwrap().iter().any(|(method, path, _)| {
+            method == "GET" && path == boss_jobs::urgent_first::STATION_CANDIDATES_PATH
+        })
+    }
+
+    /// The jobs API as `emp-someone` meets it on a step it holds: its own
+    /// queue read for it, and the claim door's 409 naming it.
+    fn held_by_the_caller(method: &str, path: &str) -> Option<Answer> {
+        match (method, path) {
+            ("GET", "/api/jobs/assignments") => Some(no_urgent_work_for(&["emp-someone"])),
+            ("POST", p) if p.ends_with("/steps/s-build/claim") => Some((
+                "409 Conflict",
+                json!({ "error": "step already claimed or not claimable",
+                        "holder": "emp-someone", "status": "active" })
+                .to_string(),
+            )),
+            _ => None,
+        }
     }
 
     #[derive(Clone)]
@@ -12334,6 +12748,23 @@ pub(crate) mod wire_tests {
                             .push((path.clone(), judged.clone()));
                     }
                     let (status, resp) = route(&method, &path, &target, &body, judged.as_ref());
+                    let (status, resp) = if method == "GET"
+                        && path == boss_jobs::urgent_first::STATION_CANDIDATES_PATH
+                        && status == "404 Not Found"
+                    {
+                        let actor = text
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("x-boss-user"))
+                            .and_then(|(_, value)| serde_json::from_str::<Value>(value.trim()).ok())
+                            .unwrap_or_default();
+                        (
+                            "200 OK",
+                            json!({"actor": actor["id"], "data": []}).to_string(),
+                        )
+                    } else {
+                        (status, resp)
+                    };
                     let out = format!(
                         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{resp}",
@@ -12917,6 +13348,19 @@ pub(crate) mod wire_tests {
         }
     }
 
+    /// What a stub answers a read it has no arm for. A packet nobody filed
+    /// is answered in the packet door's own words, as the server answers
+    /// it, because a pull reads its planned run as absent on nothing less.
+    fn unstubbed(method: &str, target: &str) -> (&'static str, String) {
+        let packet = target
+            .strip_prefix("/api/jobs/")
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if method == "GET" && packet {
+            return ("404 Not Found", "job not found".into());
+        }
+        ("404 Not Found", format!("unstubbed {method} {target}"))
+    }
+
     /// THE HALF-OPEN WINDOW's jobs API (backlog f8bed383). A
     /// [`keeping_stub`] that keeps the PACKET too — its claim (holder:
     /// the `claimed_for` nominee, else the dispatching login's registered
@@ -13079,7 +13523,7 @@ pub(crate) mod wire_tests {
                     }
                     ("204 No Content", String::new())
                 }
-                _ => ("404 Not Found", format!("unstubbed {method} {target}")),
+                _ => unstubbed(method, target),
             }
         })
         .await;
@@ -13614,6 +14058,9 @@ pub(crate) mod wire_tests {
             "why": boss_jobs::flow_resources::CAPACITY_EXHAUSTED, "observed": []});
         let refused = check_dispatch_room(path, Ok(Some(exhausted))).expect_err("no room");
         assert_eq!(room_to_read(&refused).as_deref(), Some(path));
+        // A caller that is not told of the wait writes a retry loop of its
+        // own (item 2619056a).
+        assert!(refused.to_string().contains("with `--wait`"), "{refused}");
         assert!(check_dispatch_room(path, Ok(Some(json!({"room": true, "observed": []})))).is_ok());
         assert_eq!(
             room_reading(Ok(Some(
@@ -14899,6 +15346,200 @@ pub(crate) mod wire_tests {
         );
     }
 
+    /// What the server shows of a request left pending at engineering.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum LeftPending {
+        /// Its claim was handed back and its planned run never filed.
+        HandedBack,
+        /// Its planned run is open.
+        RunOpen,
+        /// The receipt door holds no original for it.
+        NoReceipt,
+    }
+
+    /// A jobs API holding `left` for one request pending at engineering,
+    /// and that request, in the journal of the actor these tests pull as.
+    async fn left_pending_at_engineering(
+        left: LeftPending,
+    ) -> (String, Log, crate::station_pull::Pending) {
+        let stale = Arc::new(Mutex::new(None::<crate::station_pull::Pending>));
+        let read = stale.clone();
+        let (base, log) = serve(move |method, path, _, body| {
+            let pending = read.lock().unwrap().clone();
+            if let Some(pending) = pending.filter(|_| method == "GET") {
+                if path == format!("/api/stations/claims/{}", pending.request_id) {
+                    if left == LeftPending::NoReceipt {
+                        return ("404 Not Found", json!({
+                            "request_id": pending.request_id, "receipt": null,
+                        }).to_string());
+                    }
+                    return ("200 OK", serde_json::to_string_pretty(&json!({
+                        "version":1,"actor":"claude@algedonic.dev","request_id":pending.request_id,
+                        "station":{"name":"engineering","id":"engineering-row"},
+                        "claim_station":{"name":"build","id":"build-row"},
+                        "selected":{"job_id":PACKET,"step_id":"s-build"},
+                        "claimed_step":{"id":"s-build","job_id":PACKET,"spec_slug":"build","status":"active","assignee_id":"claude@algedonic.dev"},
+                    })).unwrap());
+                }
+                if path == format!("/api/jobs/{}", pending.run_id) {
+                    if left == LeftPending::RunOpen {
+                        return ("200 OK", json!({
+                            "id": pending.run_id, "kind": "agent-run", "status": "open",
+                            "metadata": {}, "steps": [],
+                        }).to_string());
+                    }
+                    return ("404 Not Found", "job not found".into());
+                }
+            }
+            if method == "GET" && path == format!("/api/jobs/{PACKET}") {
+                return ("200 OK", packet_without_projection().to_string());
+            }
+            native_empty_pull_routes(method, path, body)
+                .unwrap_or_else(|| ("404 Not Found", format!("unstubbed {method} {path}")))
+        })
+        .await;
+        let pending = crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
+            .unwrap()
+            .request("engineering")
+            .unwrap();
+        *stale.lock().unwrap() = Some(pending.clone());
+        (base, log, pending)
+    }
+
+    /// The claim-next sends so far, as (path, request id).
+    fn claims_sent(log: &Log) -> Vec<(String, String)> {
+        log.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.ends_with("/claim-next"))
+            .map(|(_, p, body)| {
+                let id = body["request_id"].as_str().unwrap_or_default();
+                (p.clone(), id.to_string())
+            })
+            .collect()
+    }
+
+    /// The request still pending at engineering, if one is.
+    fn still_pending(base: &str) -> Option<uuid::Uuid> {
+        let mut journal = crate::station_pull::Journal::open(base, "claude@algedonic.dev").unwrap();
+        journal
+            .pending_station()
+            .is_some()
+            .then(|| journal.request("engineering").unwrap().request_id)
+    }
+
+    /// A PULL NEVER RECONCILES ANOTHER STATION'S PENDING PULL (backlog
+    /// b1b5c0aa; review dd77d980 F1 of car 2d14cf3a). Design 73e6ed27
+    /// keeps the cross-station guard in force while a pull is pending and
+    /// permits only an explicit operation on it, with no path to
+    /// claim-next. So even a pull whose request the server shows settled
+    /// blocks the station named here: nothing is read about it, nothing is
+    /// claimed, the entry stays, and the refusal names the operation.
+    #[tokio::test]
+    async fn a_pull_never_reconciles_a_pull_pending_at_another_station() {
+        for left in [
+            LeftPending::HandedBack,
+            LeftPending::RunOpen,
+            LeftPending::NoReceipt,
+        ] {
+            let (base, log, pending) = left_pending_at_engineering(left).await;
+            for request in [None, Some(uuid::Uuid::new_v4()), Some(pending.request_id)] {
+                let answer = native_pull_as(&base, Some("company"), request).await;
+                let said = format!("{:#}", answer.unwrap_err());
+                assert!(
+                    said.contains("pending native pull at engineering must be reconciled")
+                        && said.contains("boss station pending --reconcile"),
+                    "{left:?} {request:?}: {said}"
+                );
+            }
+            assert_eq!(claims_sent(&log), [], "{left:?}: nothing is claimed");
+            let read: Vec<_> = log
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, path, _)| path.clone())
+                .filter(|path| {
+                    path.starts_with("/api/stations/claims/") || path.starts_with("/api/jobs/")
+                })
+                .collect();
+            assert!(read.is_empty(), "{left:?}: the pull judged it: {read:?}");
+            assert_eq!(
+                still_pending(&base),
+                Some(pending.request_id),
+                "{left:?}: the entry stays"
+            );
+        }
+    }
+
+    /// THE SAME RULE UNDER THE LOCK (review d652c509 A1). The pull looks
+    /// at the pending station, lets the lock go, and takes it again to
+    /// pull; an entry of another station written between the two reached
+    /// this function, and a caller's `--request` retired it once settled.
+    #[tokio::test]
+    async fn an_entry_that_appears_after_the_look_is_not_retired_by_another_stations_pull() {
+        let (base, log, pending) = left_pending_at_engineering(LeftPending::HandedBack).await;
+        let answer = native_pull_from(
+            &crate::sor_client::machine_client().unwrap(),
+            &base,
+            &repo(),
+            "company",
+            Some(uuid::Uuid::new_v4()),
+            &Overrides::default(),
+            "claude@algedonic.dev",
+            None,
+            "emp-david",
+            "boss-dev-0",
+            &mut std::collections::BTreeSet::new(),
+        )
+        .await;
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(claims_sent(&log), [], "nothing is claimed");
+        assert_eq!(still_pending(&base), Some(pending.request_id));
+    }
+
+    /// RECONCILE, THEN PULL: TWO ACTS (review dd77d980 F1 of car
+    /// 2d14cf3a). The operation the refusal names retires the settled
+    /// entry and sends no claim-next; the station that was blocked is then
+    /// asked by its own command, once, and never under the settled id.
+    /// An entry the server does not show settled stays, and still blocks.
+    #[tokio::test]
+    async fn a_reconciled_pull_lets_another_station_be_pulled_by_its_own_command() {
+        let actor = "claude@algedonic.dev";
+        let http = crate::sor_client::machine_client().unwrap();
+        let root = crate::station_pull::journal_root().unwrap();
+        for wanted in [None, Some(uuid::Uuid::new_v4())] {
+            let (base, log, pending) = left_pending_at_engineering(LeftPending::HandedBack).await;
+            crate::station_pull::reconcile_at(&http, &base, actor, &root)
+                .await
+                .unwrap();
+            assert_eq!(claims_sent(&log), [], "reconciling claims nothing");
+            assert_eq!(still_pending(&base), None, "the settled entry is retired");
+            let answer = native_pull_as(&base, Some("company"), wanted).await;
+            assert!(matches!(answer, Ok(None)), "{wanted:?}: {answer:?}");
+            let sent = claims_sent(&log);
+            let [(path, id)] = sent.as_slice() else {
+                panic!("one claim-next, at the station named: {sent:?}");
+            };
+            assert_eq!(path, "/api/stations/company/claim-next");
+            assert_ne!(id, &pending.request_id.to_string(), "never replayed");
+            assert!(wanted.is_none_or(|wanted| id == &wanted.to_string()));
+        }
+        for (left, why) in [
+            (LeftPending::RunOpen, "unavailable or contradictory"),
+            (LeftPending::NoReceipt, "holds no receipt"),
+        ] {
+            let (base, log, pending) = left_pending_at_engineering(left).await;
+            let kept = crate::station_pull::reconcile_at(&http, &base, actor, &root).await;
+            let said = format!("{:#}", kept.unwrap_err());
+            assert!(said.contains(why), "{left:?}: {said}");
+            assert_eq!(still_pending(&base), Some(pending.request_id), "{left:?}");
+            assert!(native_pull_as(&base, Some("company"), None).await.is_err());
+            assert_eq!(claims_sent(&log), [], "{left:?}: nothing is claimed");
+        }
+    }
+
     /// A caller's request is ONE pull. When the station's head is a
     /// packet a car already carries, the door refuses it and the claim is
     /// handed back; a pull that minted its own id asks again under a fresh
@@ -14978,6 +15619,94 @@ pub(crate) mod wire_tests {
                 .iter()
                 .any(|(_, p, _)| p == "/api/stations/company/claim-next")
         );
+    }
+
+    /// A jobs API whose engineering station loses its head to another seat on
+    /// the first `losses` claims and is empty after them. Its receipt door
+    /// holds nothing for any request.
+    async fn losing_the_head(losses: usize) -> (String, Log) {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        serve(move |method, path, _, body| {
+            if method == "POST" && path == "/api/stations/engineering/claim-next" {
+                if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < losses {
+                    let moved = boss_jobs::station_claim::HEAD_MOVED.into();
+                    let refused = boss_jobs::port::JobsError::SelectionConflict(moved);
+                    return ("409 Conflict", refused.to_string());
+                }
+                return ("204 No Content", String::new());
+            }
+            nothing_recorded(method, path, body)
+        })
+        .await
+    }
+
+    /// The empty pull's routes, with a receipt door that holds nothing.
+    fn nothing_recorded(method: &str, path: &str, body: &Value) -> (&'static str, String) {
+        if let Some(request) = path.strip_prefix("/api/stations/claims/") {
+            let none = json!({"request_id": request, "receipt": null});
+            return ("404 Not Found", none.to_string());
+        }
+        native_empty_pull_routes(method, path, body)
+            .unwrap_or(("404 Not Found", format!("{method} {path}")))
+    }
+
+    /// LOSING THE HEAD ENDS NO PULL (backlog 7e95b4df): the station is asked
+    /// once more, under a new request, and its answer then is the pull's.
+    #[tokio::test]
+    async fn a_pull_that_lost_the_head_asks_the_station_once_more() {
+        let (base, log) = losing_the_head(1).await;
+        let answer = native_empty_pull_at(&base, Some("engineering")).await;
+        assert!(matches!(answer, Ok(None)), "the second answer: {answer:?}");
+        let sent = claims_sent(&log);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_ne!(sent[0].1, sent[1].1, "a new request");
+    }
+
+    /// A CALLER'S OWN REQUEST KEEPS ITS ID: it holds no receipt, so asking
+    /// again under it is a new selection and not a replay.
+    #[tokio::test]
+    async fn a_callers_request_that_lost_the_head_is_asked_again_under_its_id() {
+        let (base, log) = losing_the_head(1).await;
+        let request = uuid::Uuid::new_v4();
+        let answer = native_pull_as(&base, Some("engineering"), Some(request)).await;
+        assert!(matches!(answer, Ok(None)), "the second answer: {answer:?}");
+        let ids: Vec<String> = claims_sent(&log).into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, [request.to_string(), request.to_string()]);
+    }
+
+    /// ONCE, AND THEN IT IS TOLD, apart from a full station: nothing was
+    /// claimed or queued, no other station is asked, and no request is left.
+    #[tokio::test]
+    async fn a_pull_that_lost_the_head_twice_says_so_and_stops() {
+        let (base, log) = losing_the_head(9).await;
+        let said = format!("{:#}", native_empty_pull_at(&base, None).await.unwrap_err());
+        assert!(said.contains("changed twice"), "{said}");
+        assert!(said.contains("nothing is queued"), "{said}");
+        assert_eq!(
+            pulled_stations(&log),
+            vec!["/api/stations/engineering/claim-next"; 2]
+        );
+        assert!(
+            crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
+                .unwrap()
+                .pending_station()
+                .is_none()
+        );
+    }
+
+    /// NO OTHER REFUSAL IS ASKED TWICE, though its request holds nothing too.
+    #[tokio::test]
+    async fn another_refusal_is_asked_once() {
+        let (base, log) = serve(|method, path, _, body| {
+            if method == "POST" && path == "/api/stations/engineering/claim-next" {
+                return ("409 Conflict", "policy authorization changed".into());
+            }
+            nothing_recorded(method, path, body)
+        })
+        .await;
+        let error = native_empty_pull_at(&base, None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("policy authorization changed"));
+        assert_eq!(pulled_stations(&log).len(), 1);
     }
 
     /// The engineering station holds standard work back for urgent work
@@ -15765,6 +16494,18 @@ pub(crate) mod wire_tests {
 
     #[tokio::test]
     async fn a_completed_native_run_clears_its_pending_transport_journal() {
+        completed_native_run(true).await;
+    }
+
+    /// The pull's own replay clears its marker on the same comparison as
+    /// every other path (review 3f21de99 F3 of car 2d14cf3a): a closed run
+    /// holding another original does not end this request.
+    #[tokio::test]
+    async fn a_completed_native_run_of_another_original_keeps_the_pending_journal() {
+        completed_native_run(false).await;
+    }
+
+    async fn completed_native_run(same: bool) {
         let saved = Arc::new(Mutex::new(json!({})));
         let read_saved = saved.clone();
         let (base, log) = serve(move |method, path, _, body| {
@@ -15778,9 +16519,19 @@ pub(crate) mod wire_tests {
             if method == "GET"
                 && path == format!("/api/jobs/{}", state["run_id"].as_str().unwrap_or("unset"))
             {
+                let held = if same {
+                    state["original"].clone()
+                } else {
+                    json!("another original")
+                };
                 return (
                     "200 OK",
-                    json!({"id":state["run_id"],"kind":"agent-run","status":"closed"}).to_string(),
+                    json!({"id":state["run_id"],"kind":"agent-run","status":"closed",
+                        "metadata":{"agent":"claude@algedonic.dev","packet":PACKET,
+                            "claim_receipt":{"id":"s-build"},
+                            "selected_by":{"next":{"run_id":state["run_id"],"receipt_json":held}}},
+                    })
+                    .to_string(),
                 );
             }
             if method == "GET" && path == format!("/api/jobs/{PACKET}") {
@@ -15808,12 +16559,11 @@ pub(crate) mod wire_tests {
             native_empty_pull_at(&base, None).await.is_err(),
             "the existing run is named before another pull"
         );
-        assert!(
-            crate::station_pull::Journal::open(&base, "claude@algedonic.dev")
-                .unwrap()
-                .pending_station()
-                .is_none(),
-            "a closed run and completed source retire the transport cache without touching either record"
+        assert_eq!(
+            still_pending(&base),
+            (!same).then_some(pending.request_id),
+            "a closed run and completed source retire the transport cache, without touching either \
+             record, only when the run holds this request's own original"
         );
         assert!(
             !log.calls
@@ -15915,7 +16665,7 @@ pub(crate) mod wire_tests {
                     ("204 No Content", String::new())
                 }
                 _ => native_empty_pull_routes(method, path, body)
-                    .unwrap_or_else(|| ("404 Not Found", format!("unstubbed {method} {target}"))),
+                    .unwrap_or_else(|| unstubbed(method, target)),
             }
         })
         .await;
@@ -16072,7 +16822,7 @@ pub(crate) mod wire_tests {
                     ("200 OK", json!(*active.lock().unwrap()).to_string())
                 }
                 _ => native_empty_pull_routes(method, path, body)
-                    .unwrap_or_else(|| ("404 Not Found", format!("unstubbed {method} {target}"))),
+                    .unwrap_or_else(|| unstubbed(method, target)),
             }
         })
         .await;
@@ -16354,7 +17104,7 @@ pub(crate) mod wire_tests {
                 ("GET", "/api/jobs/assignments") => no_urgent_work(),
                 ("GET", "/api/jobs") => ("200 OK", json!({ "total": 0, "data": [] }).to_string()),
                 _ => native_empty_pull_routes(method, path, body)
-                    .unwrap_or_else(|| ("404 Not Found", format!("unstubbed {method} {target}"))),
+                    .unwrap_or_else(|| unstubbed(method, target)),
             }
         })
         .await;
@@ -16565,6 +17315,47 @@ pub(crate) mod wire_tests {
             crate::station_pull::Journal::open(&base, "claude@algedonic.dev").unwrap();
         assert_eq!(journal.pending_station(), Some("engineering"));
         assert_eq!(journal.request("engineering").unwrap().request_id, stale);
+    }
+
+    /// AN EMPTY ORIGINAL ENDS ONLY THE PULL IT WAS ASKED BY (review
+    /// dd77d980 F2 of car 2d14cf3a). One the door serves for this request
+    /// and actor but asked at ANOTHER station contradicts the journal, so
+    /// it ends nothing; the one asked here ends the request as before.
+    #[tokio::test]
+    async fn an_empty_original_ends_the_journaled_request_only_at_its_own_station() {
+        fn empty_at(asked: &str, method: &str, path: &str) -> Option<(&'static str, String)> {
+            let original = |id| {
+                json!({
+                    "version": 2, "request_id": id,
+                    "event_id": "0b9d2a61-6f0e-4c39-9d8e-2a52a0c2d0b1",
+                    "actor": "claude@algedonic.dev",
+                    "station": {"name": asked}, "outcome": "empty",
+                    "check_at": "2026-12-25T18:00:00Z",
+                })
+            };
+            deadline_refusal(method, path).or_else(|| {
+                door_request(method, path).map(|id| ("200 OK", original(id).to_string()))
+            })
+        }
+        let here: Fault = |method, path, body| {
+            empty_at("engineering", method, path)
+                .or_else(|| native_empty_pull_routes(method, path, body))
+        };
+        let elsewhere: Fault = |method, path, body| {
+            empty_at("company", method, path)
+                .or_else(|| native_empty_pull_routes(method, path, body))
+        };
+        for (asked, fault, ends) in [("engineering", here, true), ("company", elsewhere, false)] {
+            let (base, _, _, _) = half_open_stub(row_with_block(), fault).await;
+            let stale = journaled_request(&base);
+            let said = format!("{:#}", native_empty_pull_at(&base, None).await.unwrap_err());
+            let (says, kept) = match ends {
+                true => ("recorded it as an empty pull", None),
+                false => ("pending request kept", Some(stale)),
+            };
+            assert_eq!(still_pending(&base), kept, "asked at {asked}: {said}");
+            assert!(said.contains(says), "asked at {asked}: {said}");
+        }
     }
 
     /// A door that holds an original for the request keeps it too: that
@@ -16917,15 +17708,29 @@ pub(crate) mod wire_tests {
                 // partial cars, one of which may be owed a repair
                 // (390f9e55).
                 ("GET".to_string(), "/api/jobs".to_string()),
+                // The fallback workflow supplies the effective profile
+                // before urgent-first decides whether this dispatch
+                // would feed the gates (2aa092a6).
+                ("GET".to_string(), "/api/workflows/backlog-item".to_string()),
                 // The urgent-first read (90bff1f3), BEFORE the claim:
-                // the caller's own queue, one read for a standard step.
+                // what urgent work needs (95c4b516), the caller's own queue,
+                // then, as the step was named, the
+                // urgent work nobody is named on at its stations
+                // (efe5454e).
+                (
+                    "GET".to_string(),
+                    boss_jobs::lent_rank::LENT_RANKS_PATH.to_string(),
+                ),
                 ("GET".to_string(), "/api/jobs/assignments".to_string()),
+                (
+                    "GET".to_string(),
+                    boss_jobs::urgent_first::STATION_CANDIDATES_PATH.to_string(),
+                ),
                 // What is already named (17bcc877): partial, closing and
                 // also-answer cars are all read while nothing is held.
                 ("GET".to_string(), "/api/jobs".to_string()),
                 ("GET".to_string(), "/api/jobs".to_string()),
                 ("GET".to_string(), "/api/jobs".to_string()),
-                ("GET".to_string(), "/api/workflows/backlog-item".to_string()),
                 ("GET".to_string(), "/api/claims/room".to_string()),
                 (
                     "POST".to_string(),
@@ -17423,6 +18228,123 @@ pub(crate) mod wire_tests {
             "the escape: {why}"
         );
         assert_eq!(wrote(&log), Vec::new(), "nothing claimed, filed or written");
+    }
+
+    /// THE SAME REFUSAL WHEN NOBODY IS NAMED ON THE URGENT BUILD (backlog
+    /// efe5454e). Read 2026-12-18: 40 urgent items open, 20 with no
+    /// assignee, while five standard items were built by name.
+    #[tokio::test]
+    async fn a_named_standard_build_is_refused_while_unnamed_urgent_work_is_ready() {
+        let (base, log, _, _) = half_open_stub(row_with_block(), |method, path, _| {
+            if method != "GET" {
+                return None;
+            }
+            if path == boss_jobs::urgent_first::STATION_CANDIDATES_PATH {
+                let mut row = urgent_row("ready");
+                row["step"]["assignee_id"] = Value::Null;
+                return Some((
+                    "200 OK",
+                    json!({"actor": "claude@algedonic.dev", "data": [row]}).to_string(),
+                ));
+            }
+            (path == format!("/api/jobs/{URGENT}")).then(|| {
+                let mut urgent = urgent_packet(json!({}));
+                urgent["steps"][1]["assignee_id"] = Value::Null;
+                ("200 OK", urgent.to_string())
+            })
+        })
+        .await;
+        let err = dispatch_to(&base).await.expect_err("refused");
+        let why = format!("{err:#}");
+        assert!(why.contains("URGENT FIRST"), "{why}");
+        assert!(why.contains(&URGENT[..8]), "names the urgent step: {why}");
+        assert!(why.contains("boss dispatch --next"), "{why}");
+        assert_eq!(wrote(&log), Vec::new(), "nothing claimed, filed or written");
+    }
+
+    /// …a build a red gate returned, with no car to repair, is started by
+    /// name past it…
+    #[tokio::test]
+    async fn a_named_repair_of_a_returned_build_is_not_held_by_unnamed_urgent_work() {
+        let (base, log, stored, _) = half_open_stub(row_with_block(), |_, _, _| None).await;
+        stored.lock().unwrap()["steps"][1]["metadata"]
+            [boss_jobs::station_queue::RETURNED_FOR_RED] = json!({"from_run": RUN});
+        dispatch_to(&base)
+            .await
+            .unwrap_or_else(|e| panic!("the repair is admitted, got {e:#}"));
+        assert!(!asked_the_stations(&log));
+    }
+
+    /// …and so is a car's review: under the held bound, on a standard
+    /// item, it is admitted without that read.
+    #[tokio::test]
+    async fn a_named_car_review_is_not_held_by_unnamed_urgent_work() {
+        let mut item = urgent_item();
+        item["priority"] = json!("standard");
+        let (base, log) = urgent_stub_yard(
+            held_car(PACKET, URGENT_ITEM),
+            vec![item],
+            queue_of(vec![]),
+            urgent_packet(json!({})),
+            vec![],
+            vec![],
+            Some(yard_holding(9, 10)),
+        )
+        .await;
+        dispatch_at(
+            &crate::sor_client::machine_client().unwrap(),
+            &base,
+            &repo(),
+            PACKET,
+            Some("review"),
+            None,
+            &Overrides::default(),
+            false,
+            "claude@algedonic.dev",
+            "emp-david",
+            "boss-dev-0",
+            BriefSource::Rendered,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the review is admitted, got {e:#}"));
+        assert!(!asked_the_stations(&log));
+    }
+
+    #[tokio::test]
+    async fn a_standard_builder_cannot_pass_an_urgent_build_waiting_for_room() {
+        let (base, log, _, _) = half_open_stub(row_with_block(), |method, path, _| {
+            if method != "GET" {
+                return None;
+            }
+            if path == "/api/jobs/assignments" {
+                return Some(("200 OK", queue_of(vec![urgent_row("ready")]).to_string()));
+            }
+            if path == format!("/api/jobs/{URGENT}") {
+                return Some(("200 OK", urgent_packet(json!({})).to_string()));
+            }
+            if path == "/api/stations/load" {
+                return Some((
+                    "200 OK",
+                    json!({"data": [{"station": "gates", "feed": {
+                        "limit": 6, "count": 6, "room": 0, "may_start": false,
+                        "fed_by": ["build"], "runs": [], "depth": 6,
+                        "depth_read": "GET /api/stations/gates/queue", "owed_repairs": [],
+                        "urgent_pass": {"held_by": RUN}, "unread": [],
+                        "read_at": "2026-12-14T22:23:00Z"
+                    }}]})
+                    .to_string(),
+                ));
+            }
+            None
+        })
+        .await;
+        let result = dispatch_to(&base).await;
+        let why = format!(
+            "{:#}",
+            result.expect_err("urgent builder owns the next opening")
+        );
+        assert!(why.contains("URGENT FIRST"), "{why}");
+        assert!(wrote(&log).is_empty(), "refusal precedes the claim");
     }
 
     /// AND FROM THE QUEUE: `--next` taking a standard step nobody holds
@@ -19361,7 +20283,7 @@ pub(crate) mod wire_tests {
         let report = Report {
             summary: "tenant handback".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(1000)),
         };
         let at = "2026-09-24T23:00:00Z".parse().unwrap();
@@ -19751,7 +20673,8 @@ pub(crate) mod wire_tests {
     /// code comment. The refusal now says it, with the command.
     #[tokio::test]
     async fn a_step_the_caller_holds_active_is_refused_naming_the_release() {
-        let (base, log) = stub(packet_without_projection(), row_with_block(), true).await;
+        let (base, log, _, _) =
+            half_open_stub(row_with_block(), |m, p, _| held_by_the_caller(m, p)).await;
         let err = dispatch_at(
             &crate::sor_client::machine_client().unwrap(),
             &base,
@@ -19761,8 +20684,6 @@ pub(crate) mod wire_tests {
             None,
             &Overrides::default(),
             false,
-            // The stub's 409 names `emp-someone` as the holder: here that
-            // is the caller.
             "emp-someone",
             "emp-david",
             "h",
@@ -19810,13 +20731,12 @@ pub(crate) mod wire_tests {
         packet["steps"][1]["metadata"]["agent_run"] = json!(ON_STEP);
         let (base, log, stored, _) = half_open_stub(row_with_block(), |m, p, _| match (m, p) {
             ("GET", p) if p == format!("/api/jobs/{ON_STEP}") => Some((
-                "200 OK", edge_run(ON_STEP, "closed", "completed").to_string(),
+                "200 OK",
+                edge_run(ON_STEP, "closed", "completed").to_string(),
             )),
-            ("POST", p) if p.ends_with("/steps/s-build/claim") => Some((
-                "409 Conflict", json!({ "error": "step already claimed or not claimable", "holder": "emp-someone", "status": "active" }).to_string(),
-            )),
-            _ => None,
-        }).await;
+            _ => held_by_the_caller(m, p),
+        })
+        .await;
         *stored.lock().unwrap() = packet;
         let err = dispatch_at(
             &crate::sor_client::machine_client().unwrap(),
@@ -20505,7 +21425,7 @@ pub(crate) mod wire_tests {
             "id": CAR_REVIEWER, "kind": "agent-run", "status": "closed",
             "opened_at": "2026-10-20T02:25:23.187018Z",
             "metadata": {
-                "packet": HELD_CAR, "step": "review",
+                "packet": HELD_CAR, "step": "review", "agent": "agent-codex",
                 "review": crate::review_verdict::review_record(
                     &car, &reviewed, verdict,
                     "B1 (blocking): the private ref lock races a concurrent fetch.", "t"),
@@ -21001,6 +21921,14 @@ pub(crate) mod wire_tests {
     }
 
     async fn dispatch_held_forced(base: &str, force: bool) -> Result<Dispatched> {
+        dispatch_held_with_forge(base, force, |_| Ok("1".repeat(40))).await
+    }
+
+    async fn dispatch_held_with_forge(
+        base: &str,
+        force: bool,
+        forge: impl Fn(&str) -> Result<String>,
+    ) -> Result<Dispatched> {
         dispatch_to_with_content(
             &crate::sor_client::machine_client().unwrap(),
             base,
@@ -21017,9 +21945,36 @@ pub(crate) mod wire_tests {
             BriefSource::Rendered,
             None,
             None,
-            |_| Ok("1".repeat(40)),
+            forge,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_changes_reviewer_cannot_dispatch_their_own_repair_by_alias() {
+        let head = "1".repeat(40);
+        let reviewer = json!({
+            "id": "a84a22b2-72b3-4382-bf33-504399159020",
+            "kind": "agent-run",
+            "status": "closed",
+            "opened_at": "2026-10-21T21:00:00Z",
+            "metadata": {
+                "packet": HELD_CAR, "step": "review", "agent": "agent-claude",
+                "review": {
+                    "car": HELD_CAR, "reviewed_sha": head, "verdict": "changes",
+                    "findings": "Adjust the boundary check."
+                }
+            }
+        });
+        for force in [false, true] {
+            let (base, log) =
+                held_car_stub_runs("changes", head.clone(), vec![reviewer.clone()]).await;
+            let err = dispatch_held_forced(&base, force)
+                .await
+                .expect_err("the reviewer is ineligible to dispatch this repair");
+            assert!(format!("{err:#}").contains("cannot take their own CHANGES repair"));
+            nothing_claimed_or_filed(&log);
+        }
     }
 
     /// THE REPAIR ROAD (backlog 99b7ae76). Measured 2026-10-16: car
@@ -21037,6 +21992,10 @@ pub(crate) mod wire_tests {
             .await
             .expect("a changes verdict at the car's head is a repair, not a duplicate")
             .prompt;
+        assert!(
+            !asked_the_stations(&log),
+            "a named repair is not held by urgent work nobody is named on"
+        );
 
         let repair = prompt.find("== REPAIR").expect("the repair section");
         let packet = prompt.find("== THE PACKET").expect("the packet");
@@ -21154,7 +22113,7 @@ pub(crate) mod wire_tests {
                 no_forge,
             )
             .await;
-            let (repair, _) = in_flight_door(PACKET, Some((car, read)), false)
+            let (repair, _) = in_flight_door(PACKET, Some((car, read)), false, no_forge)
                 .expect("an unfinished car is a repair target without --force");
             let repair = repair.expect("the builder must receive the existing branch");
             assert_eq!(repair.car, HELD_CAR);
@@ -21193,6 +22152,7 @@ pub(crate) mod wire_tests {
                 head: "abc1234".into(),
                 continuation_head: None,
                 review: "review-run".into(),
+                reviewers: Vec::new(),
                 gate_run: "gate-red".into(),
                 findings: "the findings".into(),
                 findings_items: Vec::new(),
@@ -21327,7 +22287,7 @@ pub(crate) mod wire_tests {
                 |_| forge_head.clone().context("fixture forge unread"),
             )
             .await;
-            in_flight_door(PACKET, Some((car, read)), false)
+            in_flight_door(PACKET, Some((car, read)), false, no_forge)
         };
 
         // The measured case: CHANGES at the gated head — a REPAIR, unforced,
@@ -21469,7 +22429,7 @@ pub(crate) mod wire_tests {
             section.contains(&format!("continuation head: {h2}")),
             "the admitted repair must continue the failed H2 work: {section}"
         );
-        let (repair, _) = in_flight_door(PACKET, Some((car.clone(), read)), false)
+        let (repair, _) = in_flight_door(PACKET, Some((car.clone(), read)), false, no_forge)
             .expect("no --force: the repair door admits it");
         assert_eq!(repair.expect("the car's own branch").car, HELD_CAR);
 
@@ -21478,7 +22438,7 @@ pub(crate) mod wire_tests {
         let mut repaired = car.clone();
         repaired["metadata"]["regate_receipt"] = json!(receipt(&h2));
         let read = repair_door(repaired.clone(), h2.clone()).await;
-        let RepairRead::NotOwed(why) = &read else {
+        let RepairRead::RepairIn(why) = &read else {
             panic!("the repair is in: {read:?}");
         };
         assert!(
@@ -21708,7 +22668,7 @@ pub(crate) mod wire_tests {
                 no_forge,
             )
             .await;
-            in_flight_door(PACKET, Some((car, read)), false)
+            in_flight_door(PACKET, Some((car, read)), false, no_forge)
         };
 
         // Garaged at the head the dock is judging: a repair, unforced.
@@ -21824,7 +22784,7 @@ pub(crate) mod wire_tests {
                     },
                 )
                 .await;
-                in_flight_door(PACKET, Some((car, read)), force)
+                in_flight_door(PACKET, Some((car, read)), force, no_forge)
             }
         };
 
@@ -22002,7 +22962,7 @@ pub(crate) mod wire_tests {
                     },
                 )
                 .await;
-                in_flight_door(PACKET, Some((car, read)), false)
+                in_flight_door(PACKET, Some((car, read)), false, no_forge)
             }
         };
 
@@ -22257,6 +23217,173 @@ pub(crate) mod wire_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_current_open_review_without_a_verdict_defers_the_older_changes_repair() {
+        const PENDING: &str = "5e571078-dcf0-4f61-84fd-235f8828bcd8";
+        for (edge, opened_at, has_standing_verdict) in [
+            (
+                boss_jobs::car::BACKLOG_ITEM,
+                "2026-10-21T19:44:54.529670Z",
+                true,
+            ),
+            (boss_jobs::car::PARTIAL_ITEM, "unreadable timestamp", true),
+            (
+                boss_jobs::car::BACKLOG_ITEM,
+                "2026-10-21T19:44:54.529670Z",
+                false,
+            ),
+        ] {
+            let pending = json!({
+                "id": PENDING, "kind": "agent-run", "status": "open", "opened_at": opened_at,
+                "metadata": {"packet": HELD_CAR, "step": "review"},
+            });
+            let listing =
+                (!has_standing_verdict).then(|| json!({"data": [pending.clone()], "total": 1}));
+            let (base, log) = held_car_stub_config(
+                edge,
+                "changes",
+                "1".repeat(40),
+                vec![pending],
+                None,
+                listing,
+            )
+            .await;
+            let error = dispatch_held(&base)
+                .await
+                .expect_err("repair waits while the review step's open run has no verdict");
+            let message = format!("{error:#}");
+            assert!(message.contains(&PENDING[..8]), "{edge}: {message}");
+            assert!(
+                message.contains("records no verdict yet"),
+                "{edge}: {message}"
+            );
+            if has_standing_verdict {
+                assert!(
+                    !passes_over(&error),
+                    "{edge}: the verdict might arrive on the next pull"
+                );
+                let http = crate::sor_client::machine_client().unwrap();
+                let fetch = |path: String| {
+                    let (http, base) = (&http, base.as_str());
+                    async move {
+                        crate::sor_client::api_at(http, base, reqwest::Method::GET, &path, None)
+                            .await
+                    }
+                };
+                let brief = crate::brief::repair_for(&json!({"id": PACKET}), &fetch, no_forge)
+                    .await
+                    .expect_err("the hand brief reads the same pending review");
+                assert!(brief.contains(PENDING), "{edge}: {brief}");
+                assert!(brief.contains(&HELD_CAR[..8]), "{edge}: {brief}");
+                assert!(brief.contains("no REPAIR section"), "{edge}: {brief}");
+            }
+            let calls = log.calls.lock().unwrap();
+            assert!(
+                calls.iter().all(|(method, _, _)| method == "GET"),
+                "{edge}: reading the pending review must precede any mutation: {calls:?}"
+            );
+        }
+    }
+
+    /// A RUNNING REVIEW IS NAMED, NOT STARTED AGAIN (item 7ce824e2). The
+    /// repair was in at a new head and its review was already open, and the
+    /// refusal still ended on `boss dispatch <car> --step review`.
+    #[tokio::test]
+    async fn a_refused_dispatch_names_the_review_already_running_on_the_repair() {
+        const RUNNING: &str = "5e571078-dcf0-4f61-84fd-235f8828bcd8";
+        for (status, running) in [("open", true), ("closed", false)] {
+            let review = json!({
+                "id": RUNNING, "kind": "agent-run", "status": status,
+                "opened_at": "2026-10-21T19:44:54.529670Z",
+                "metadata": {"packet": HELD_CAR, "step": "review"},
+            });
+            let (base, _log) = held_car_stub_runs("changes", "2".repeat(40), vec![review]).await;
+            let said = format!(
+                "{:#}",
+                dispatch_held(&base)
+                    .await
+                    .expect_err("a repair that is in owes no build")
+            );
+            assert!(said.contains("the repair is in"), "{status}: {said}");
+            assert_eq!(said.contains(RUNNING), running, "{status}: {said}");
+            assert_eq!(
+                said.contains(&format!("boss dispatch {HELD_CAR} --step review")),
+                !running,
+                "{status}: {said}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_dispatch_keeps_the_owed_repair_under_a_pending_review() {
+        const PENDING: &str = "5e571078-dcf0-4f61-84fd-235f8828bcd8";
+        for edge in [boss_jobs::car::BACKLOG_ITEM, boss_jobs::car::PARTIAL_ITEM] {
+            let pending = json!({
+                "id": PENDING, "kind": "agent-run", "status": "open",
+                "opened_at": "2026-10-21T19:44:54.529670Z",
+                "metadata": {"packet": HELD_CAR, "step": "review"},
+            });
+            let (base, log) =
+                held_car_stub_config(edge, "changes", "1".repeat(40), vec![pending], None, None)
+                    .await;
+            let unread = dispatch_held_with_forge(&base, true, no_forge)
+                .await
+                .expect_err("the existing repair requires a readable continuation");
+            assert!(unread.to_string().contains("its continuation is unread"));
+            assert!(
+                log.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(method, _, _)| method == "GET"),
+                "{edge}: no run may be claimed without its continuation"
+            );
+            let dispatched = dispatch_held_forced(&base, true)
+                .await
+                .expect("the explicit override admits the existing repair");
+            assert!(dispatched.prompt.contains("== REPAIR"), "{edge}");
+            assert!(dispatched.prompt.contains("B1 (blocking)"), "{edge}");
+            let calls = log.calls.lock().unwrap();
+            assert!(
+                calls.iter().any(|(method, path, body)| {
+                    method == "POST"
+                        && path == "/api/jobs"
+                        && body["metadata"]["repair"]["car"] == HELD_CAR
+                        && body["metadata"]["repair"]["review"] == CAR_REVIEWER
+                        && body["metadata"]["repair"]["continuation_head"] == "1".repeat(40)
+                }),
+                "{edge}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_current_open_review_can_record_the_changes_that_admit_its_repair() {
+        const CURRENT: &str = "5e571078-dcf0-4f61-84fd-235f8828bcd8";
+        let head = "1".repeat(40);
+        let changes = json!({
+            "id": CURRENT, "kind": "agent-run", "status": "open",
+            "opened_at": "2026-10-21T19:44:54.529670Z",
+            "metadata": {"packet": HELD_CAR, "step": "review", "agent": "agent-codex", "review": {
+                "car": HELD_CAR, "reviewed_sha": head, "verdict": "changes", "findings": "F1"
+            }},
+        });
+        let (base, log) = held_car_stub_runs("changes", head, vec![changes]).await;
+        assert!(
+            dispatch_held(&base)
+                .await
+                .unwrap()
+                .prompt
+                .contains("== REPAIR")
+        );
+        let calls = log.calls.lock().unwrap();
+        assert!(calls.iter().any(|(method, path, body)| {
+            method == "POST"
+                && path == "/api/jobs"
+                && body["metadata"]["repair"]["review"] == CURRENT
+        }));
+    }
+
     /// PURE: which review run is judged. Only a run opened on THIS car's
     /// review step and carrying a verdict counts, and the newest of those
     /// by `opened_at` wins; a verdict-less run is skipped however new.
@@ -22291,6 +23418,9 @@ pub(crate) mod wire_tests {
         assert_eq!(id(newest_verdict_run(CAR, &runs)), Some("e207853d".into()));
         assert_eq!(id(newest_verdict_run(CAR, &runs[1..2])), None);
         assert_eq!(id(newest_verdict_run(CAR, &[])), None);
+        let undated = run("undated", "unreadable timestamp", CAR, Some("release"));
+        let with = [runs[0].clone(), undated];
+        assert_eq!(id(newest_verdict_run(CAR, &with)), Some("e207853d".into()));
 
         // A PRESENT review key is a verdict to judge whatever its shape
         // (review 3335b3aa B1): a newer run whose record is a string, an
@@ -22413,8 +23543,8 @@ pub(crate) mod wire_tests {
             assert!(text.contains("could not be read"), "{text}");
 
             // Forced: admitted with no repair, and the door SAYS so.
-            let (repair, said) =
-                in_flight_door(PACKET, Some((car, judged)), true).expect("forced is admitted");
+            let (repair, said) = in_flight_door(PACKET, Some((car, judged)), true, no_forge)
+                .expect("forced is admitted");
             assert_eq!(repair, None);
             let said = said.expect("an unread repair is said, not swallowed");
             for want in [&HELD_CAR[..8], failed.as_str(), "no REPAIR section"] {
@@ -22456,14 +23586,17 @@ pub(crate) mod wire_tests {
         assert!(matches!(judged, RepairRead::NotOwed(_)), "{judged:?}");
         // "Not owed" is a verdict on the packet: refused judged, so a
         // pull passes it over (review f20d55b5 keeps it on ::new).
-        let refused = in_flight_door(PACKET, Some((car.clone(), judged.clone())), false)
+        let refused = in_flight_door(PACKET, Some((car.clone(), judged.clone())), false, no_forge)
             .expect_err("not owed is refused unforced");
         assert!(refused.judged, "{refused:?}");
         assert_eq!(
-            in_flight_door(PACKET, Some((car, judged)), true),
+            in_flight_door(PACKET, Some((car, judged)), true, no_forge),
             Ok((None, None))
         );
-        assert_eq!(in_flight_door(PACKET, None, false), Ok((None, None)));
+        assert_eq!(
+            in_flight_door(PACKET, None, false, no_forge),
+            Ok((None, None))
+        );
     }
 
     /// A failed or partial review listing is no judgement, even when
@@ -22505,7 +23638,8 @@ pub(crate) mod wire_tests {
                     "{label}: listing failure was not Unread: {judged:?}"
                 ));
             }
-            let unforced = in_flight_door(PACKET, Some((car.clone(), judged.clone())), false);
+            let unforced =
+                in_flight_door(PACKET, Some((car.clone(), judged.clone())), false, no_forge);
             if !matches!(unforced, Err(ref why) if why.to_string().contains(&query)) {
                 failures.push(format!(
                     "{label}: unforced did not refuse the unread listing"
@@ -22519,7 +23653,7 @@ pub(crate) mod wire_tests {
                     "{label}: an unread repair was refused as a verdict"
                 ));
             }
-            let forced = in_flight_door(PACKET, Some((car, judged)), true).unwrap();
+            let forced = in_flight_door(PACKET, Some((car, judged)), true, no_forge).unwrap();
             if forced.0.is_some()
                 || !forced
                     .1
@@ -22701,6 +23835,7 @@ pub(crate) mod wire_tests {
                                    "default_model": "opus-5[1m]" }], "total": 1 })
                 .to_string(),
             ),
+            ("GET", "/api/agent-runs") => ("200 OK", "[]".into()),
             ("POST", "/api/agent-runs") => (
                 "200 OK",
                 json!({ "recorded": true, "run": { "run_id": RUN, "usd_micros": 4_200_000 } })
@@ -22712,6 +23847,157 @@ pub(crate) mod wire_tests {
             _ => ("404 Not Found", format!("unstubbed {method} {target}")),
         })
         .await
+    }
+
+    #[test]
+    fn a_report_selects_its_harness_from_the_compiled_roster() {
+        // The compile-time checkout ordinarily exists in Cargo and in the gate.
+        // A synthetic harness home can exercise discovery but cannot detect a
+        // fallback to that checkout; pin the roster selection itself (a9060338).
+        let source = include_str!("dispatch.rs");
+        let (_, source) = source
+            .split_once("\npub(crate) async fn transcript_source_at(")
+            .expect("the report's transcript source");
+        let (body, _) = source.split_once("\n}\n").expect("the function body");
+        assert!(body.contains("let harnesses = crate::harness::compiled()?;"));
+    }
+
+    #[tokio::test]
+    async fn a_report_meters_from_the_harness_home_without_a_checkout() {
+        let root = boss_testing::scratch_dir("report-published-generation");
+        let home = root.join("claude-home");
+        let dir = home.join("projects/fixture/session/subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent-example.jsonl");
+        let rows = [
+            json!({"type":"user","timestamp":"2026-09-18T17:06:00Z","message":{"content":format!("run-marker: agent-run {RUN} begins here")}}),
+            json!({"type":"assistant","timestamp":"2026-09-18T17:07:00Z","message":{"id":"response","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":12}}}),
+        ];
+        std::fs::write(&path, rows.map(|row| row.to_string()).join("\n")).unwrap();
+        let (base, _) = report_stub(run_packet("ready")).await;
+        let metered = report_meter_at(
+            &crate::sor_client::machine_client().unwrap(),
+            &base,
+            "claude@algedonic.dev",
+            RUN,
+            None,
+            &|name| (name == "CLAUDE_CONFIG_DIR").then(|| home.clone().into_os_string()),
+            "2026-09-18T19:00:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let metered = metered
+            .metered()
+            .expect("the run is metered without a named or recorded transcript");
+        assert_eq!(metered.path, path);
+        assert_eq!(metered.usage.total(), 112);
+    }
+
+    #[tokio::test]
+    async fn a_report_records_the_handback_when_named_codex_usage_is_ambiguous() {
+        let root = boss_testing::scratch_dir("report-ambiguous-codex");
+        let path = root.join("rollout-example.jsonl");
+        let started = "2026-09-18T17:06:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp();
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"thread"}}),
+            json!({"type":"event_msg","timestamp":"2026-09-18T17:06:00Z","payload":{"type":"task_started","turn_id":"turn","started_at":started}}),
+            json!({"type":"turn_context","payload":{"turn_id":"turn","model":"gpt-6-astra"}}),
+            json!({"type":"token_usage_record","timestamp":"2026-09-18T17:06:01Z","payload":{"thread_id":"thread","turn_id":"turn","response_id":"response","usage":{"input_tokens":100,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":12}}}),
+            json!({"type":"response_item","timestamp":"2026-09-18T17:06:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("run-marker: agent-run {RUN} begins here")}]}}),
+        ];
+        std::fs::write(&path, rows.map(|row| row.to_string()).join("\n")).unwrap();
+
+        let (base, log) = report_stub(run_packet("ready")).await;
+        let http = crate::sor_client::machine_client().unwrap();
+        let actor = "claude@algedonic.dev";
+        let now = "2026-09-18T19:00:00Z".parse().unwrap();
+        let missing = root.join("missing.jsonl");
+        let error = report_meter_at(&http, &base, actor, RUN, Some(&missing), &|_| None, now)
+            .await
+            .expect_err("an explicitly named missing file is a caller error");
+        assert!(error.to_string().contains("could not read transcript"));
+        let meter = report_meter_at(&http, &base, actor, RUN, Some(&path), &|_| None, now)
+            .await
+            .expect("refused usage leaves the handback available");
+        assert!(matches!(meter, ReportMeter::Refused(_)));
+        let report = Report {
+            summary: "The gate accepted the branch".into(),
+            spend_usd: None,
+            tokens: Some(Tokens::Total(987)),
+            meter,
+        };
+        report_at(&http, &base, RUN, &report, None, actor, now)
+            .await
+            .expect("the unmetered handback is recorded");
+        let calls = log.calls.lock().unwrap();
+        let refusal = format!(
+            "transcript {}: Codex task turn has a run marker outside its initial arrival; refusing ambiguous attribution",
+            path.display()
+        );
+        assert!(calls.iter().any(|(m, p, body)| {
+            m == "PATCH"
+                && p == &format!("/api/jobs/{RUN}/metadata")
+                && body["report"] == report.summary
+                && body.get("tokens") == Some(&Value::Null)
+                && body["unmetered_reason"] == refusal
+                && body[MODEL_OBSERVED_KEY]["says"]
+                    .as_str()
+                    .is_some_and(|says| says.contains(&refusal))
+        }));
+        assert!(calls.iter().any(|(m, p, body)| m == "PUT"
+            && p == &format!("/api/jobs/{RUN}/steps/run-reported")
+            && body["status"] == "completed"));
+        assert!(calls.iter().any(|(m, p, body)| m == "PATCH"
+            && p == &format!("/api/jobs/{RUN}/steps/run-reported/metadata")
+            && body.get("tokens") == Some(&Value::Null)));
+        let (_, _, record) = calls
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/agent-runs")
+            .expect("the run record is posted");
+        assert_eq!(record.get("total_tokens"), Some(&Value::Null));
+        assert!(record.pointer("/detail/metered").is_none());
+        assert_eq!(record["detail"]["unmetered_reason"], refusal);
+        assert_eq!(record["detail"]["typed_tokens"], 987);
+    }
+
+    #[tokio::test]
+    async fn a_report_distinguishes_an_unavailable_transcript_from_a_file_with_no_usage() {
+        let root = boss_testing::scratch_dir("report-no-native-usage");
+        let path = root.join("prompt.txt");
+        std::fs::write(&path, "synthetic prompt without turn usage").unwrap();
+        let run = run_packet("ready");
+        let (base, _) = report_stub(run.clone()).await;
+        let http = crate::sor_client::machine_client().unwrap();
+        let actor = "claude@algedonic.dev";
+        let now = "2026-09-18T19:00:00Z".parse().unwrap();
+        let absent = report_meter_at(&http, &base, actor, RUN, None, &|_| None, now)
+            .await
+            .unwrap();
+        assert!(matches!(absent, ReportMeter::Unavailable(_)));
+        let report = Report {
+            summary: "The gate accepted the branch".into(),
+            spend_usd: None,
+            tokens: Some(Tokens::Total(987)),
+            meter: absent,
+        };
+        let absent_reason = report.meter.reason().unwrap();
+        assert!(absent_reason.contains("neither CLAUDE_CONFIG_DIR nor HOME is set"));
+        let absent_record = run_record(&run, "agent-claude", &report, now, Some("landed")).unwrap();
+        assert_eq!(absent_record["total_tokens"], 987);
+        assert_eq!(absent_record["detail"]["unmetered_reason"], absent_reason);
+
+        let meter = report_meter_at(&http, &base, actor, RUN, Some(&path), &|_| None, now)
+            .await
+            .unwrap();
+        let report = Report { meter, ..report };
+        let no_usage = format!("transcript {} holds no turn usage", path.display());
+        assert_eq!(report_patch(&report)["unmetered_reason"], no_usage);
+        let record = run_record(&run, "agent-claude", &report, now, Some("landed")).unwrap();
+        assert_eq!(record["detail"]["unmetered_reason"], no_usage);
+        assert_eq!(record["total_tokens"], Value::Null);
     }
 
     /// A BATCH ON ONE TRANSCRIPT (backlog 4f74727b): the report counts
@@ -22817,6 +24103,63 @@ pub(crate) mod wire_tests {
         }
     }
 
+    /// Only a run's marker ends the metered window (backlog 9061a253). A
+    /// reviewer read test output that prints one, and its count stopped
+    /// there. An id that could not be looked up still bounds.
+    #[tokio::test]
+    async fn a_marker_that_names_no_run_ends_no_window() {
+        const PRINTED: &str = "33333333-3333-4333-8333-333333333333";
+        const ITEM: &str = "44444444-4444-4444-8444-444444444444";
+        const NEXT: &str = "55555555-5555-4555-8555-555555555555";
+        let dir = boss_testing::scratch_dir("a-marker-that-names-no-run");
+        let path = dir.join("agent-a1.jsonl");
+        let mut text = String::new();
+        for (n, id) in [RUN, PRINTED, ITEM, "r-9", NEXT].iter().enumerate() {
+            let said = crate::transcript_usage::marker(id);
+            for line in [
+                json!({ "type": "user", "timestamp": format!("2026-09-18T17:1{n}:00Z"),
+                    "message": { "content": [{ "type": "tool_result", "content": said }] } }),
+                json!({ "type": "assistant", "timestamp": format!("2026-09-18T17:1{n}:30Z"),
+                    "message": { "id": format!("m{n}"), "model": "claude-opus-5-5",
+                        "usage": { "input_tokens": 1 << n, "output_tokens": 1 } } }),
+            ] {
+                text.push_str(&format!("{line}\n"));
+            }
+        }
+        std::fs::write(&path, text).unwrap();
+        for (printed, input, last) in [("404 Not Found", 15, NEXT), ("502 Bad Gateway", 1, PRINTED)]
+        {
+            let run = run_packet("ready");
+            let (base, _log) = serve(move |method, p, _target, _body| match (method, p) {
+                ("GET", "/api/agent-runs") => ("200 OK", json!([]).to_string()),
+                ("GET", p) => match p.trim_start_matches("/api/jobs/") {
+                    RUN => ("200 OK", run.to_string()),
+                    ITEM => ("200 OK", json!({ "kind": "backlog-item" }).to_string()),
+                    NEXT => ("200 OK", json!({ "kind": "agent-run" }).to_string()),
+                    _ => (printed, String::new()),
+                },
+                _ => ("404 Not Found", String::new()),
+            })
+            .await;
+            let got = report_meter_at(
+                &crate::sor_client::machine_client().unwrap(),
+                &base,
+                "claude@algedonic.dev",
+                RUN,
+                Some(&path),
+                &|_| None,
+                "2026-09-18T19:00:00Z".parse().unwrap(),
+            )
+            .await
+            .expect("metered");
+            let ReportMeter::Measured(got) = got else {
+                panic!("{printed}: not measured: {:?}", got.reason());
+            };
+            assert_eq!(got.usage.input, input, "{printed}");
+            assert_eq!(got.slice.until_by, Some(format!("marker of run {last}")));
+        }
+    }
+
     /// THE WORK PROFILE RIDES THE REPORT (backlog 2f23f4c6): a metered
     /// run's profile is PUT beside its record, keyed on the run id —
     /// telemetry, so it is written whether or not the run has reached
@@ -22835,7 +24178,7 @@ pub(crate) mod wire_tests {
             summary: "packet cb78818d, branch feat/x".into(),
             spend_usd: None,
             tokens: None,
-            meter: Some(crate::transcript_usage::Metered {
+            meter: ReportMeter::Measured(Box::new(crate::transcript_usage::Metered {
                 path: "/p/s/subagents/agent-a1.jsonl".into(),
                 usage: crate::transcript_usage::Usage {
                     input: 4,
@@ -22846,7 +24189,7 @@ pub(crate) mod wire_tests {
                 models: crate::transcript_usage::RunModels::default(),
                 profile: profile.clone(),
                 slice: Default::default(),
-            }),
+            })),
         };
         report_at(
             &crate::sor_client::machine_client().unwrap(),
@@ -22883,7 +24226,7 @@ pub(crate) mod wire_tests {
         let report = Report {
             summary: "packet cb78818d, branch feat/x, sha abc1234, gate e47f2238".into(),
             spend_usd: Some(4.2),
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Split {
                 input: 740_000,
                 output: 21_000,
@@ -22971,7 +24314,7 @@ pub(crate) mod wire_tests {
         std::fs::write(target.join("debug/libx.rlib"), vec![1u8; 32 * 1024]).unwrap();
         let scratch = crate::scratch_target::Scratch {
             root: root.clone(),
-            seed: seed.clone(),
+            seed_override: Some(seed.clone()),
             porcelain: Some(
                 "worktree /work/boss\nHEAD 1\nbranch refs/heads/main\n\n\
                  worktree /work/boss/.claude/worktrees/agent-a1\nHEAD 2\nbranch refs/heads/fix/x\n"
@@ -22985,7 +24328,7 @@ pub(crate) mod wire_tests {
             &Report {
                 summary: "handback".into(),
                 spend_usd: None,
-                meter: None,
+                meter: ReportMeter::Unavailable(None),
                 tokens: Some(Tokens::Total(1000)),
             },
             Some(&scratch),
@@ -23028,7 +24371,7 @@ pub(crate) mod wire_tests {
         let root = boss_testing::scratch_dir("dispatch-report-worktree-scratch");
         let scratch = crate::scratch_target::Scratch {
             root: root.clone(),
-            seed: root.join("target"),
+            seed_override: Some(root.join("target")),
             porcelain: None,
         };
         report_at(
@@ -23038,7 +24381,7 @@ pub(crate) mod wire_tests {
             &Report {
                 summary: "handback".into(),
                 spend_usd: None,
-                meter: None,
+                meter: ReportMeter::Unavailable(None),
                 tokens: Some(Tokens::Total(1000)),
             },
             Some(&scratch),
@@ -23085,7 +24428,7 @@ pub(crate) mod wire_tests {
             &Report {
                 summary: "handback".into(),
                 spend_usd: None,
-                meter: None,
+                meter: ReportMeter::Unavailable(None),
                 tokens: Some(Tokens::Total(1000)),
             },
             None,
@@ -23319,7 +24662,7 @@ pub(crate) mod wire_tests {
             summary: "s".into(),
             spend_usd: Some(1.0),
             tokens: Some(Tokens::Total(1)),
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
         });
         let requires = args["requires"]
             .as_str()
@@ -23381,7 +24724,7 @@ pub(crate) mod wire_tests {
             &Report {
                 summary: "handback".into(),
                 spend_usd: None,
-                meter: None,
+                meter: ReportMeter::Unavailable(None),
                 tokens: Some(Tokens::Total(1000)),
             },
             None,
@@ -23429,7 +24772,7 @@ pub(crate) mod wire_tests {
         let report = Report {
             summary: "handback".into(),
             spend_usd: None,
-            meter: None,
+            meter: ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(1000)),
         };
         report_at(
@@ -23477,7 +24820,7 @@ pub(crate) mod wire_tests {
             &Report {
                 summary: "s".into(),
                 spend_usd: None,
-                meter: None,
+                meter: ReportMeter::Unavailable(None),
                 tokens: None,
             },
             None,
@@ -23536,7 +24879,7 @@ pub(crate) mod wire_tests {
             &Report {
                 summary: "handback".into(),
                 spend_usd: None,
-                meter: None,
+                meter: ReportMeter::Unavailable(None),
                 tokens: Some(Tokens::Split {
                     input: 300_000,
                     output: 17_000,
@@ -24312,22 +25655,21 @@ pub(crate) mod wire_tests {
                 .await;
         }
 
-        /// THE INVARIANT SOURCES render into every START too (design
-        /// cc50af09), each read out of the file named beside it. This test
-        /// reads each by a `.join(` literal, which is what ties it to that
-        /// file in gate.sh's reader map, so `--lint` renders the START when
-        /// one changes. A list typed here could fall behind the renderer
-        /// (CLAUDE.md §9a), so it is held to the START itself: every file
-        /// outside crates/ that the rendered START cites as a source —
-        /// `[<path>]` beside an invariant, `read from <path>` under one —
-        /// must be on it. Crate sources and CLAUDE.md stay out: the map
-        /// skips crates/ paths, whose own crate's checks run instead, and a
-        /// literal without a `/` is not a path to it.
+        /// The `.join(` literals select the CLI's bounded START pins in
+        /// preflight (f99ef3bb). Check the list against what the renderer
+        /// cites across its profiles, including files in other crates.
+        // crate pin — a new citation must select the size pins on later source edits.
         #[tokio::test]
         async fn an_invariant_source_change_reads_its_bounded_start_headroom_before_the_gate() {
             let root = boss_testing::repo_root();
             let sources = [
+                root.join("CLAUDE.md"),
+                root.join("crates/core/boss-jobs/src/execution_inputs.rs"),
+                root.join("crates/core/boss-jobs/src/probe.rs"),
+                root.join("crates/core/boss-testing/src/scratch.rs"),
+                root.join("crates/core/boss-testing/src/test_db.rs"),
                 root.join("infra/gate-runner/gate-runner.yaml"),
+                root.join("infra/estate/estate.toml"),
                 root.join("infra/dev/pod-build.env"),
                 root.join("infra/cluster/manifests/boss-dev.yaml"),
                 root.join("infra/dev/as-gate-uid.sh"),
@@ -24351,7 +25693,7 @@ pub(crate) mod wire_tests {
                         .len()
                 })
                 .sum();
-            let start = bounded_start_within_its_bound(
+            let builder = bounded_start_within_its_bound(
                 "builder",
                 &format!("its {} listed invariant sources are {bytes}", sources.len()),
             )
@@ -24360,7 +25702,14 @@ pub(crate) mod wire_tests {
                 .iter()
                 .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
                 .collect();
-            let cited = cited_sources(&start);
+            let mut cited = cited_sources(&builder);
+            for profile in ["analyst", "reviewer"] {
+                let brief = crate::brief::render_for(
+                    &root, None, None, profile, None, None, None, None, None, None,
+                )
+                .expect("the profile renders its own invariant sources");
+                cited.extend(cited_sources(&brief));
+            }
             // A control: the extraction reads the sources every START
             // prints, so an empty or misparsed citation set cannot pass.
             for always in [
@@ -24368,14 +25717,17 @@ pub(crate) mod wire_tests {
                 "infra/dev/pod-build.env",
                 "infra/cluster/manifests/boss-dev.yaml",
                 "infra/gate.sh",
+                "crates/core/boss-jobs/src/probe.rs",
+                "crates/core/boss-testing/src/scratch.rs",
+                "crates/core/boss-testing/src/test_db.rs",
             ] {
                 assert!(cited.contains(always), "{always} not cited: {cited:?}");
             }
-            let unlisted: Vec<String> = cited
-                .into_iter()
-                .filter(|p| !p.starts_with("crates/") && p.contains('/'))
-                .filter(|p| root.join(p).is_file())
-                .filter(|p| !listed.contains(p))
+            // The CLI's own files already select its pins through crate scope.
+            let unlisted: Vec<_> = cited
+                .difference(&listed)
+                .filter(|p| !p.starts_with("crates/orchestrators/boss-cli/"))
+                .filter(|p| p.as_str() == "CLAUDE.md" || (p.contains('/') && !p.starts_with('/')))
                 .collect();
             assert!(
                 unlisted.is_empty(),
@@ -24387,7 +25739,8 @@ pub(crate) mod wire_tests {
 
         /// Every path the START cites as an invariant's source: the first
         /// word inside `[...]` on an invariant's own line, and the path
-        /// after `read from ` on a `(... read from <path>)` line.
+        /// after `read from ` on a `(... read from <path>)` line. An
+        /// inline `(see …)` also points to the scratch implementation.
         fn cited_sources(start: &str) -> std::collections::BTreeSet<String> {
             let mut cited = std::collections::BTreeSet::new();
             for line in start.lines().map(str::trim) {
@@ -24398,6 +25751,12 @@ pub(crate) mod wire_tests {
                 } else if let Some((head, rest)) = line.split_once(" [")
                     && (line.starts_with("invariant:") || head.ends_with("  "))
                     && let Some(path) = rest.split([' ', ']']).next()
+                {
+                    cited.insert(path.to_string());
+                }
+                if let Some((_, rest)) = line.split_once(" (see ")
+                    && let Some((path, _)) = rest.split_once(')')
+                    && !path.contains(char::is_whitespace)
                 {
                     cited.insert(path.to_string());
                 }

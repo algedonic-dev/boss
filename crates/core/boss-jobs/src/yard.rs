@@ -666,6 +666,7 @@ fn dock_release_row(job: &Job, steps: &[Step]) -> Option<DockReleaseRow> {
             .unwrap_or_else(|| "no reason recorded".into());
         reasons.push(format!("Release step stopped by an operator: {why}"));
     }
+    reasons.extend(crate::car::car_stop(&job.metadata));
     if reasons.is_empty() {
         let receipt = crate::car::select_receipt(&car);
         let head = receipt
@@ -755,8 +756,11 @@ pub struct HeldCar {
     /// and on a payload from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<crate::car_release::Decision>,
-    /// The work identified by a recorded CHANGES verdict at a known
-    /// reviewed and held head (backlog 8493ca22).
+    /// What the car is owed next — a repair, a re-review, a first review,
+    /// a release, or a named releaser — read from its heads and verdicts
+    /// by [`held_car_owed`] (backlog 8493ca22). Filled by the yard status
+    /// and map handlers, which read the reviewer's run; `None` in the pure
+    /// read-model, when a fact is missing, and on an older payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed: Option<HeldCarOwed>,
     /// The release rule's own record of why it LEFT this car held — the
@@ -788,24 +792,103 @@ pub struct HeldCar {
     /// carrier is not evidence of a spent one — and on an older payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier_spent: Option<String>,
+    /// The car this car's work LANDED in, when only a person may end it
+    /// ([`crate::car_fold::landed_carriage`], backlog 36845335): it owes
+    /// main nothing and must not be released. Filled by the yard status
+    /// handler, which reads the carrier and its train; `None` in the pure
+    /// read-model, for every other car, and on an older payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_in: Option<LandedIn>,
 }
 
+/// Where a held car's work landed, and whether this viewer may close it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedIn {
+    /// The full id of the car that carried it.
+    pub carrier: String,
+    /// Why the close door would refuse this viewer, in its words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}
+
+/// What a held car is owed next, read from its heads and verdicts
+/// ([`held_car_owed`], backlog 8493ca22). On 2026-11-27 the dock read
+/// every recorded CHANGES as "awaiting repair" when 15 of 18 such cars
+/// had moved past it and were owed a re-review, and the cars owed a first
+/// review, a release or a named releaser were not told apart at all, so
+/// the dock's real constraint was invisible. Each class names who acts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HeldCarOwed {
+    /// The builder: a CHANGES verdict read the head the hold stands at.
     Repair,
+    /// A reviewer: the standing verdict read another head, or a RELEASE
+    /// whose run the step no longer names (a freed RELEASE is owed a fresh
+    /// review, [`crate::car_release::verdict_stands`]).
     ReReview,
+    /// A reviewer: the review step has no reviewer of record at all.
+    FirstReview,
+    /// The release: a RELEASE that still stands read the held head.
+    Release,
+    /// The named releaser ([`crate::car_release::reserved_for`]): no
+    /// reviewer is owed to a reserved car ([`crate::car_release::review_reserved`]).
+    Reserved,
 }
 
-/// PURE: what a held `car` is owed on its reviewer's `run` (the run its
-/// review step names, [`crate::car_release::dispatched_reviewer`]): a
-/// repair when that run's CHANGES read the head the hold stands at, a
-/// re-review when it read another, nothing otherwise (backlog 8493ca22).
-/// ONE judgement, read by the yard's held row and by the gates' feed
-/// ([`crate::station_feed`], backlog f70c4726), so the feed names, beside
-/// its count and never in it (6e5570d0), only cars the yard draws as owed
-/// a repair.
-pub fn held_car_owed(car: &Value, run: &Value) -> Option<HeldCarOwed> {
+impl HeldCarOwed {
+    /// Every class, in the order the dock counts them.
+    pub const ALL: [HeldCarOwed; 5] = [
+        HeldCarOwed::Repair,
+        HeldCarOwed::ReReview,
+        HeldCarOwed::FirstReview,
+        HeldCarOwed::Release,
+        HeldCarOwed::Reserved,
+    ];
+
+    /// The words the dock's count uses: "3 owed a repair".
+    pub fn label(self) -> &'static str {
+        match self {
+            HeldCarOwed::Repair => "owed a repair",
+            HeldCarOwed::ReReview => "owed a re-review",
+            HeldCarOwed::FirstReview => "owed a first review",
+            HeldCarOwed::Release => "owed a release",
+            HeldCarOwed::Reserved => "reserved for a named releaser",
+        }
+    }
+}
+
+/// PURE: what a held `car` is owed, read from its heads and verdicts
+/// (backlog 8493ca22). `run` is the packet of the car's reviewer of
+/// record ([`crate::car_release::reviewer_of_record`]: the run the review
+/// step names, else the run `boss step release` freed it from), or, when
+/// that run ended without a verdict, the run whose verdict it hid
+/// ([`crate::car_release::newest_verdict_run`], backlog 44e257f0), or
+/// `None` when the caller could not read it.
+///
+/// - a repair when a CHANGES read the head the hold stands at, whoever
+///   releases the car after it;
+/// - reserved when the review step names a releaser;
+/// - a first review when the step has no reviewer of record;
+/// - a re-review when the standing verdict, CHANGES or RELEASE, read
+///   another head, or the RELEASE's run was freed from the step
+///   (ab9cd9be: car 51a5d09e, released at an older head, read nothing);
+/// - a re-review too when that RELEASE is spent
+///   ([`crate::car_release::release_spent`]) and the later hold names a
+///   head: the dispatch door admits a fresh review there;
+/// - a release when a standing RELEASE read the held head;
+/// - nothing when a spent RELEASE's later hold names no head: it waits for
+///   that hold's own reason, which the row's release refusal gives;
+/// - nothing when a fact is missing: an unread or foreign run, a run with
+///   no verdict yet, an unrecorded or abbreviated head. An unread run is
+///   not a car owed nothing, and never a first review.
+///
+/// ONE judgement, read by the yard's held row, the dock's count
+/// ([`crate::regions`]) and the gates' feed ([`crate::station_feed`],
+/// backlog f70c4726), so the feed names, beside its count and never in it
+/// (6e5570d0), only cars the yard draws as owed a repair. It used to read
+/// the run the step names now, so a car whose reviewer's claim was freed
+/// after its CHANGES read no repair at all (6618b3c6: car 0966b9e0).
+pub fn held_car_owed(car: &Value, run: Option<&Value>) -> Option<HeldCarOwed> {
     use crate::car_release::{self, REVIEW_KEY};
     let text = |v: &Value, pointer: &str| -> Option<String> {
         v.pointer(pointer)
@@ -816,22 +899,233 @@ pub fn held_car_owed(car: &Value, run: &Value) -> Option<HeldCarOwed> {
     };
     let hold = car_release::holdable(car).ok()?;
     stranded::marked(hold.get("metadata")?, "hold")?;
+    let reserved = car_release::reserved_for(car).is_some();
+    let Some(of_record) = car_release::reviewer_of_record(car) else {
+        return Some(if reserved {
+            HeldCarOwed::Reserved
+        } else {
+            HeldCarOwed::FirstReview
+        });
+    };
+    let run = run?;
+    let run_id = run.get("id")?.as_str()?;
     let review = run.get("metadata")?.get(REVIEW_KEY)?;
-    let run_id = car_release::dispatched_reviewer(car)?;
-    if text(run, &format!("/metadata/{REVIEW_KEY}/verdict")).as_deref() != Some("changes")
-        || run.get("kind").and_then(Value::as_str) != Some("agent-run")
+    let verdict = text(run, &format!("/metadata/{REVIEW_KEY}/verdict"))?;
+    if run.get("kind").and_then(Value::as_str) != Some("agent-run")
+        || (run_id != of_record && !car_release::opened_on_review(run, car.get("id")?.as_str()?))
         || review.get("car") != car.get("id")
         || car_release::builder_run(car) == Some(run_id)
     {
         return None;
     }
-    match car_release::reviewed_head_matches(
-        car_release::hold_sha(car)?,
-        &text(run, &format!("/metadata/{REVIEW_KEY}/reviewed_sha"))?,
-    ) {
-        Some(true) => Some(HeldCarOwed::Repair),
-        Some(false) => Some(HeldCarOwed::ReReview),
-        None => None,
+    let at_held_head = || {
+        car_release::reviewed_head_matches(
+            car_release::hold_sha(car)?,
+            &text(run, &format!("/metadata/{REVIEW_KEY}/reviewed_sha"))?,
+        )
+    };
+    match verdict.as_str() {
+        "changes" => match at_held_head()? {
+            true => Some(HeldCarOwed::Repair),
+            false if reserved => Some(HeldCarOwed::Reserved),
+            false => Some(HeldCarOwed::ReReview),
+        },
+        car_release::RELEASE if reserved => Some(HeldCarOwed::Reserved),
+        car_release::RELEASE if !car_release::verdict_stands(car, run_id, &verdict) => {
+            Some(HeldCarOwed::ReReview)
+        }
+        car_release::RELEASE if car_release::release_spent(car, run_id) => {
+            car_release::hold_sha(car).map(|_| HeldCarOwed::ReReview)
+        }
+        car_release::RELEASE => match at_held_head()? {
+            true => Some(HeldCarOwed::Release),
+            false => Some(HeldCarOwed::ReReview),
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod held_car_owed_tests {
+    use super::{HeldCarOwed, held_car_owed};
+    use serde_json::{Value, json};
+
+    const CAR: &str = "c0ffee00-0000-4000-8000-000000000000";
+    const BUILDER: &str = "b0b0b0b0-0000-4000-8000-000000000000";
+    const REVIEWER: &str = "5eed5eed-0000-4000-8000-000000000000";
+    const H1: &str = "1111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222";
+
+    /// A car held at `H1` whose review step names `REVIEWER`.
+    fn car() -> Value {
+        json!({"id": CAR, "kind": "ship-a-change",
+               "metadata": {"branch": "feat/x", "agent_run": BUILDER},
+               "steps": [{"spec_slug": "review", "title": crate::car::REVIEW,
+                          "status": "active",
+                          "metadata": {"hold": "review required", "hold_sha": H1,
+                                       "agent_run": REVIEWER}}]})
+    }
+
+    fn run(verdict: &str, reviewed: &str) -> Value {
+        json!({"id": REVIEWER, "kind": "agent-run",
+               "metadata": {"review": {"car": CAR, "verdict": verdict,
+                                       "reviewed_sha": reviewed}}})
+    }
+
+    /// The reviewer's claim freed by `boss step release`: the step names
+    /// no run, and its release record names the one it freed.
+    fn freed(mut car: Value) -> Value {
+        let md = &mut car["steps"][0]["metadata"];
+        md["agent_run"] = Value::Null;
+        md[crate::step_release::KEY] = json!({crate::step_release::FROM_RUN: REVIEWER});
+        car
+    }
+
+    /// A release `REVIEWER` already gave, under a hold placed after it.
+    fn released_then_held(mut car: Value) -> Value {
+        car["steps"][0]["metadata"][crate::car::RELEASE] = json!({"sha": H1, "review": REVIEWER});
+        car
+    }
+
+    fn reserved(mut car: Value) -> Value {
+        car["steps"][0]["metadata"][crate::car::RELEASER] = json!("emp-david");
+        car
+    }
+
+    /// Each class the item names, from the record (backlog 8493ca22):
+    /// re-review, repair, first review, release, reserved.
+    #[test]
+    fn a_held_car_reads_every_owed_class_from_its_heads_and_verdicts() {
+        let unreviewed = {
+            let mut car = car();
+            car["steps"][0]["metadata"]["agent_run"] = Value::Null;
+            car
+        };
+        let cases: [(&str, Value, Option<Value>, Option<HeldCarOwed>); 13] = [
+            (
+                "changes at the held head",
+                car(),
+                Some(run("changes", H1)),
+                Some(HeldCarOwed::Repair),
+            ),
+            (
+                "changes at an older head",
+                car(),
+                Some(run("changes", H2)),
+                Some(HeldCarOwed::ReReview),
+            ),
+            // 6618b3c6: car 0966b9e0, freed after its CHANGES, read no repair.
+            (
+                "freed changes at the held head",
+                freed(car()),
+                Some(run("changes", H1)),
+                Some(HeldCarOwed::Repair),
+            ),
+            (
+                "release at the held head",
+                car(),
+                Some(run("release", H1)),
+                Some(HeldCarOwed::Release),
+            ),
+            // ab9cd9be: car 51a5d09e, released at an older head, read null.
+            (
+                "release at an older head",
+                car(),
+                Some(run("release", H2)),
+                Some(HeldCarOwed::ReReview),
+            ),
+            // A freed RELEASE no longer stands (car_release::verdict_stands).
+            (
+                "freed release at the held head",
+                freed(car()),
+                Some(run("release", H1)),
+                Some(HeldCarOwed::ReReview),
+            ),
+            // Its release is spent (car_release::release_spent), so the
+            // dispatch door admits a fresh review at the same head.
+            (
+                "released at the held head, then held again",
+                released_then_held(car()),
+                Some(run("release", H1)),
+                Some(HeldCarOwed::ReReview),
+            ),
+            (
+                "no reviewer of record",
+                unreviewed.clone(),
+                None,
+                Some(HeldCarOwed::FirstReview),
+            ),
+            (
+                "no reviewer, reserved",
+                reserved(unreviewed),
+                None,
+                Some(HeldCarOwed::Reserved),
+            ),
+            (
+                "release, reserved",
+                reserved(car()),
+                Some(run("release", H1)),
+                Some(HeldCarOwed::Reserved),
+            ),
+            (
+                "older changes, reserved",
+                reserved(car()),
+                Some(run("changes", H2)),
+                Some(HeldCarOwed::Reserved),
+            ),
+            // A repair is the builder's whoever releases after it.
+            (
+                "changes at the held head, reserved",
+                reserved(car()),
+                Some(run("changes", H1)),
+                Some(HeldCarOwed::Repair),
+            ),
+            // A run named and not read is not a car owed nothing, and
+            // never a first review.
+            ("reviewer named, run unread", car(), None, None),
+        ];
+        for (case, car, run, expected) in cases {
+            assert_eq!(held_car_owed(&car, run.as_ref()), expected, "{case}");
+        }
+    }
+
+    /// A missing or foreign fact answers nothing, never a class.
+    #[test]
+    fn a_held_car_with_a_missing_fact_is_owed_nothing_judged() {
+        let mut foreign = run("changes", H1);
+        foreign["metadata"]["review"]["car"] = json!("22222222-0000-4000-8000-000000000000");
+        let mut other_run = run("changes", H1);
+        other_run["id"] = json!("77777777-0000-4000-8000-000000000000");
+        let mut builder_reviewed = car();
+        builder_reviewed["steps"][0]["metadata"]["agent_run"] = json!(BUILDER);
+        let mut builder_run = run("changes", H1);
+        builder_run["id"] = json!(BUILDER);
+        let mut unheld = car();
+        unheld["steps"][0]["metadata"]["hold"] = Value::Null;
+        let mut no_head = car();
+        no_head["steps"][0]["metadata"]["hold_sha"] = json!("");
+        let mut short_head = car();
+        short_head["steps"][0]["metadata"]["hold_sha"] = json!(&H1[..8]);
+        let mut held_on_no_head = released_then_held(car());
+        held_on_no_head["steps"][0]["metadata"]["hold_sha"] = Value::Null;
+        let in_flight = json!({"id": REVIEWER, "kind": "agent-run", "metadata": {}});
+        for (case, car, run) in [
+            ("a review of another car", car(), foreign),
+            ("a run other than the one recorded", car(), other_run),
+            ("the builder's own run", builder_reviewed, builder_run),
+            ("a car no longer held", unheld, run("changes", H1)),
+            ("no recorded hold head", no_head, run("changes", H1)),
+            ("an abbreviated hold head", short_head, run("release", H1)),
+            (
+                "released, then held on no head",
+                held_on_no_head,
+                run("release", H1),
+            ),
+            ("a review with no verdict yet", car(), in_flight),
+            ("a verdict outside the two", car(), run("maybe", H1)),
+        ] {
+            assert_eq!(held_car_owed(&car, Some(&run)), None, "{case}");
+        }
     }
 }
 
@@ -922,6 +1216,19 @@ pub fn car_hold_reason(steps: &[Step]) -> Option<String> {
     crate::stranded::marked(&find_step(steps, &REVIEW)?.metadata, "hold")
 }
 
+/// The stop on the car itself, on a car whose protocol gives it a Release
+/// step. Boarding refuses such a car while its stop stands, and a car with
+/// no such step boards whatever is written there
+/// ([`crate::car_release::boards_on_its_release`]), so the dock says
+/// nothing of that one (backlog 0c35b081).
+fn car_stop_before_release(job: &Job, steps: &[Step]) -> Option<String> {
+    steps
+        .iter()
+        .any(|step| step.spec_slug.as_deref() == Some(crate::eligibility::RELEASE_STEP))
+        .then(|| crate::car::car_stop(&job.metadata))
+        .flatten()
+}
+
 /// These steps with the `hold` marker taken off every one of them — the
 /// question "would this car be on the dock if nobody had held it?".
 ///
@@ -990,8 +1297,13 @@ pub fn dock_lanes(dock_cars: &[(Job, Vec<Step>)]) -> (Vec<DockCar>, Vec<HeldCar>
     let mut parked: Vec<DockCar> = Vec::new();
     let mut held: Vec<HeldCar> = Vec::new();
     for (job, steps) in dock_cars {
-        let brake = car_hold_reason(steps)
-            .map(|r| (r, CarHoldKind::Operator))
+        // Both, when both stand: lifting the hold leaves the stop.
+        let stopped = car_hold_reason(steps)
+            .into_iter()
+            .chain(car_stop_before_release(job, steps))
+            .collect::<Vec<_>>();
+        let brake = (!stopped.is_empty())
+            .then(|| (stopped.join("; "), CarHoldKind::Operator))
             .or_else(|| {
                 crate::dock_red::regate_red(&job.metadata)
                     .map(|r| (r.reason(), CarHoldKind::RegateRed))
@@ -1006,6 +1318,7 @@ pub fn dock_lanes(dock_cars: &[(Job, Vec<Step>)]) -> (Vec<DockCar>, Vec<HeldCar>
                 auto_release: car_auto_release(steps),
                 folded_into: car_folded_into(steps),
                 carrier_spent: None,
+                landed_in: None,
             }),
             None => parked.push(dock_car(job)),
         }
@@ -2881,19 +3194,27 @@ fn queued_gates(
         .iter()
         .filter(|(g, steps)| g.status == JobStatus::Open && gate_run_verdict(steps).is_none())
         .filter(|(g, _)| queued_for_a_slot(g))
+        .filter(|(g, _)| !crate::gate_move::succeeded(g, gate_runs))
         .filter_map(|(g, _)| {
             if crate::gate_reservation::durable_presence(&g.metadata) {
-                let receipt = acceptances
+                // Its own acceptance, or the one it inherited when it was
+                // moved here from another host: BOTH halves of the key, so
+                // a tie is broken as before the move (review 2504a449 F1).
+                let (stamp, tie) = acceptances
                     .iter()
                     .find(|r| r.job_id == g.id)
-                    .filter(|r| crate::gate_reservation::acceptance(g, r).is_ok());
-                let stamp = receipt
-                    .map(|r| {
-                        r.applied_at
-                            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-                    })
-                    .unwrap_or_default();
-                Some((stamp, g.id.to_string(), g, true))
+                    .and_then(|r| crate::gate_move::line_key(g, r).ok())
+                    .map_or_else(
+                        || (String::new(), g.id.to_string()),
+                        |key| {
+                            let nanos = chrono::SecondsFormat::Nanos;
+                            (
+                                key.accepted_at.to_rfc3339_opts(nanos, true),
+                                key.accepted_as.to_string(),
+                            )
+                        },
+                    );
+                Some((stamp, tie, g, true))
             } else {
                 let stamp = meta_str(&g.metadata, QUEUED_AT).filter(|s| !s.is_empty())?;
                 let branch = meta_str(&g.metadata, "branch").filter(|s| !s.is_empty())?;
@@ -3143,26 +3464,144 @@ pub fn gates_with_acceptances(
 /// branch being re-gated right now is in the SLOTS, not the garage, so a
 /// still-running retry is only kept as latest when it is the sole run.
 /// Sorted by branch for a stable render.
+///
+/// This is the garage before any red's park item is read: every red is
+/// rework. The yard reads the items and calls [`garage_and_settled`].
 pub fn garage(gate_runs: &[(Job, Vec<Step>)], settled_branches: &[String]) -> Vec<GaragedCar> {
-    let mut out: Vec<GaragedCar> = unsettled_latest(gate_runs, settled_branches)
+    garage_and_settled(gate_runs, settled_branches, &[]).0
+}
+
+/// A red the garage no longer counts because the backlog item it was
+/// built for has CLOSED (or been cancelled) — the work was done another
+/// way, folded, or declined (backlog 730c3985). Shown apart rather than
+/// dropped, the way a retired red keeps its marker: the red happened,
+/// and the item's close is the fact that says nobody owes its rework.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledRed {
+    pub branch: String,
+    /// The failing check the verdict named, as [`GaragedCar`] carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_check: Option<String>,
+    /// When the red gate-run opened, as [`opened_since`] reads it.
+    pub since: String,
+    /// The red gate-run packet.
+    pub packet_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    /// The item the run parked for ([`park_item_of`]).
+    pub item: String,
+    /// `closed` or `cancelled` — the item's status as read.
+    pub item_status: String,
+    /// The item's close: its `metadata.closed_at` instant when stamped,
+    /// else its `closed_on` date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
+    /// The item's recorded `outcome` (completed, stale, duplicate, …),
+    /// when its close recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+/// The item a gate-run was built for, as `boss gate` stamps it on the
+/// run: `park_backlog_item`, else `park_partial_item` (a partial car's
+/// parent — when the parent closes, no piece of it is owed either).
+/// `None` for a run that names neither (`--park-no-item`, `--park-design`,
+/// or a bare gate): such a red is settled only the older ways.
+pub fn park_item_of(g: &Job) -> Option<&str> {
+    [crate::car::PARK_BACKLOG_ITEM, crate::car::PARK_PARTIAL_ITEM]
         .into_iter()
-        .filter_map(|(branch, g, steps)| {
-            let verdict = gate_run_verdict(steps)?;
-            // Only a JUDGED red is rework. Green is fixed; lost and
-            // unreadable were never judged (they are [`limbo`]); an
-            // in-flight run has no verdict and was filtered above.
-            (verdict == "failed").then(|| GaragedCar {
+        .find_map(|key| {
+            meta_str(&g.metadata, key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// The JUDGED reds: the latest run per unsettled branch whose verdict is
+/// `failed`. Green is fixed; lost and unreadable were never judged (they
+/// are [`limbo`]); an in-flight run has no verdict.
+fn latest_reds<'a>(
+    gate_runs: &'a [(Job, Vec<Step>)],
+    settled_branches: &[String],
+) -> impl Iterator<Item = (&'a str, &'a Job, &'a [Step])> {
+    unsettled_latest(gate_runs, settled_branches)
+        .into_iter()
+        .filter(|(_, _, steps)| gate_run_verdict(steps) == Some("failed"))
+}
+
+/// The items every red the garage would hold was built for — what the
+/// yard handler reads before it calls [`garage_and_settled`]. Distinct,
+/// in no promised order.
+pub fn garage_item_ids(gate_runs: &[(Job, Vec<Step>)], settled_branches: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = latest_reds(gate_runs, settled_branches)
+        .filter_map(|(_, g, _)| park_item_of(g))
+        .map(str::to_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// The garage, and the reds its items' closes settled (backlog
+/// 730c3985). `items` is what the caller READ of the reds' park items: a
+/// red whose item is in it and closed or cancelled is a [`SettledRed`];
+/// every other red — its item open, absent from `items` because the read
+/// failed or the caller's scope does not admit it, or naming no item —
+/// stays in the garage. An item nobody could read settles nothing: the
+/// red is shown as rework rather than hidden on a guess.
+///
+/// Measured 2026-12-24: 11 of the garage's 24 reds were built for an
+/// item that had closed, including its oldest. A red never parks, so no
+/// car settles it; none records a landed successor for `boss gate
+/// --retire --superseded-by`; and the build queue no longer holds the
+/// item, so no builder would ever rework it. Both lists sorted by branch.
+pub fn garage_and_settled(
+    gate_runs: &[(Job, Vec<Step>)],
+    settled_branches: &[String],
+    items: &[Job],
+) -> (Vec<GaragedCar>, Vec<SettledRed>) {
+    let closed_item = |id: &str| {
+        items
+            .iter()
+            .filter(|i| matches!(i.status, JobStatus::Closed | JobStatus::Cancelled))
+            .find(|i| i.id.to_string() == id)
+    };
+    let mut garaged = Vec::new();
+    let mut settled = Vec::new();
+    for (branch, g, steps) in latest_reds(gate_runs, settled_branches) {
+        match park_item_of(g).and_then(closed_item) {
+            Some(item) => settled.push(SettledRed {
+                branch: branch.to_string(),
+                failed_check: failing_check(steps),
+                since: opened_since(g),
+                packet_id: g.id.to_string(),
+                sha: sha_of(g),
+                item: item.id.to_string(),
+                item_status: if item.status == JobStatus::Cancelled {
+                    "cancelled"
+                } else {
+                    "closed"
+                }
+                .to_string(),
+                closed_at: meta_str(&item.metadata, "closed_at")
+                    .map(str::to_string)
+                    .or_else(|| item.closed_on.map(|d| d.to_string())),
+                outcome: meta_str(&item.metadata, crate::job_outcome::OUTCOME_KEY)
+                    .map(str::to_string),
+            }),
+            None => garaged.push(GaragedCar {
                 branch: branch.to_string(),
                 failed_check: failing_check(steps),
                 failed_line: failed_line(steps),
                 since: opened_since(g),
                 packet_id: g.id.to_string(),
                 sha: sha_of(g),
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| a.branch.cmp(&b.branch));
-    out
+            }),
+        }
+    }
+    garaged.sort_by(|a, b| a.branch.cmp(&b.branch));
+    settled.sort_by(|a, b| a.branch.cmp(&b.branch));
+    (garaged, settled)
 }
 
 /// The gate exit: cars whose most-recent gate-run was never judged —
@@ -3195,6 +3634,19 @@ pub fn limbo(gate_runs: &[(Job, Vec<Step>)], settled_branches: &[String]) -> Vec
     out.sort_by(|a, b| a.branch.cmp(&b.branch));
     out
 }
+
+/// Every metadata key the yard reads of a car: the branch and the names
+/// it was re-railed off ([`settled_car_branches`]), and its siding
+/// ([`landing::sidings`]). The yard's car read asks for these alone, so a
+/// rule here that reads another key of a car must add it:
+/// `the_yard_answers_the_same_from_the_cars_it_reads_and_the_whole_cars`.
+pub const CAR_KEYS: [&str; 3] = ["branch", "rerail_origins", "delivery_channel"];
+
+/// How many cars one statement of that read answers with. Each page of a
+/// list sorts and counts every car again, and the yard keeps them all, so
+/// it asks for them together (backlog aad6c5db). Past this many it turns a
+/// page, as any list does.
+pub const CARS_AT_ONCE: i64 = 10_000;
 
 /// The branches [`garage`] and [`limbo`] drop because no car awaits
 /// them any longer: a CLOSED car's own branch, whose work settled, and
@@ -3252,6 +3704,57 @@ pub fn awaits_nothing(
         })
 }
 
+/// The branches a closed run of which awaits nothing: settled, and
+/// carried by a car once trimmed, as [`awaits_nothing`] asks of the
+/// two sets. One list, so a query needs one bind and no copy of what
+/// makes a branch settled or claimed. Sorted, each named once.
+pub fn spent_branches(
+    claimed: &std::collections::HashSet<&str>,
+    settled: &std::collections::HashSet<&str>,
+) -> Vec<String> {
+    let mut spent: Vec<String> = settled
+        .iter()
+        .filter(|b| claimed.contains(b.trim()))
+        .map(|b| b.to_string())
+        .collect();
+    spent.sort_unstable();
+    spent
+}
+
+/// Whether the row alone shows, with no reading of its immutable source,
+/// that the yard keeps nothing of this gate-run: the half of
+/// [`stranded::is_train_gate`] and [`awaits_nothing`] a query can ask
+/// (`JobFilter::unawaited_gate_runs`; backlog aad6c5db). `true` here
+/// implies one of those two, so a read narrowed by it loses no run the
+/// yard keeps. `false` decides nothing.
+///
+/// - A run with no `gate_submission` is its own source, so its
+///   `train_gate` is the word [`stranded::is_train_gate`] reads. With
+///   one, the source must first be proven bound, which is Rust's to do.
+/// - A closed run on a spent branch awaits nothing when it is its own
+///   source, or when its submission names the same branch: then a
+///   readable source names a claimed branch, and an unreadable one is
+///   no unparked green either.
+///
+/// The Postgres adapter spells this in SQL (`unawaited_gate_runs_sql`);
+/// `held_gate_runs_pg.rs` holds the two equal over odd metadata.
+pub fn unawaited_on_its_row(gate_run: &Job, spent: &[String]) -> bool {
+    let metadata = &gate_run.metadata;
+    let submission = metadata.get(crate::gate_reservation::SUBMISSION);
+    let train_gate =
+        submission.is_none() && metadata.get("train_gate").and_then(Value::as_bool) == Some(true);
+    let settled = gate_run.status == JobStatus::Closed
+        && meta_str(metadata, "branch").is_some_and(|b| {
+            spent.iter().any(|s| s == b)
+                && submission.is_none_or(|s| {
+                    s.get("source")
+                        .and_then(|source| meta_str(source, "branch"))
+                        == Some(b)
+                })
+        });
+    train_gate || settled
+}
+
 /// The latest gate-run per branch, minus the branches whose car has
 /// settled — the one grouping [`garage`] and [`limbo`] both partition,
 /// so the two cannot disagree about which run is a branch's current
@@ -3298,9 +3801,11 @@ fn unsettled_latest<'a>(
         // renders on the train card and strikes the cars aboard. It is
         // no car awaiting rework (garage) and no car nobody judged
         // (limbo) — the held lane makes the same exclusion for a green.
-        // Main's full gate is main's verdict the same way (77596188).
+        // Main's full gate is main's verdict the same way (77596188), and
+        // a measurement's is a reading and no word on the change.
         if crate::stranded::is_train_gate(&g.metadata)
             || crate::full_gate_on_main::is_main_gate(&g.metadata)
+            || crate::stranded::is_measurement(&g.metadata)
         {
             continue;
         }
@@ -3488,6 +3993,12 @@ pub struct YardStatus {
     pub gates: Gates,
     /// Cars whose latest gate-run is red — waiting for rework.
     pub garage: Vec<GaragedCar>,
+    /// Reds the garage does not count because the item each was built
+    /// for has closed — shown apart, with the item and its close
+    /// ([`garage_and_settled`], backlog 730c3985). Absent on an older
+    /// payload → empty.
+    #[serde(default)]
+    pub settled_reds: Vec<SettledRed>,
     /// Cars whose latest gate-run was never judged — the gate exit.
     /// Absent on an older payload → empty.
     #[serde(default)]
@@ -3597,6 +4108,11 @@ pub struct YardInputs<'a> {
     /// Branches whose car reached a terminal; the garage drops these,
     /// since settled work is not awaiting rework.
     pub settled_car_branches: &'a [String],
+    /// The packets the garage reds' park items name ([`garage_item_ids`]),
+    /// as this caller's scope reads them. A red whose item is closed here
+    /// moves to `settled_reds`; one whose item is missing here (unread,
+    /// out of scope) stays in the garage. Empty: every red is rework.
+    pub red_items: &'a [Job],
     /// pr-train Jobs whose outcome is `arrived`, the population every
     /// in-flight train's ETA is measured against. A SEPARATE read from
     /// `closed_trains` on purpose: the recent window is overwhelmingly
@@ -3611,7 +4127,8 @@ pub struct YardInputs<'a> {
     /// The ship-a-change window the handler already reads for
     /// `car_branches` — the sidings lane looks a train's `boarded_jobs`
     /// up in it for each car's `delivery_channel`. A boarded car outside
-    /// it gets no row rather than a guessed siding.
+    /// it gets no row rather than a guessed siding. The handler reads
+    /// them with [`CAR_KEYS`] alone of their metadata.
     pub cars: &'a [Job],
     /// The converge packets each channel's landing is read from — the
     /// newest [`landing::CONVERGE_WINDOW`] of the cluster converge and of
@@ -3662,6 +4179,7 @@ pub fn build_status_for(
         gate_acceptances,
         car_branches,
         settled_car_branches,
+        red_items,
         arrived_trains,
         now,
         cars,
@@ -3747,6 +4265,7 @@ pub fn build_status_for(
         floor: gate_floor(policy, gate_runs, &gates.queued),
         ..gates
     };
+    let (garage, settled_reds) = garage_and_settled(gate_runs, settled_car_branches, red_items);
     YardStatus {
         gate_queue_supervision: crate::gate_queue_observation::unknown(
             "resident supervision has not been read",
@@ -3760,7 +4279,8 @@ pub fn build_status_for(
         held: held_greens(gate_runs, car_branches),
         held_cars,
         gates,
-        garage: garage(gate_runs, settled_car_branches),
+        garage,
+        settled_reds,
         limbo: limbo(gate_runs, settled_car_branches),
         policy: policy_thresholds(policy),
         sidings,
@@ -6070,6 +6590,10 @@ mod tests {
         let row = dock_release_row(&job, &steps).expect("released car still stands on the dock");
         assert_eq!(row.car.branch.as_deref(), Some("fix/phased"));
         assert_eq!(row.reasons, ["Released at gated head 11111111"]);
+
+        job.metadata[crate::car::OPERATOR_STOP] = json!(true);
+        let stopped = dock_release_row(&job, &steps).expect("stopped car still stands on the dock");
+        assert_eq!(stopped.reasons, ["car is stopped by an operator"]);
     }
 
     #[test]
@@ -6210,6 +6734,97 @@ mod tests {
         steps[1].metadata = json!({"operator_stop": true});
         let stopped = dock_release_row(&job, &steps).unwrap();
         assert_eq!(stopped.reasons, both.reasons[1..]);
+    }
+
+    #[test]
+    fn the_dock_shows_a_car_stop_beside_its_release_step_hold() {
+        let (mut job, mut steps) = car("fix/phased", review(json!({})));
+        steps[0].status = StepStatus::Completed;
+        let mut release = Step::new(job.id, "task", "Release", 1);
+        release.spec_slug = Some("release".into());
+        release.status = StepStatus::Active;
+        release.metadata = json!({"hold": "wait for release"});
+        steps.push(release);
+
+        assert_eq!(
+            dock_release_row(&job, &steps).unwrap().reasons,
+            ["Release step held: wait for release"]
+        );
+
+        job.metadata[crate::car::OPERATOR_STOP] = json!(true);
+        assert_eq!(
+            dock_release_row(&job, &steps).unwrap().reasons,
+            [
+                "Release step held: wait for release",
+                "car is stopped by an operator",
+            ]
+        );
+        steps[1].metadata = json!({});
+        // Any shape is a brake, and one that says nothing adds nothing.
+        for silent in [
+            json!(true),
+            json!(false),
+            json!(null),
+            json!(" "),
+            json!({"reason": " "}),
+        ] {
+            job.metadata[crate::car::OPERATOR_STOP] = silent;
+            assert_eq!(
+                dock_release_row(&job, &steps).unwrap().reasons,
+                ["car is stopped by an operator"]
+            );
+        }
+        // What the stop door records, and a reason written alone.
+        for (stop, said) in [
+            (
+                json!({"id": "6c1f0f0e-0000-4000-8000-000000000000", "by": "emp-ops",
+                       "reason": "wait for the inspection"}),
+                "car is stopped by an operator (emp-ops): wait for the inspection",
+            ),
+            (
+                json!("wait for the inspection"),
+                "car is stopped by an operator: wait for the inspection",
+            ),
+        ] {
+            job.metadata[crate::car::OPERATOR_STOP] = stop;
+            assert_eq!(dock_release_row(&job, &steps).unwrap().reasons, [said]);
+        }
+    }
+
+    /// A car stopped while its review is still open is drawn held, not
+    /// parked, exactly when boarding would refuse it (backlog 0c35b081,
+    /// review 2d627913).
+    #[test]
+    fn the_dock_holds_a_stopped_car_whose_review_is_still_open() {
+        let stop = json!({"by": "emp-ops", "reason": "wait for the inspection"});
+        let said = "car is stopped by an operator (emp-ops): wait for the inspection";
+        for (review_md, phased, reason) in [
+            (json!({}), true, Some(said.to_string())),
+            (
+                json!({"hold": "needs review"}),
+                true,
+                Some(format!("needs review; {said}")),
+            ),
+            (json!({}), false, None),
+        ] {
+            let (mut job, mut steps) = car("fix/stopped", review(review_md));
+            job.metadata[crate::car::OPERATOR_STOP] = stop.clone();
+            if phased {
+                let mut release = Step::new(job.id, "task", "Release", 1);
+                release.spec_slug = Some(crate::eligibility::RELEASE_STEP.into());
+                steps.push(release);
+            }
+            let mut seen = serde_json::to_value(&job).unwrap();
+            seen["steps"] = serde_json::to_value(&steps).unwrap();
+            assert_eq!(
+                crate::car_release::boards_on_its_release(&seen, "").is_err(),
+                phased,
+                "case error: boarding judges otherwise"
+            );
+            let (parked, held) = dock_lanes(&[(job, steps)]);
+            assert_eq!(held.first().map(|car| car.reason.clone()), reason);
+            assert_eq!(parked.is_empty(), reason.is_some());
+        }
     }
 
     #[test]
@@ -6391,6 +7006,57 @@ mod tests {
     /// by `a_stranded_green_carries_its_packet_and_head`.
     fn stranded_branches(out: &[StrandedGreen]) -> Vec<&str> {
         out.iter().map(|s| s.branch.as_str()).collect()
+    }
+
+    /// A measurement is never a branch's latest word, and is no lane's
+    /// itself, whatever it said (review c12eba33 F1 and F2).
+    #[test]
+    fn a_measurement_hides_no_change_and_stands_in_no_lane() {
+        let run = |stamp: &str, verdict: &str, measured: bool| {
+            let mut source = json!({"branch": "fix/real"});
+            if measured {
+                source["measurement_only"] =
+                    crate::stranded::measurement_declaration("Is this red a flake?").unwrap();
+            }
+            let mut metadata = crate::stranded::tests::resident_green(source);
+            metadata["opened_at"] = json!(stamp);
+            let mut row = gate_run("fix/real", metadata);
+            row.status = JobStatus::Closed;
+            let mut step = Step::new(row.id, "task", "Record the receipt", 0);
+            step.status = boss_core::job::StepStatus::Completed;
+            step.metadata = json!({"verdict": verdict});
+            (row, vec![step])
+        };
+        let lanes = |runs: &[(Job, Vec<Step>)]| {
+            [
+                garage(runs, &[]).len(),
+                limbo(runs, &[]).len(),
+                stranded_greens(runs, &[]).len(),
+                held_greens(runs, &[]).len(),
+            ]
+        };
+        let real = |verdict: &str| run("2026-10-16T10:00:00Z", verdict, false);
+        for (verdict, stands) in [
+            ("failed", [1, 0, 0, 0]),
+            ("lost", [0, 1, 0, 0]),
+            ("refused", [0, 1, 0, 0]),
+            ("green", [0, 0, 1, 0]),
+        ] {
+            assert_eq!(lanes(&[real(verdict)]), stands, "{verdict} alone");
+            for reading in ["green", "failed", "lost", "refused", "unreadable"] {
+                let measured = run("2026-10-16T12:00:00Z", reading, true);
+                let alone = lanes(std::slice::from_ref(&measured));
+                assert_eq!(alone, [0; 4], "measured {reading}");
+                assert_eq!(
+                    lanes(&[real(verdict), measured]),
+                    stands,
+                    "{verdict}, then measured {reading}"
+                );
+            }
+        }
+        // The control: an ordinary later gate is the branch's latest word.
+        let later = run("2026-10-16T12:00:00Z", "green", false);
+        assert_eq!(lanes(&[real("failed"), later]), [0, 0, 1, 0]);
     }
 
     #[test]
@@ -7823,6 +8489,113 @@ mod tests {
         assert_eq!(garage(&runs, &[]).len(), 1);
     }
 
+    /// Backlog 730c3985, measured 2026-12-24: of 24 garage reds, 11
+    /// belonged to a backlog item that had CLOSED — done another way,
+    /// folded, or declined. A red never parks, so no car settles it, and
+    /// none records a landed successor for `--retire --superseded-by`;
+    /// they stood as rework nobody owed. The red's own park item settles
+    /// it: closed or cancelled, the red leaves the garage and is shown
+    /// apart, naming the item and its close. An item that is open, or
+    /// that this read did not answer for, settles nothing.
+    #[test]
+    fn a_red_whose_park_item_closed_is_settled_apart_from_the_garage() {
+        let red = |branch: &str, key: &str, item: &str| {
+            let mut g = gate_run_on(branch, 4);
+            if !key.is_empty() {
+                g.metadata[key] = json!(item);
+            }
+            (
+                g,
+                vec![verdict_step(
+                    "failed",
+                    json!([{"name": "test", "result": "fail"}]),
+                )],
+            )
+        };
+        let item = |status: JobStatus, metadata: Value| {
+            let mut j = train(vec![], metadata);
+            j.kind = "backlog-item".into();
+            j.status = status;
+            j.closed_on = (status != JobStatus::Open)
+                .then(|| chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap());
+            j
+        };
+        let closed = item(
+            JobStatus::Closed,
+            json!({"closed_at": "2026-12-03T16:59:29Z", "outcome": "completed"}),
+        );
+        let cancelled = item(JobStatus::Cancelled, json!({}));
+        let open = item(JobStatus::Open, json!({}));
+        let unread = uuid::Uuid::new_v4().to_string();
+        let runs = vec![
+            red(
+                "fix/item-closed",
+                crate::car::PARK_BACKLOG_ITEM,
+                &closed.id.to_string(),
+            ),
+            red(
+                "fix/part-cancelled",
+                crate::car::PARK_PARTIAL_ITEM,
+                &cancelled.id.to_string(),
+            ),
+            red(
+                "fix/item-open",
+                crate::car::PARK_BACKLOG_ITEM,
+                &open.id.to_string(),
+            ),
+            red("fix/item-unread", crate::car::PARK_BACKLOG_ITEM, &unread),
+            red("fix/no-item", "", ""),
+        ];
+        let items = [closed.clone(), cancelled.clone(), open];
+        let status = build_status(YardInputs {
+            gate_runs: &runs,
+            red_items: &items,
+            ..Default::default()
+        });
+        assert_eq!(
+            status
+                .garage
+                .iter()
+                .map(|c| c.branch.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fix/item-open", "fix/item-unread", "fix/no-item"],
+            "an open item, an unread one and none at all leave the red awaiting rework"
+        );
+        let settled = &status.settled_reds;
+        assert_eq!(
+            settled
+                .iter()
+                .map(|s| s.branch.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fix/item-closed", "fix/part-cancelled"],
+            "{settled:?}"
+        );
+        assert_eq!(settled[0].item, closed.id.to_string());
+        assert_eq!(settled[0].item_status, "closed");
+        assert_eq!(
+            settled[0].closed_at.as_deref(),
+            Some("2026-12-03T16:59:29Z")
+        );
+        assert_eq!(settled[0].outcome.as_deref(), Some("completed"));
+        assert_eq!(settled[0].packet_id, runs[0].0.id.to_string());
+        assert_eq!(settled[0].failed_check.as_deref(), Some("test"));
+        // No stamp on the item: its close date is the instant it has.
+        assert_eq!(settled[1].item_status, "cancelled");
+        assert_eq!(settled[1].closed_at.as_deref(), Some("2026-12-03"));
+        assert_eq!(settled[1].outcome, None);
+        // The ids to read are every red's item, so the handler can ask.
+        let mut wanted = garage_item_ids(&runs, &[]);
+        wanted.sort();
+        let mut expected = vec![
+            closed.id.to_string(),
+            cancelled.id.to_string(),
+            items[2].id.to_string(),
+            unread,
+        ];
+        expected.sort();
+        assert_eq!(wanted, expected);
+    }
+
     /// Backlog 79d580a6, measured 2026-09-26: the garage held
     /// fix/the-estate-alarm-reads-each-hosts-own-series (red since 04:13Z)
     /// while its car had been repointed by `boss rerail` onto the
@@ -9038,10 +9811,27 @@ mod tests {
 }
 
 #[cfg(test)]
-mod resident_queue_tests {
+pub(crate) mod resident_queue_tests {
     use super::*;
     use serde_json::json;
     fn accepted(branch: &str, at: &str) -> (Job, crate::conditional_metadata::Receipt) {
+        accepted_as(
+            boss_core::job::JobId::new(),
+            branch,
+            at,
+            "agent-test",
+            json!({}),
+        )
+    }
+
+    /// An accepted request with its own id, submitter and extra source.
+    pub(crate) fn accepted_as(
+        id: boss_core::job::JobId,
+        branch: &str,
+        at: &str,
+        submitter: &str,
+        extra: Value,
+    ) -> (Job, crate::conditional_metadata::Receipt) {
         use crate::{
             conditional_metadata::{Command, Expected, Receipt},
             gate_reservation::{LaunchIntent, SUBMISSION, Submission},
@@ -9054,13 +9844,17 @@ mod resident_queue_tests {
             boss_core::job::Priority::Standard,
             chrono::NaiveDate::from_ymd_opt(2026, 10, 16).unwrap(),
         );
+        row.id = id;
         row.status = JobStatus::Open;
         row.metadata = json!({"branch":branch,"sha":"0123456789abcdef0123456789abcdef01234567","hold":"Original HOLD","park_summary":"Original park intent"});
+        for (key, value) in extra.as_object().unwrap() {
+            row.metadata[key] = value.clone();
+        }
         let command_id = uuid::Uuid::new_v4();
         let source = Submission {
             contract_version: 1,
             command: command_id,
-            submitted_by: "agent-test".into(),
+            submitted_by: submitter.into(),
             supervisor: "automation:train-conductor".into(),
             intent: LaunchIntent {
                 contract_version: 1,
@@ -9096,7 +9890,7 @@ mod resident_queue_tests {
         let receipt = Receipt {
             contract_version: 2,
             job_id: row.id,
-            actor: "agent-test".into(),
+            actor: submitter.into(),
             command,
             applied_at: parse_instant(at).unwrap(),
             event_id: uuid::Uuid::new_v4(),
@@ -9169,6 +9963,62 @@ mod resident_queue_tests {
         assert!(!awaits_nothing(&unclaimed, &set, &set));
         legacy.metadata = json!({"hold":"waits"});
         assert!(!awaits_nothing(&legacy, &set, &set), "no branch is no word");
+    }
+
+    /// What a row by itself settles, the whole rules settle too, bound
+    /// source or none: a read narrowed by it cannot lose a run the yard
+    /// keeps (backlog aad6c5db). `the_adapters_agree_on_every_list_filter_pg`
+    /// holds both adapters to this same rule.
+    #[test]
+    fn a_run_unawaited_on_its_row_is_one_the_whole_rules_drop() {
+        use std::collections::HashSet;
+        let names = ["spent", " spent", "spent ", "moved", "live", "nobody", ""];
+        let claimed: HashSet<&str> = ["spent", "live"].into();
+        let settled: HashSet<&str> = ["spent", " spent", "moved"].into();
+        let spent = spent_branches(&claimed, &settled);
+        assert_eq!(spent, [" spent", "spent"], "moved: no car carries it");
+        let (mut dropped, mut left) = (0, 0);
+        for source in names {
+            for row_name in names {
+                for train in [json!(true), json!(false), json!("true"), json!(null)] {
+                    for (closed, bound) in
+                        [(true, true), (true, false), (false, true), (false, false)]
+                    {
+                        let (mut run, _) = accepted_as(
+                            boss_core::job::JobId::new(),
+                            source,
+                            "2026-10-16T10:00:00Z",
+                            "agent-test",
+                            json!({"train_gate": train}),
+                        );
+                        run.metadata["branch"] = json!(row_name);
+                        if closed {
+                            run.status = JobStatus::Closed;
+                        }
+                        if !bound {
+                            run.metadata["_immutable_metadata"] = json!({});
+                        }
+                        let mut legacy = run.clone();
+                        let fields = legacy.metadata.as_object_mut().unwrap();
+                        fields.remove("gate_submission");
+                        for (run, resident) in [(&run, true), (&legacy, false)] {
+                            let whole = stranded::is_train_gate(&run.metadata)
+                                || awaits_nothing(run, &claimed, &settled);
+                            let on_its_row = unawaited_on_its_row(run, &spent);
+                            assert!(whole || !on_its_row, "{:?}", run.metadata);
+                            // With no submission the two are one rule.
+                            assert!(resident || whole == on_its_row, "{:?}", run.metadata);
+                            dropped += usize::from(on_its_row);
+                            left += usize::from(whole && !on_its_row);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            dropped > 0 && left > 0,
+            "{dropped} {left}: both arms were met"
+        );
     }
 
     #[test]

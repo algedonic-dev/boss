@@ -120,3 +120,20 @@ fn a_materialised_backlog_item_carries_the_rule_on_its_triage_step() {
         "the step the triager opens carries the registry's own words"
     );
 }
+
+/// An item whose own text reserves a choice for David routes `design`
+/// (design ecea7948): item 928a69ea said David reviews the words, its
+/// triage chose `build`, and `build` skips `design-review`, so nothing
+/// recorded the review the item asked for.
+#[test]
+fn the_triage_procedure_routes_a_choice_reserved_for_david_to_design() {
+    let procedure = triage_procedure();
+    let design = procedure
+        .split("; ")
+        .find(|route| route.starts_with("`design` when"))
+        .unwrap_or_else(|| panic!("the procedure says when to route `design`: {procedure}"));
+    assert!(
+        design.contains("reserves a choice for David"),
+        "the `design` route takes an item that reserves a choice for David: {design}"
+    );
+}

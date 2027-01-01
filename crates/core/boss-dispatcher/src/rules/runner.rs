@@ -320,7 +320,7 @@ impl RulesRunner {
                 let event_id = envelope
                     .get("id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
+                    .unwrap_or(handler::MISSING_TRIGGERING_EVENT_ID)
                     .to_string();
                 let recorded_at = envelope_timestamp(&envelope);
                 let position = msg.info().ok().map(|info| super::delivery::Position {

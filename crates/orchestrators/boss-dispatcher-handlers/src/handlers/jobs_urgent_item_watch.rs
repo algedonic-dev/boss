@@ -1,6 +1,8 @@
 //! `jobs.urgent_item_watch` — an URGENT backlog item that is claimed
 //! with nothing executing it is released, and one that runs for days
-//! without converging asks for a finish line (backlog 9788e22d).
+//! without converging asks for a finish line (backlog 9788e22d). One
+//! nobody has set or reaffirmed inside its band's window lapses one band
+//! down (design fe4a08fc).
 //!
 //! THE CASE. Measured 2026-10-18 at David's prompt ("it has taken weeks
 //! now to actually fix these urgent issues"): of 263 urgent items
@@ -18,8 +20,8 @@
 //! had a run, or whose run ended `refused`, is never freed.
 //!
 //! SCOPED BY PRIORITY, AND THE SCOPE IS THE RULE'S ARGS. `priorities`
-//! names which items are read (the shipped rule: `urgent,emergency`,
-//! read as the Critical band both migrate into, review 6108c1ac A4);
+//! names which items are read (the shipped rule: `critical`; an
+//! old word is read as the band it migrates into, review 6108c1ac A4);
 //! everything else is not read at all, so a standard build is never
 //! released and never alarmed — the flat list the overdue alarm stands
 //! apart from stays unshouted. The three bounds ride beside it as
@@ -54,6 +56,18 @@
 //! written while the watch was reading. Legacy request packets remain
 //! excluded from the watch until their own retirement.
 //!
+//! LAST — AN URGENCY NOBODY RENEWS LAPSES (design fe4a08fc D4,
+//! backlog 0e13e3b4). A band row may say how long a priority in it holds
+//! (`expires_after_hours`; Critical's is 72). An item whose priority was
+//! last set or reaffirmed longer ago than that, and that no car in flight
+//! names, goes one band down through the priority door, guarded by the
+//! priority and the record it was judged on, so a reaffirmation made
+//! meanwhile wins. The band row is the only switch: the rule states no
+//! second copy of the window. It runs last on an item, after a release or
+//! a rescope request, because a lapsed item is no longer watched.
+//! An alarm a machine filed does not lapse until a machine has read its
+//! fault ended (D5): a fault that stands may fire once and never again.
+//!
 //! COUNTS ARE READ, NEVER TRUSTED. Runs and cars are read per item by
 //! metadata containment (`metadata={"packet": <id>}`), and every row is
 //! re-checked against the item: a server that ignored the filter
@@ -67,16 +81,20 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use boss_core::priority::Bands;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext, arg};
+use boss_jobs::agents::automations::AUTOMATION_PREFIX;
 use boss_jobs::conditional_metadata::{Command, Expected};
+use boss_jobs::opened_by::OPENED_BY_KEY;
+use boss_jobs::priority::PRIORITY_CHANGES_KEY;
 use boss_jobs::rescope::{FINISH_LINE, REQUEST, finish_line_stated};
 use chrono::{DateTime, Utc};
 use serde_json::{Value as Json, json};
 
 use super::common::{
     api_client, declared_band, empty_roster_refusal, get_json, in_declared_bands, jobs_where_slim,
-    row_or_refuse, rows_or_refuse, write_json,
+    move_priority, row_or_refuse, rows_or_refuse, told_recovered, write_json,
 };
 use super::jobs_age_out_step::last_moved;
 use super::jobs_agent_step_overdue::agent_identities;
@@ -403,6 +421,54 @@ pub fn rescope_due(item: &Json, h: &History, b: &Bounds, now: DateTime<Utc>) -> 
     })
 }
 
+/// One priority that has outlived its band's window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lapse {
+    pub to: u16,
+    pub why: String,
+}
+
+/// Did a machine file this item, with no machine having read its fault
+/// ended since? The signer is the jobs API's own stamp. A filer that never
+/// reads an ending leaves its alarm to a person to lower or close: silence
+/// is not an ending.
+fn fault_stands(item: &Json) -> bool {
+    text(&item["metadata"], OPENED_BY_KEY).starts_with(AUTOMATION_PREFIX) && !told_recovered(item)
+}
+
+/// The lapse one item is due, if any. Pure. `in_flight` is every item an
+/// open, unlanded car names ([`in_flight`]): its finish is moving.
+pub fn lapse_due(
+    item: &Json,
+    in_flight: &BTreeSet<String>,
+    bands: &Bands,
+    now: DateTime<Utc>,
+    rule: &str,
+) -> Option<Lapse> {
+    if in_flight.contains(text(item, "id")) || fault_stands(item) {
+        return None;
+    }
+    let number = boss_core::priority::on_wire(&item["priority"])?.number();
+    let band = bands.band_of(number).ok()?;
+    let window = band.expires_after_hours?;
+    let below = bands.below(band)?;
+    let since = boss_jobs::priority::last_set(&item["metadata"], opened(item))?;
+    let age = hours(since, now);
+    (age > f64::from(window)).then(|| Lapse {
+        to: below.default,
+        why: format!(
+            "{rule}: {} lapsed to {}. It was last set or reaffirmed {:.0}h ago, at {}, past the \
+             {window}h the band holds, and no car is in flight. Set it to {} again with a reason \
+             if it still belongs there.",
+            band.label,
+            below.label,
+            age.floor(),
+            since.to_rfc3339(),
+            band.name,
+        ),
+    })
+}
+
 pub struct JobsUrgentItemWatch {
     client: boss_core::machine_token::Client,
     jobs_base: String,
@@ -655,34 +721,48 @@ impl Handler for JobsUrgentItemWatch {
             )
             .await?,
         );
-        let (mut released, mut requested) = (0usize, 0usize);
+        let bands = boss_core::priority::bands()
+            .map_err(|e| HandlerError::Permanent(format!("the priority bands: {e}")))?;
+        let (mut released, mut requested, mut lapsed) = (0usize, 0usize, 0usize);
         for item in &items {
             let id = text(item, "id");
             let claimed = agent_claim(item, &agents).is_some() && !flying.contains(id);
             let long = aged(item, &b, now);
-            if !claimed && !long {
-                continue;
+            if claimed || long {
+                let h = self.read_history(id, rule).await?;
+                if claimed
+                    && let Some(r) = release_due(item, &h, &agents, &flying, &b, now)
+                    && self
+                        .release(
+                            &r,
+                            &h,
+                            &boss_core::priority::spelt(&item["priority"]).unwrap_or_default(),
+                            now,
+                            rule,
+                        )
+                        .await?
+                {
+                    released += 1;
+                }
+                if long
+                    && let Some(r) = rescope_due(item, &h, &b, now)
+                    && self.request_rescope(&r, &b, now, rule).await?
+                {
+                    requested += 1;
+                }
             }
-            let h = self.read_history(id, rule).await?;
-            if claimed
-                && let Some(r) = release_due(item, &h, &agents, &flying, &b, now)
-                && self
-                    .release(
-                        &r,
-                        &h,
-                        &boss_core::priority::spelt(&item["priority"]).unwrap_or_default(),
-                        now,
-                        rule,
-                    )
-                    .await?
-            {
-                released += 1;
-            }
-            if long
-                && let Some(r) = rescope_due(item, &h, &b, now)
-                && self.request_rescope(&r, &b, now, rule).await?
-            {
-                requested += 1;
+            if let Some(lapse) = lapse_due(item, &flying, bands, now, rule) {
+                let body = json!({
+                    "priority": lapse.to,
+                    "why": lapse.why,
+                    "expected": {
+                        "priority": item["priority"],
+                        "metadata": {PRIORITY_CHANGES_KEY: item["metadata"][PRIORITY_CHANGES_KEY]},
+                    },
+                });
+                if move_priority(&self.client, self.base(), id, &body, rule).await? {
+                    lapsed += 1;
+                }
             }
         }
         tracing::info!(
@@ -690,6 +770,7 @@ impl Handler for JobsUrgentItemWatch {
             watched = items.len(),
             released,
             requested,
+            lapsed,
             "{HANDLER}: read the {} item(s) of priority {:?}",
             items.len(),
             b.priorities
@@ -1108,7 +1189,10 @@ mod tests {
         .await;
         handler(&stub).invoke(&args(), &ctx()).await.unwrap();
         let sent = stub.sent();
-        assert_eq!(sent.len(), 2, "{sent:?}");
+        // Twelve days urgent, so it also lapses: after the release, which
+        // a lapsed item would no longer be read for.
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[2].0, "PUT /api/jobs/item-1/priority");
         assert_eq!(
             sent[0].0,
             "PATCH /api/jobs/item-1/steps/item-1-build/metadata"
@@ -1174,6 +1258,125 @@ mod tests {
         );
     }
 
+    /// `it`, said to be urgent still a day before `NOW`: it does not lapse.
+    fn reaffirmed(mut it: Json) -> Json {
+        it["metadata"]["priority_changes"] = json!([{"from": 800, "to": 800, "by": "a",
+            "why": "still down", "at": "2026-10-17T18:00:00+00:00"}]);
+        it
+    }
+
+    /// An unclaimed urgent item, opened twelve days before `NOW`, that
+    /// has stated its finish line: nothing but its age is left to judge.
+    fn stale(changes: Json) -> Json {
+        let mut it = item("urgent", "2026-10-06T08:54:00Z", "ready", "");
+        it["metadata"]["finish_line"] = json!("a count that reaches zero");
+        it["metadata"]["priority_changes"] = changes;
+        it
+    }
+
+    async fn sent_for(it: Json, open_cars: Vec<Json>) -> Vec<(String, Json)> {
+        let stub = serve(vec![it.clone()], vec![], vec![], open_cars, it).await;
+        handler(&stub).invoke(&args(), &ctx()).await.unwrap();
+        stub.sent()
+    }
+
+    /// PINNED (design fe4a08fc D4): an urgent item nobody has set or
+    /// reaffirmed inside its band's window goes one band down, through
+    /// the priority door, on the row the watch read, saying why.
+    #[tokio::test]
+    async fn an_urgent_item_past_its_bands_window_lapses_one_band_down() {
+        let set = json!([{"from": 200, "to": 800, "by": "agent-claude", "why": "it blocks a train",
+                          "at": "2026-10-15T17:00:00+00:00"}]);
+        for (changes, age) in [(set, "73"), (Json::Null, "297")] {
+            let sent = sent_for(stale(changes.clone()), vec![]).await;
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].0, "PUT /api/jobs/item-1/priority");
+            let body = &sent[0].1;
+            assert_eq!(body["priority"], 500, "Critical lapses to High: {body}");
+            assert_eq!(
+                boss_core::priority::on_wire(&body["expected"]["priority"]).map(|p| p.number()),
+                Some(800),
+                "{body}"
+            );
+            assert_eq!(
+                body["expected"]["metadata"],
+                json!({"priority_changes": changes}),
+                "a set or reaffirmation the watch did not see refuses the lapse"
+            );
+            let why = body["why"].as_str().unwrap();
+            for said in [ctx().rule_name.as_str(), "Critical", "High", age, "72"] {
+                assert!(why.contains(said), "{said} is missing: {why}");
+            }
+        }
+    }
+
+    /// PINNED: what keeps an urgent item urgent — a set or a
+    /// reaffirmation inside the window, a car in flight, a list whose
+    /// newest entry has no readable instant.
+    #[tokio::test]
+    async fn an_urgent_item_reaffirmed_or_in_flight_does_not_lapse() {
+        let old = json!({"from": 200, "to": 800, "by": "a", "why": "w",
+                         "at": "2026-10-07T00:00:00+00:00"});
+        let reaffirmed = json!({"from": 800, "to": 800, "by": "a", "why": "still down",
+                                "at": "2026-10-15T19:00:00+00:00"});
+        let undated = json!({"from": 200, "to": 800, "by": "a", "why": "w"});
+        for (it, cars) in [
+            (stale(json!([old, reaffirmed])), vec![]),
+            (stale(json!([old, undated])), vec![]),
+            (
+                stale(json!([old])),
+                vec![car("c1", "partial_item", "open", false)],
+            ),
+        ] {
+            let sent = sent_for(it.clone(), cars).await;
+            assert!(sent.is_empty(), "{it}: {sent:?}");
+        }
+        // A car that has landed is not in flight: the item lapses.
+        let sent = sent_for(
+            stale(json!([old])),
+            vec![car("c1", "partial_item", "open", true)],
+        )
+        .await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+    }
+
+    /// PINNED (design fe4a08fc D5; review 0490c152 F1): an alarm a machine
+    /// filed stays urgent while no machine has read its fault ended.
+    /// 70feebed, the production database's disk, fired once and stood tight
+    /// for 136 hours. Read recovered, it lapses like any other item; so
+    /// does one an agent filed.
+    #[tokio::test]
+    async fn a_machine_filed_alarm_lapses_only_once_its_fault_is_read_ended() {
+        for (by, recovered, writes) in [
+            ("automation:rule:estate-alarm-on-comparison", None, 0),
+            (
+                "automation:rule:estate-alarm-on-comparison",
+                Some(Json::Null),
+                0,
+            ),
+            (
+                "automation:rule:estate-alarm-on-comparison",
+                Some(json!("2026-10-17T00:00:00+00:00")),
+                1,
+            ),
+            ("agent-claude", None, 1),
+        ] {
+            let mut it = stale(Json::Null);
+            it["metadata"]["opened_by"] = json!(by);
+            it["metadata"]["occurrences"] = json!(1);
+            it["metadata"]["last_seen"] = json!("2026-10-06T08:54:00Z");
+            if let Some(at) = &recovered {
+                it["metadata"]["recovered_at"] = at.clone();
+            }
+            let sent = sent_for(it, vec![]).await;
+            assert_eq!(
+                sent.len(),
+                writes,
+                "{by}, recovered {recovered:?}: {sent:?}"
+            );
+        }
+    }
+
     /// PINNED: untouched standard item — claimed with no run for weeks
     /// AND past every rescope bound, it is neither released nor alarmed:
     /// a standard item is not read.
@@ -1210,7 +1413,12 @@ mod tests {
     /// The watch asks on the item and creates no new backlog packet.
     #[tokio::test]
     async fn a_long_item_records_the_rescope_request_in_place() {
-        let it = item("urgent", "2026-09-28T00:30:00Z", "ready", "agent-claude");
+        let it = reaffirmed(item(
+            "urgent",
+            "2026-09-28T00:30:00Z",
+            "ready",
+            "agent-claude",
+        ));
         let stub = serve(
             vec![it.clone()],
             vec![run(
@@ -1250,7 +1458,12 @@ mod tests {
             (REQUEST, json!({"ask": "State this item's finish line."})),
             (FINISH_LINE, json!("The probe passes.")),
         ] {
-            let it = item("urgent", "2026-09-28T00:30:00Z", "ready", "agent-claude");
+            let it = reaffirmed(item(
+                "urgent",
+                "2026-09-28T00:30:00Z",
+                "ready",
+                "agent-claude",
+            ));
             let mut full_row = full(it.clone(), None);
             full_row["metadata"][key] = value;
             let stub = serve(
@@ -1319,7 +1532,7 @@ mod tests {
         let declared = bounds(&args).unwrap_or_else(|e| panic!("{}: {e}", rule.name));
         assert_eq!(
             declared.priorities,
-            BTreeSet::from(["emergency".to_string(), "urgent".to_string()]),
+            BTreeSet::from(["critical".to_string()]),
             "{}: a standard item is never watched",
             rule.name
         );

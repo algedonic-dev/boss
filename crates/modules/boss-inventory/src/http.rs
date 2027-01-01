@@ -567,6 +567,9 @@ mod tests {
                 ("/api/inventory/orders", StatusCode::OK),
                 ("/api/inventory/orders/PO-001", StatusCode::OK),
                 ("/api/inventory/orders/PO-999", StatusCode::NOT_FOUND),
+                ("/api/inventory/vendors", StatusCode::OK),
+                ("/api/inventory/vendor-invoices", StatusCode::OK),
+                ("/api/inventory/ap-aging", StatusCode::OK),
             ] {
                 let mut request = Request::builder().uri(path);
                 if let Some(user) = &caller {

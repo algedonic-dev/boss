@@ -277,15 +277,10 @@ impl JobsAutoPark {
                 Err(why) => return self.frame_refused(gate_run, &why, rule).await,
             };
             match brings {
-                Brings::NoIntent
-                    if answer.title == testing_frame::TEST && packet["kind"] == CAR_KIND =>
-                {
-                    let why = "this green was launched without park intent, so the car would \
-                        leave the Testing station with no proof and no hold: gate the branch \
-                        again with `boss gate <branch> --park-file <park.toml> \
-                        --park-partial-item <item>` (--park-backlog-item when the car \
-                        completes its item), and --hold when the car waits for a review";
-                    return self.frame_refused(gate_run, why, rule).await;
+                Brings::NoIntent if answer.title == testing_frame::TEST => {
+                    if let Some(why) = testing_frame::owes_park_intent(&packet) {
+                        return self.frame_refused(gate_run, &why, rule).await;
+                    }
                 }
                 Brings::Intent(green) if answer.title == testing_frame::TEST => {
                     let refused = not_a_car(&packet)
@@ -488,7 +483,88 @@ impl JobsAutoPark {
             &head[..12.min(head.len())],
             green.gate_run
         );
-        self.refresh_car(&car, green, &note, rule).await
+        self.refresh_car(&car, green, &note, rule).await?;
+        // Read again: the refresh is several writes long, and the mark may
+        // have been taken off since.
+        let car = super::common::get_row(&self.client, &url, rule).await?;
+        self.finish_own_gate(&car, green, rule).await
+    }
+
+    /// THE `gate` STEP OF A CAR MARKED FOR THE LINE IS FINISHED BY THE GREEN
+    /// IT EARNED AT THE STATION (backlog 4d416279): with it `review` opens, and the dock, the
+    /// conductor, a review and a release read a car that went round the line
+    /// as they read any other. An unmarked car's stays its own. Last, because a finished `gate` with no hold
+    /// can board. A car whose step is finished already owes nothing here, so
+    /// a repair's green and a redelivery only refresh it.
+    ///
+    /// The completing write lands only while the car is still marked
+    /// ([`testing_frame::mark_as_read`]), judged under the packet's own
+    /// lock: a mark taken off since the read refuses it, and the next
+    /// delivery finds a car whose gate step is its own again (review
+    /// cacf4b3c F2). The evidence merged just before it can stay on the
+    /// open step; the next launch there restamps it.
+    async fn finish_own_gate(
+        &self,
+        car: &Value,
+        green: &ParkingGreen<'_>,
+        rule: &str,
+    ) -> Result<(), HandlerError> {
+        let inputs = green.inputs;
+        let id = car.get("id").and_then(Value::as_str).unwrap_or_default();
+        if !testing_frame::goes_round_the_line(car)
+            || car::find_step(car, car::GATE_SLUG, car::GATE).is_none_or(car::already_done)
+        {
+            return Ok(());
+        }
+        let now = green.at.ok_or_else(|| {
+            HandlerError::Permanent(format!(
+                "gate-run {}: its verdict event carries no instant, so car {id}'s gate step \
+                 cannot be stamped",
+                green.gate_run
+            ))
+        })?;
+        let (gate, before): (Vec<_>, Vec<_>) = car::finish_writes(
+            car,
+            &inputs.summary,
+            &inputs.excludes,
+            &inputs.test,
+            &inputs.verified,
+            &inputs.receipt,
+            now,
+        )
+        .map_err(HandlerError::Downstream)?
+        .into_iter()
+        .partition(|w| w.title == car::GATE);
+        self.finish_steps(id, before, &car::unbound_gate(), green.gate_run, rule)
+            .await?;
+        for w in gate
+            .iter()
+            .flat_map(|w| car::station_green_writes(car, w, green.gate_run, &inputs.receipt.head))
+        {
+            let sent = match w.method {
+                "PUT" => {
+                    super::common::write_json_while_packet_reads(
+                        &self.client,
+                        reqwest::Method::PUT,
+                        &format!("{}{}", self.base(), w.path),
+                        &w.body,
+                        &w.expect,
+                        &testing_frame::mark_as_read(car),
+                        rule,
+                    )
+                    .await?
+                }
+                _ => self.send_judged(&w, rule).await?,
+            };
+            if sent == Judged::Moved {
+                return Err(HandlerError::Downstream(format!(
+                    "gate-run {}: car {id}, or its own gate step, changed after it was read; \
+                     the next delivery reads it again",
+                    green.gate_run
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn frame_refused(
@@ -1037,6 +1113,8 @@ struct ParkingGreen<'a> {
     editor: car_editor::Green<'a>,
     /// This gate-run's linked item refused its route before.
     link_refused: bool,
+    /// The green's own instant; `None` when the firing carries none.
+    at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A review-step merge write: its path, its body, and the review-step
@@ -1402,6 +1480,7 @@ fn auto_park_inputs(
                 md.get(car::PARK_PARTIAL_ITEM).and_then(Value::as_str),
                 md.get(car::PARK_NO_ITEM).and_then(Value::as_str),
             );
+            p.extend(car::item_waits(md.get(car::PARK_ITEM_WAITS)));
             p.extend(car::also_answers(md.get(car::PARK_ALSO_ANSWERS)));
             if let Some(leaves) = md.get(item_bundle::PARK_BUNDLE_LEAVES) {
                 p.insert(item_bundle::BUNDLE_LEAVES.to_string(), leaves.clone());
@@ -1779,6 +1858,16 @@ fn clear_stale_item_answer(car: &Value, inputs: &AutoParkInputs) -> serde_json::
             out.insert(key.to_string(), Value::Null);
         }
     }
+    // The gate restated its item answer without saying the item waits, so
+    // an earlier green's word for it goes (backlog 88ae3d3c): left behind,
+    // it would keep an item with more to build out of every pull.
+    if car
+        .pointer(&format!("/metadata/{}", car::ITEM_WAITS))
+        .is_some()
+        && !inputs.item_provenance.contains_key(car::ITEM_WAITS)
+    {
+        out.insert(car::ITEM_WAITS.to_string(), Value::Null);
+    }
     out
 }
 
@@ -2108,6 +2197,18 @@ impl Handler for JobsAutoPark {
             &ctx.rule_name,
         )
         .await?;
+        // Only a gate of the change may carry a green onto a car, a frame
+        // or the flake count (review ef4e3a03 F1). A measurement is owed
+        // nothing; a run whose record does not say which it was is refused
+        // aloud, and the dead-letter lands on it.
+        if let Err(why) = boss_jobs::stranded::delivery(&gate_run["metadata"]) {
+            if boss_jobs::stranded::is_measurement(&gate_run["metadata"]) {
+                return Ok(());
+            }
+            let why = format!("auto-park: gate-run {} moves no car: {why}", ev.job_id);
+            tracing::error!(rule = %ctx.rule_name, "{why}");
+            return Err(HandlerError::Permanent(why));
+        }
         // A change at the Testing station is answered there, on the run as
         // it reads here, once the park intent below is read.
         let frame = testing_frame::edge_of(&gate_run["metadata"]).map(|e| (gate_run.clone(), e));
@@ -2300,7 +2401,8 @@ impl Handler for JobsAutoPark {
         };
         let editor_actor =
             car_editor::green_editor(&editor_facts, editor_run_packet.as_ref()).map(str::to_string);
-        let editor_at = ctx.firing_instant().ok().map(|at| at.to_rfc3339());
+        let green_at = ctx.firing_instant().ok();
+        let editor_at = green_at.map(|at| at.to_rfc3339());
         let parking = ParkingGreen {
             gate_run: ev.job_id,
             inputs: &inputs,
@@ -2311,6 +2413,7 @@ impl Handler for JobsAutoPark {
                 at: editor_at.as_deref(),
             },
             link_refused,
+            at: green_at,
         };
         if let Some((run, edge)) = frame {
             let brings = Brings::Intent(&parking);
@@ -3764,6 +3867,7 @@ mod tests {
         let gr = gate_run(json!({
             "park_summary": "s", "park_excludes": "e", "park_test": "t", "park_verified": "v",
             "park_partial_item": "cf0f5e2d-0000-0000-0000-000000000000",
+            "park_item_waits": true,
         }));
         let got = auto_park_inputs(&gr, &green_step_meta()).expect("parks");
         assert_eq!(
@@ -3776,6 +3880,7 @@ mod tests {
             md[car::PARTIAL_ITEM],
             "cf0f5e2d-0000-0000-0000-000000000000"
         );
+        assert_eq!(md[car::ITEM_WAITS], true, "and that the item waits: {md}");
         assert!(
             md.get("backlog_item").is_none(),
             "the key the arrival rule follows must be absent: {md}"
@@ -5509,6 +5614,23 @@ mod building_car_tests {
         );
         assert!(patch.get(car::NO_ITEM_REASON).is_none(), "{patch}");
 
+        // THE ITEM WAITS FOR THIS CAR (backlog 88ae3d3c), as long as the
+        // latest green says so: a re-gate that no longer does takes it off.
+        assert!(patch.get(car::ITEM_WAITS).is_none(), "{patch}");
+        let mut waits = inputs(car::item_provenance(Some(partial), None));
+        waits
+            .item_provenance
+            .extend(car::item_waits(Some(&json!(true))));
+        assert_eq!(adopt_patch(&car, &waits)[car::ITEM_WAITS], true);
+        let mut waited_for = car.clone();
+        waited_for["metadata"][car::ITEM_WAITS] = json!(true);
+        assert_eq!(adopt_patch(&waited_for, &waits)[car::ITEM_WAITS], true);
+        assert_eq!(
+            adopt_patch(&waited_for, &same).get(car::ITEM_WAITS),
+            Some(&Value::Null),
+            "there is more to build now, so the item is offered again"
+        );
+
         // NO ITEM, stated at open and confirmed at the gate.
         let reason = "David asked for this in conversation";
         let car = opened(car::NO_ITEM_REASON, reason);
@@ -5900,6 +6022,61 @@ mod no_data_array_tests {
                 assert!(why.contains(car::UNPROVEN_PARK), "{why}")
             }
             other => panic!("an unprobed park must be refused, got {other:?}"),
+        }
+    }
+
+    /// A green whose record does not say it gated the change files no car
+    /// and stamps nothing (review ef4e3a03 F1), whatever park intent it
+    /// carries: a gate marked a measurement afterwards, and a submission
+    /// that froze a declaration beside the intent. The control is the same
+    /// green without the mark, which goes on to file one.
+    #[tokio::test]
+    async fn a_green_of_unclear_purpose_files_no_car() {
+        let declared = boss_jobs::stranded::measurement_declaration("Time it").unwrap();
+        let mut marked = green_gate_run();
+        marked["metadata"]["park_probe"] = json!("echo ok");
+        marked["metadata"]["park_expect"] = json!("ok");
+        marked["metadata"]["measurement_only"] = declared.clone();
+
+        let head = "a".repeat(40);
+        let mut frozen = marked.clone();
+        frozen["metadata"]["sha"] = json!(head);
+        let submission = json!({"contract_version": 1, "command": GATE_RUN,
+            "submitted_by": "agent-test", "supervisor": "automation:train-conductor",
+            "intent": {"contract_version": 1, "packet": GATE_RUN, "namespace": "fixture",
+                "name": "gate-fixture", "head": head, "mode": "auto", "file_id": GATE_RUN,
+                "sha256": "def", "size_bytes": 100},
+            "source": frozen["metadata"]});
+        frozen["metadata"]["gate_submission"] = submission.clone();
+        frozen["metadata"]["_immutable_metadata"] = json!({"gate_submission": submission});
+
+        let mut verdict = green_verdict();
+        verdict.event_timestamp = Some(chrono::Utc::now());
+        let mut control = marked.clone();
+        control["metadata"]["measurement_only"] = Value::Null;
+        for (gate_run, delivers) in [(marked, false), (frozen, false), (control, true)] {
+            let stub = serve(vec![
+                ("/api/jobs/0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", gate_run),
+                ("/api/jobs?status=open", empty_listing()),
+                ("/api/jobs?status=closed", empty_listing()),
+            ])
+            .await;
+            let res = handler(stub.base.clone()).invoke(&[], &verdict).await;
+            if delivers {
+                assert_ne!(
+                    stub.writes(),
+                    Vec::<String>::new(),
+                    "a car is filed: {res:?}"
+                );
+                continue;
+            }
+            assert_eq!(stub.writes(), Vec::<String>::new(), "no car filed");
+            match res {
+                Err(HandlerError::Permanent(why)) => {
+                    assert!(why.contains(GATE_RUN) && why.contains("unclear"), "{why}")
+                }
+                other => panic!("an unclear purpose must be refused, got {other:?}"),
+            }
         }
     }
 }

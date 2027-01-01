@@ -108,6 +108,8 @@ boss_testing::adapters_agree! {
         each_service_opens_the_window_in_its_newest_earlier_mode,
         only_the_asked_gates_kinds_are_read,
         a_tie_at_one_instant_is_broken_by_the_event_id,
+        an_opening_epoch_reaches_back_to_its_own_services_start_and_no_further,
+        any_log_reads_the_same_from_any_instant,
         the_window_reads_the_same_verdict_through_either_adapter,
         two_processes_join_across_a_clean_end_read_through_either_adapter,
         the_actor_role_window_is_judged_per_process_through_either_adapter,
@@ -308,6 +310,124 @@ async fn a_tie_at_one_instant_is_broken_by_the_event_id<W: World>(w: &W, adapter
     let got = read(w, Gate::MachineGate, at(3)).await;
     let ids: Vec<Uuid> = got.iter().map(|e| e.id).collect();
     assert_eq!(ids, vec![id(0xee), id(0x22), id(0xaa)], "{adapter}");
+}
+
+/// Backlog 2eb199a1. The oldest opening start bounds how far back the log
+/// is read, and each fact before the window is still held to its OWN
+/// service's start: `suite-gone` started long ago and never again, so the
+/// read reaches back past `suite-jobs`' earlier process, whose sighting
+/// stays out. A start and a sighting that name no service are one group,
+/// and a start another source claims is kept: each can hold a window from
+/// reading clean, so a read that lost one would be a wrong clean.
+async fn an_opening_epoch_reaches_back_to_its_own_services_start_and_no_further<W: World>(
+    w: &W,
+    adapter: &str,
+) {
+    let nameless = |f: Fact, when: DateTime<Utc>| {
+        let mut e = fact(Gate::MachineGate, f, "suite-nameless", when, json!({}));
+        e.payload = json!({"mode": "enforce"});
+        e
+    };
+    let mut claimed = began("suite-ghost", Mode::Report, at(2));
+    claimed.source = "suite-jobs".into();
+    for e in [
+        missed("suite-gone", at(0), "10.20.0.1"),
+        began("suite-gone", Mode::Report, at(1)),
+        began("suite-jobs", Mode::Report, at(1)),
+        nameless(Fact::RecordingBegan, at(2)),
+        claimed,
+        missed("suite-jobs", at(3), "10.20.0.3"),
+        nameless(Fact::WouldRefuse, at(3)),
+        missed("suite-gone", at(4), "10.20.0.4"),
+        missed("suite-unstarted", at(4), "10.20.0.5"),
+        began("suite-jobs", Mode::Report, at(5)),
+        missed("suite-jobs", at(6), "10.20.0.6"),
+        missed("suite-ghost", at(6), "10.20.0.7"),
+        missed("suite-unstarted", at(8), "10.20.0.8"),
+    ] {
+        w.record(e).await;
+    }
+    let mut got = shape(&read(w, Gate::MachineGate, at(7)).await);
+    got.sort_by(|a, b| (a.2, &a.0, &a.1).cmp(&(b.2, &b.0, &b.1)));
+    let (start, miss) = ("machine_gate.recording_began", "machine_gate.would_refuse");
+    assert_eq!(
+        got,
+        vec![
+            row(start, "suite-gone", at(1)),
+            row(start, "-", at(2)),
+            row(start, "suite-ghost", at(2)),
+            row(miss, "-", at(3)),
+            row(miss, "suite-gone", at(4)),
+            row(start, "suite-jobs", at(5)),
+            row(miss, "suite-ghost", at(6)),
+            row(miss, "suite-jobs", at(6)),
+            row(miss, "suite-unstarted", at(8)),
+        ],
+        "{adapter}"
+    );
+}
+
+/// Backlog 2eb199a1: what the read answers is unchanged by how it is
+/// asked. One log of every gate's facts, with shared instants, starts
+/// that name no service or another source's, and services that never
+/// started, read from every instant in and around it: each answer is the
+/// contract's, worked out here fact by fact from the port's own words.
+async fn any_log_reads_the_same_from_any_instant<W: World>(w: &W, adapter: &str) {
+    // A fixed sequence (an LCG), so a failure names the same log twice.
+    let mut state: u32 = 0x2eb1_99a1;
+    let mut pick = move |n: usize| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) as usize % n
+    };
+    let names = [Some("suite-a"), Some("suite-b"), Some("suite-c"), None];
+    let mut log: Vec<Event> = Vec::new();
+    for i in 0..160u8 {
+        let gate = Gate::ALL[pick(4).min(2)];
+        // A start one time in four, so epochs open and close.
+        let stated = match pick(4) {
+            0 => Fact::RecordingBegan,
+            _ => gate.facts()[pick(gate.facts().len())],
+        };
+        let name = names[pick(names.len())];
+        let mut e = fact(gate, stated, "suite-a", at(pick(12) as u32), json!({}));
+        e.id = Uuid::from_bytes([i.wrapping_mul(97); 16]);
+        e.payload = json!({"n": i});
+        if let Some(name) = name {
+            e.payload["service"] = json!(name);
+        }
+        e.source = names[pick(3)].unwrap_or("suite-a").to_string();
+        w.record(e.clone()).await;
+        log.push(e);
+    }
+    let service = |e: &Event| e.payload["service"].as_str().map(str::to_string);
+    for gate in Gate::ALL {
+        let start = gate.kind(Fact::RecordingBegan);
+        for hour in 0..13 {
+            let from = at(hour);
+            let opened = |e: &Event| {
+                log.iter()
+                    .filter(|s| s.kind == start && s.timestamp < from && service(s) == service(e))
+                    .max_by_key(|s| (s.timestamp, s.id))
+            };
+            let mut want: Vec<Event> = log
+                .iter()
+                .filter(|e| gate.fact_of(&e.kind).is_some())
+                .filter(|e| {
+                    e.timestamp >= from
+                        || opened(e).is_some_and(|s| {
+                            s.id == e.id || (e.kind != start && e.timestamp >= s.timestamp)
+                        })
+                })
+                .cloned()
+                .collect();
+            want.sort_by_key(|e| (e.timestamp, e.id));
+            assert_eq!(
+                serde_json::to_value(read(w, gate, from).await).unwrap(),
+                serde_json::to_value(&want).unwrap(),
+                "{adapter}: {gate:?} from {from}"
+            );
+        }
+    }
 }
 
 /// The projection over either adapter's answer is one verdict: here a
@@ -848,4 +968,127 @@ async fn an_over_byte_bound_pg_fact_refuses_instead_of_allocating_a_clean_prefix
             .await
             .is_err()
     );
+}
+
+/// Backlog 2eb199a1: the hourly alarm's two-hour read took 10 s cold and
+/// was given up at 4, because it fetched every fact the gate ever stated.
+/// The log here has the live one's shape in small: a restart of every
+/// service each hour for ten days, and between them the gate's own
+/// sightings scattered one at a time among everyone else's events.
+///
+/// The pin is the heap pages of `audit_log` the read touches, counted by
+/// Postgres, against the pages the answer needs, counted from the rows'
+/// addresses: the gate's starts, which only a full look can rule out, and
+/// its facts since the oldest start still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_two_hour_read_touches_no_page_of_the_gates_closed_history() {
+    let db = boss_testing::TestDb::new().await;
+    // One connection for all of it, and no autovacuum beside it: the
+    // pages are counted per table, whoever read them.
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE audit_log SET (autovacuum_enabled = off)")
+        .execute(&one)
+        .await
+        .unwrap();
+    let now = at(0) + chrono::Duration::days(10);
+    let from = now - chrono::Duration::hours(2);
+    sqlx::query(
+        "INSERT INTO audit_log (event_id, timestamp, source, kind, payload) \
+         SELECT gen_random_uuid(), at, 'suite-' || s, kind, \
+                jsonb_build_object('service', 'suite-' || s, 'pad', repeat('x', 300)) \
+           FROM ( \
+             SELECT $1 - make_interval(mins => 60 * r + 30) + make_interval(secs => s) AS at, s, \
+                    'machine_gate.recording_began' AS kind \
+               FROM generate_series(0, 239) r, generate_series(1, 20) s \
+             UNION ALL \
+             SELECT $1 - make_interval(mins => 60 * r + 32) + make_interval(secs => s), s, \
+                    'machine_gate.recording_ended' \
+               FROM generate_series(0, 239) r, generate_series(1, 20) s \
+             UNION ALL \
+             SELECT $1 - make_interval(secs => 30 * n), n % 20 + 1, \
+                    CASE WHEN n % 12 = 0 THEN 'machine_gate.reader_presented' \
+                         ELSE 'suite.other.' || n % 7 END \
+               FROM generate_series(1, 28800) n \
+           ) log ORDER BY at",
+    )
+    .bind(now)
+    .execute(&one)
+    .await
+    .unwrap();
+    sqlx::query("VACUUM ANALYZE audit_log")
+        .execute(&one)
+        .await
+        .unwrap();
+
+    let pages = |clause: &'static str| {
+        let pool = one.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&format!(
+                "SELECT count(DISTINCT (ctid::text::point)[0]) FROM audit_log \
+                  WHERE kind LIKE 'machine\\_gate.%' AND ({clause})"
+            ))
+            .bind(from)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let history = pages("$1::timestamptz IS NOT NULL").await;
+    // Those inside the window too: the kind's index holds no time.
+    let starts =
+        pages("$1::timestamptz IS NOT NULL AND kind = 'machine_gate.recording_began'").await;
+    // Everything since the restart the window opened under, whoever
+    // stated it: the plan may walk the window by time or by kind.
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT (ctid::text::point)[0]) FROM audit_log \
+          WHERE timestamp >= $1::timestamptz - interval '1 hour'",
+    )
+    .bind(from)
+    .fetch_one(&one)
+    .await
+    .unwrap();
+
+    let log = PgGateEvidence::new(one.clone());
+    let touched = |pool: sqlx::PgPool| async move {
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query_scalar::<_, i64>(
+            "SELECT heap_blks_read + heap_blks_hit FROM pg_statio_user_tables \
+              WHERE relname = 'audit_log'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    // Each opening start is read again whole; the planner looks up the
+    // newest and oldest rows itself, a page or two.
+    let needed = starts + recent + 20 + 4;
+    assert!(
+        history > 2 * needed,
+        "the fixture cannot tell the two reads apart: {history} pages of history, {needed} needed"
+    );
+    // More reads than the five after which Postgres may settle on one
+    // plan for a statement it has cached.
+    for turn in 1..=8 {
+        let before = touched(one.clone()).await;
+        let got = log.facts(Gate::MachineGate, from).await.unwrap();
+        assert_eq!(
+            got.iter().filter(|e| e.timestamp < from).count(),
+            20 + 4,
+            "every service's opening start, and the sightings since"
+        );
+        let spent = touched(one.clone()).await - before;
+        assert!(
+            spent > 0 && spent <= needed,
+            "read {turn} touched {spent} heap pages of audit_log; the answer needs at most \
+             {needed} ({starts} hold the gate's starts, {recent} everything since the window's \
+             opening), and the gate's whole history is {history}"
+        );
+    }
 }

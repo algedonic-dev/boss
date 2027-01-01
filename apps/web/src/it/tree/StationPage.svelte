@@ -30,7 +30,7 @@
   // unread; the floor says its own (the queues, the flow, the stream).
   import { navigate } from '../../router';
   import { fetchRemote, type Remote } from '../../data/remote';
-  import { parseStationLoad, type StationLoadRow } from '../marshalling/marshalling';
+  import { fullFeedLines, parseStationLoad, type StationLoadRow } from '../marshalling/marshalling';
   import { fetchNeedsYou, type NeedsYou } from '../yard/human-needs';
   import { safeLinkHref } from '@boss/web-kit/links';
   import StationFloor from './StationFloor.svelte';
@@ -214,13 +214,12 @@
       {#each model.feeds as { station: receiver, reading } (receiver)}
         <p class="feed" data-builder-feed={receiver}>
           <strong>{receiver} feed</strong>
-          <span class="feed-note">Advisory</span>
           {#if reading.kind === 'ready'}
             {@const feed = reading.data}
             {#if feed.kind === 'counted'}
               <span>{feed.mayStart ? 'Open' : 'Full'} · {feed.count} of {feed.limit}</span>
               <span>{feed.room} {feed.room === 1 ? 'slot' : 'slots'} available</span>
-              {#if !feed.mayStart}<span>A build or repair would wait at this limit</span>{/if}
+              {#each fullFeedLines(feed) as line (line)}<span>{line}</span>{/each}
             {:else}
               <span>Unread{feed.limit === null ? '' : ` · Limit ${feed.limit}`}</span>
               <span>{feed.reason}</span>

@@ -37,7 +37,7 @@ export type StationAt = Readonly<{
   /** The parent's id; null on the root. The top bar walks it. */
   parent: string | null;
   /** Its address with the root's own segment dropped: '' for the root,
-   *  `/engineering` for a department, `/engineering/design` below it. */
+   *  `/engineering` for a department, `/engineering/architecture` below it. */
   prefix: string;
 }>;
 

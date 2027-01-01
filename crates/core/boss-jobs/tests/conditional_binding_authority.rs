@@ -230,6 +230,7 @@ async fn the_real_relay_and_rebuild_conserve_guarded_commands_after_repin() {
         &boss_jobs::repin::RepinPlan {
             reprojected: vec![],
             inserted: vec![],
+            read: Default::default(),
         },
         &json!({"from":1,"to":2}),
         &stamp,

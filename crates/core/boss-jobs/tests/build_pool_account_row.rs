@@ -195,6 +195,9 @@ impl Launch for Started {
     fn seen_running(&mut self, _: u64) -> Result<bool, String> {
         Ok(false)
     }
+    fn holds_starts(&mut self) -> Result<bool, String> {
+        Ok(!self.0.is_empty())
+    }
 }
 
 /// One runner, its journal on disk and the robots it was asked for.
@@ -211,8 +214,9 @@ impl Bench {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let line = format!("{CLASS} {LOGIN} {AGENT} codex /fixture/home on\n");
         std::fs::write(file, line).unwrap();
+        boss_testing::git::land_on_main(dir.path());
         FileJournalStore::create(dir.path(), INSTANCE).unwrap();
-        let runner = Runner::from_checkout(dir.path(), CLASS).unwrap();
+        let runner = Runner::from_checkout_of(dir.path(), dir.path(), CLASS).unwrap();
         Self {
             dir,
             runner,

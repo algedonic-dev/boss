@@ -1,0 +1,4 @@
+# Test input for the seat launchers. Live seats come from the published registry.
+codex-factory codex agent-codex infra/dev/factory-drain.md 60 codex -
+claude-b-factory claude agent-claude-b infra/dev/factory-drain.md 60 claude-b - login
+conductor claude agent-claude infra/dev/factory-drain.md 600 - - login

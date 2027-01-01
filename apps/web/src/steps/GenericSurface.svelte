@@ -13,6 +13,7 @@
   import type { SpecStep } from '../jobs/fork';
   import type { Employee } from '../people/types';
   import { executorKind } from '../data/actor';
+  import { fetchNamed, readFailed, type Remote } from '../data/remote';
   import { releaseStep, saveStep, startStep } from './stepWrite';
   import {
     completeWithPresence,
@@ -40,12 +41,15 @@
     holderLocked,
     startable,
   } from './holder';
+  import { RETURN_STEP, carStanding } from './heldCar';
   import { session } from '@boss/web-kit/session/session.svelte';
   import WithdrawSignature from './WithdrawSignature.svelte';
   import type { SignatureWithdrawalStep } from './signatureWithdrawal';
   import {
     askRoutes,
     completeLabel,
+    listIn,
+    readSpecSteps,
     missingRequired as missingOf,
     needsLine,
     optionsFor,
@@ -87,13 +91,17 @@
     /// was brief, title, assignee, due date, form: the one thing the
     /// step asks for came fifth (feedback 26ae4d44).
     children?: Snippet;
+    /// Is this step its packet's car review (`carReviewStepId`, backlog
+    /// d13c6642)? The step alone cannot say: a car whose step carries no
+    /// slug is found by its title (review b10a6b8c F2).
+    carReview?: boolean;
   }>;
   // ONE INSTANCE, ONE STEP: the host mounts this inside `{#key step.id}`
   // (backlog 59b3de0b), so every edit, baseline and write in flight below
   // belongs to the step it was drawn for and goes with it. After an await
   // the instance may be gone and `step` the one now on screen, so a
   // gesture reads the step it was aimed at before its first await.
-  let { step, jobId, onUpdate, refusals, children }: Props = $props();
+  let { step, jobId, onUpdate, refusals, children, carReview = false }: Props = $props();
 
   const initialDueOn =
     typeof step.metadata.due_on === 'string' ? step.metadata.due_on : '';
@@ -160,31 +168,20 @@
   /// packet is pinned to, and that version's spec is the one whose
   /// predicates will actually route this answer. A failed read leaves
   /// every route null — the select still shows its words, the button
-  /// still says Complete — so the surface degrades, never blanks.
-  let specSteps = $state<ReadonlyArray<SpecStep> | null>(null);
+  /// still says Complete — so the surface degrades, never blanks; and it
+  /// SAYS the read failed, because a bare word is also how an option
+  /// that opens nothing reads (backlog fdb90ae6).
+  let spec = $state<Remote<ReadonlyArray<SpecStep>>>({ kind: 'loading' });
+  let specSteps = $derived(spec.kind === 'ready' ? spec.data : null);
+  let routesAsked = $state(0);
   let hasEnumField = $derived((step.fields ?? []).some((f) => optionsFor(f) !== null));
   $effect(() => {
+    void routesAsked;
     if (!hasEnumField) return;
     let cancelled = false;
     void (async () => {
-      try {
-        const jr = await fetch(`/api/jobs/${jobId}`, { headers: { accept: 'application/json' } });
-        if (!jr.ok || cancelled) return;
-        const job = (await jr.json()) as { kind?: string; workflow_version?: number };
-        if (cancelled || !job.kind) return;
-        const kind = encodeURIComponent(job.kind);
-        const path =
-          typeof job.workflow_version === 'number'
-            ? `/api/workflows/${kind}/versions/${job.workflow_version}`
-            : `/api/workflows/${kind}`;
-        const sr = await fetch(path, { headers: { accept: 'application/json' } });
-        if (!sr.ok || cancelled) return;
-        const spec = (await sr.json()) as { steps?: unknown };
-        if (cancelled) return;
-        specSteps = Array.isArray(spec.steps) ? (spec.steps as SpecStep[]) : null;
-      } catch {
-        // No graph is a quiet absence: the words render without routes.
-      }
+      const read = await readSpecSteps(jobId);
+      if (!cancelled) spec = read;
     })();
     return () => {
       cancelled = true;
@@ -254,23 +251,25 @@
   /// An active step's holder is fixed until it is released (backlogs
   /// 650ebd0c, 0f42efa0), so the picker is not offered there.
   let locked = $derived(holderLocked(step));
+  /// On a held car's review, "release" is the car's act (backlog
+  /// d13c6642): this control then says it returns the step.
+  let onHeldCar = $derived(carStanding(step, carReview)?.kind === 'held');
   let agentHeld = $derived(locked && executorKind(step.assignee_id) === 'robot');
   let terminal = $derived(_isTerminal(step.status));
 
-  let employees = $state<Employee[]>([]);
+  /// The people a step can be assigned to. An unread roster is not an
+  /// empty one: the picker says so and offers the read again, and keeps
+  /// the recorded holder as its choice (backlog 34b92512).
+  let roster = $state<Remote<ReadonlyArray<Employee>>>({ kind: 'loading' });
+  let employees = $derived(roster.kind === 'ready' ? roster.data : []);
+  let rosterAsked = $state(0);
 
   $effect(() => {
+    void rosterAsked;
     let cancelled = false;
-    (async () => {
-      try {
-        const r = await fetch('/api/people');
-        if (r.ok) {
-          const roster = (await r.json()) as Employee[];
-          if (!cancelled) employees = roster;
-        }
-      } catch {
-        // ignore
-      }
+    void (async () => {
+      const read = await fetchNamed('/api/people', listIn<Employee>);
+      if (!cancelled) roster = read;
     })();
     return () => {
       cancelled = true;
@@ -496,7 +495,7 @@
   /// does; a partial release stays on screen rather than refreshing it
   /// away (the review of car 675f1858, #2).
   async function release(): Promise<void> {
-    const why = askReleaseReason();
+    const why = askReleaseReason(onHeldCar ? RETURN_STEP.question : undefined);
     if (why === null) return;
     const target = step.id;
     const told = refusals;
@@ -665,6 +664,15 @@
             />
           {/if}
         </label>
+        {#if options && spec.kind === 'failed'}
+          <p class="step-unread" role="status">
+            The read of which step each answer opens {readFailed(spec)}, so none is named here:
+            {spec.error}. The answers still work.
+            <button type="button" class="btn" onclick={() => (routesAsked += 1)}>
+              Read the steps again
+            </button>
+          </p>
+        {/if}
         {/if}
       {/each}
       {#if !agentHeld}
@@ -697,6 +705,9 @@
       disabled={terminal || saving || locked}
     >
       <option value="">— unassigned —</option>
+      {#if roster.kind === 'failed' && step.assignee_id && !empNames.has(step.assignee_id)}
+        <option value={step.assignee_id}>{step.assignee_id}</option>
+      {/if}
       {#each activeEmployees as e (e.id)}
         <option value={e.id}>{e.name} · {e.role}</option>
       {/each}
@@ -710,6 +721,15 @@
     {/if}
     {#if locked && !agentHeld}
       <span class="step-meta-row small step-holder-locked">{HOLDER_LOCKED_NOTE}</span>
+    {/if}
+    {#if roster.kind === 'failed'}
+      <p class="step-unread" role="status">
+        The read of the people {readFailed(roster)}, so this list does not say who is available:
+        {roster.error}.
+        <button type="button" class="btn" onclick={() => (rosterAsked += 1)}>
+          Read the people again
+        </button>
+      </p>
     {/if}
   </div>
 
@@ -787,8 +807,13 @@
       {#key holderKey}
         <details>
           <summary>Operator actions</summary>
-          <button class="btn" onclick={release} disabled={saving}>
-            Release this step
+          <button
+            class="btn"
+            onclick={release}
+            disabled={saving}
+            title={onHeldCar ? RETURN_STEP.title : undefined}
+          >
+            {onHeldCar ? RETURN_STEP.label : 'Release this step'}
           </button>
         </details>
       {/key}
@@ -801,9 +826,11 @@
         class="btn"
         onclick={release}
         disabled={saving}
-        title="Hand this step back — it returns to ready, and the next holder claims it"
+        title={onHeldCar
+          ? RETURN_STEP.title
+          : 'Hand this step back — it returns to ready, and the next holder claims it'}
       >
-        Release
+        {onHeldCar ? RETURN_STEP.label : 'Release'}
       </button>
     {/if}
     {#if !terminal && step.status === 'active' && !hasAsk && !agentHeld}
@@ -844,6 +871,12 @@
     font-size: 13.5px;
     font-weight: 700;
     color: var(--text);
+  }
+  /* A read that failed, said beside the control it was for. */
+  .step-unread {
+    margin: 4px 0 0;
+    font-size: 12px;
+    color: var(--err);
   }
   .step-ask-legend {
     margin-left: auto;

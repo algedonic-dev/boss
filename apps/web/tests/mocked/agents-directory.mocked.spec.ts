@@ -34,11 +34,13 @@ async function install(
     sent?: unknown[];
     /// Seats another writer moves the row to after the page has read it.
     movedTo?: ReadonlyArray<string>;
+    /// The seats the registry holds at first.
+    seats?: ReadonlyArray<string>;
   }> = {},
 ): Promise<void> {
   await installSmokeMocks(page);
   // The registry's seats, moved only by a write the door applies.
-  let seats: ReadonlyArray<string> = ['build'];
+  let seats: ReadonlyArray<string> = opts.seats ?? ['build'];
   const row = () => ({
     aliases: ['claude@algedonic.dev'],
     default_model: 'opus-5[1m]',
@@ -166,6 +168,51 @@ test.describe('/engineering/registry/agents', () => {
     expect(write?.method).toBe('PUT');
     expect(write?.url).toMatch(/\/api\/agents\/agent-claude\/stations$/);
     expect(write?.body).toEqual({ expected: ['build'], stations: ['algedonic'] });
+  });
+
+  // Unseating was the Seat button with its field cleared (backlog cca65d43).
+  test('an agent is unseated by a button that says so, and the card says what it still serves', async ({ page }) => {
+    const sent: unknown[] = [];
+    await install(page, { sent });
+    await mountPage(page, PAGE, { titleMatch: /Agents/ });
+
+    const card = page.locator('section.ag-card');
+    await card.getByRole('button', { name: 'Unseat agent-claude from build', exact: true }).click();
+    const result = card.locator('.ag-seat-result');
+    await expect(result).toContainText('Before: build');
+    await expect(result).toContainText('After: seated nowhere');
+    await expect(result).toContainText('the company’s own station');
+    await expect(card.locator('dt:has-text("Seats") + dd')).toHaveText('seated nowhere');
+    await expect(card.locator('input[name="stations"]')).toHaveValue('');
+    await expect(card.locator('.ag-unseat')).toHaveCount(0);
+    expect(sent.map((w) => (w as { body: unknown }).body)).toEqual([{ expected: ['build'], stations: [] }]);
+  });
+
+  test('one seat of several is dropped, and the rest keep their order', async ({ page }) => {
+    const sent: unknown[] = [];
+    await install(page, { sent, seats: ['build', 'gates', 'algedonic'] });
+    await mountPage(page, PAGE, { titleMatch: /Agents/ });
+
+    const card = page.locator('section.ag-card');
+    // What is typed in the Seat field is not what this button sends.
+    await card.locator('input[name="stations"]').fill('elsewhere');
+    await card.getByRole('button', { name: 'Unseat agent-claude from gates', exact: true }).click();
+    await expect(card.locator('dt:has-text("Seats") + dd')).toHaveText('build → algedonic');
+    await card.getByRole('button', { name: 'Unseat agent-claude from every station', exact: true }).click();
+    await expect(card.locator('dt:has-text("Seats") + dd')).toHaveText('seated nowhere');
+    expect(sent.map((w) => (w as { body: unknown }).body)).toEqual([
+      { expected: ['build', 'gates', 'algedonic'], stations: ['build', 'algedonic'] },
+      { expected: ['build', 'algedonic'], stations: [] },
+    ]);
+  });
+
+  test('unseating is refused when the seats moved, and nothing changes', async ({ page }) => {
+    await install(page, { movedTo: ['design-review'] });
+    await mountPage(page, PAGE, { titleMatch: /Agents/ });
+    const card = page.locator('section.ag-card');
+    await card.getByRole('button', { name: 'Unseat agent-claude from build', exact: true }).click();
+    await expect(card.locator('.ag-seat-refused')).toContainText('Nothing changed');
+    await expect(card.locator('dt:has-text("Seats") + dd')).toHaveText('design-review');
   });
 
   test('seats another writer moved since the page read them are refused, and the card shows what is held', async ({

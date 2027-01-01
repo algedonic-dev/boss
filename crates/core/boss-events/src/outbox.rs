@@ -339,6 +339,22 @@ where
     .map_err(|e| e.to_string())
 }
 
+/// An exact bounded history read that includes step changes must also
+/// wait for those step facts to reach the same audit snapshot.
+pub async fn packet_or_step_undrained<'e, E>(executor: E, packet: &str) -> Result<bool, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 {UNDRAINED_ROWS}
+         AND (o.payload->>'id' = $1 OR o.payload->>'job_id' = $1))"
+    ))
+    .bind(packet)
+    .fetch_one(executor)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// The ONE query for [`Undrained`] (CLAUDE.md §9a): the events door
 /// serves it on the pool, and design b046f510's rebuild runs it on its
 /// own locked transaction — hence generic over the executor.
@@ -1060,6 +1076,12 @@ pub struct PruneStats {
 ///   the guard matched on the id. Unreachable while every id is a fresh
 ///   v4; the guard does not lean on that.
 ///
+/// THE ROW JUDGED IS THE ROW DELETED, by its place in the table and not by
+/// its number. A damaged primary key lets two rows hold one `id` (backlog
+/// 8eb77136: numbers 9297767 to 9297770 on the live database), and deleting
+/// by number would take the second row, whose fact the log does not hold,
+/// along with the first. The walk itself stays on `id`.
+///
 /// HOW. Each batch is one short transaction: `DELETE … RETURNING` on at
 /// most `batch` rows chosen in id order with `FOR UPDATE SKIP LOCKED`
 /// (row locks only — no table lock, no rewrite; a row another session
@@ -1108,7 +1130,7 @@ pub async fn prune_delivered_outbox(
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
         let ids: Vec<i64> = sqlx::query_scalar(
             "WITH doomed AS ( \
-                 SELECT o.id FROM event_outbox o \
+                 SELECT o.ctid FROM event_outbox o \
                   WHERE o.id > $1 AND o.id < $2 \
                     AND o.delivered_at IS NOT NULL AND o.delivered_at < $3 \
                     AND EXISTS (SELECT 1 FROM audit_log a \
@@ -1120,7 +1142,7 @@ pub async fn prune_delivered_outbox(
                   ORDER BY o.id \
                   LIMIT $4 \
                   FOR UPDATE SKIP LOCKED) \
-             DELETE FROM event_outbox o USING doomed d WHERE o.id = d.id \
+             DELETE FROM event_outbox o USING doomed d WHERE o.ctid = d.ctid \
              RETURNING o.id",
         )
         .bind(after)

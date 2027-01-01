@@ -13,13 +13,18 @@ use boss_core::primitives::ClassRef;
 use boss_policy_client::{CurrentUser, controls};
 
 use super::InventoryApiState;
+use super::orders::require_purchase_order_read;
 use crate::port::InventoryRepository;
 use crate::procurement::signer::{Claimed, signed_write};
 use crate::types::{BillLine, VendorInvoice, VendorInvoiceStatus};
 
 pub(super) async fn ap_aging<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
+    CurrentUser(user): CurrentUser,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     // `today` comes from ClockClient so AP-aging buckets respect sim-time.
     let today = state.clock.now().await.now.date_naive();
     match state.inventory.ap_aging(today).await {
@@ -36,8 +41,12 @@ pub(super) struct ListVendorInvoicesQuery {
 
 pub(super) async fn list_vendor_invoices<R: InventoryRepository + 'static>(
     State(state): State<Arc<InventoryApiState<R>>>,
+    CurrentUser(user): CurrentUser,
     axum::extract::Query(q): axum::extract::Query<ListVendorInvoicesQuery>,
 ) -> Response {
+    if let Err(response) = require_purchase_order_read(state.policy.as_ref(), &user).await {
+        return response;
+    }
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
     match state
         .inventory

@@ -10,10 +10,13 @@
 //! refuses the move whole, a completed row keeps what it ran under — and
 //! every event rides the outbox.
 
+use std::collections::HashMap;
+
 use boss_core::actor::ActorId;
 use boss_core::job::{Job, JobId, JobStatus, Priority, StepId, StepStatus, Subject};
 use boss_core::publisher::EventStamp;
 use boss_jobs::JobsRepository;
+use boss_jobs::port::StepVersion;
 use boss_jobs::registry::{WorkflowSpec, materialize_steps_at, seedable_platform_workflows};
 use boss_testing::TestDb;
 use chrono::NaiveDate;
@@ -58,6 +61,12 @@ fn job(from: &WorkflowSpec) -> Job {
     }
 }
 
+/// The rows a move read, here every one the packet holds, as they stand.
+async fn read_of(repo: &boss_jobs::PgJobs, job: &JobId) -> HashMap<StepId, StepVersion> {
+    let rows = repo.list_steps_versioned(job).await.unwrap();
+    rows.into_iter().map(|(row, at)| (row.id, at)).collect()
+}
+
 async fn outbox(db: &TestDb, kind: &str) -> Vec<serde_json::Value> {
     sqlx::query_as::<_, (serde_json::Value,)>(
         "SELECT payload FROM event_outbox WHERE kind = $1 ORDER BY timestamp",
@@ -100,8 +109,6 @@ async fn a_repin_unskips_only_the_rows_the_plan_re_derived() {
         }
         repo.add_step(s).await.unwrap();
     }
-    let versions = repo.list_steps_versioned(&j.id).await.unwrap();
-    let read_of = |id| versions.iter().find(|(s, _)| s.id == id).map(|(_, v)| *v);
     let row = |slug: &str| {
         rows.iter()
             .find(|s| s.spec_slug.as_deref() == Some(slug))
@@ -120,13 +127,13 @@ async fn a_repin_unskips_only_the_rows_the_plan_re_derived() {
             changed: vec!["`procedure`".into()],
             kept: vec![],
             unskipped,
-            read: read_of(step.id),
             step,
         }
     };
     let plan = boss_jobs::repin::RepinPlan {
         reprojected: vec![rewritten("build", true), rewritten("merged", false)],
         inserted: vec![],
+        read: read_of(&repo, &j.id).await,
     };
     let stamp = EventStamp::new("jobs", ActorId::Human("emp-bootstrap-admin".into()));
     let record = boss_jobs::repin::record(&plan, 1, 2, "emp-bootstrap-admin", stamp.timestamp);
@@ -191,20 +198,15 @@ async fn a_repin_that_opens_rows_refuses_a_packet_closed_since_it_was_judged() {
         .expect("build row")
         .clone();
     build.status = StepStatus::Pending;
-    let (_, read) = repo
-        .get_step_versioned(&build.id)
-        .await
-        .unwrap()
-        .expect("build");
     let plan = boss_jobs::repin::RepinPlan {
         reprojected: vec![boss_jobs::repin::Reprojected {
             step: build,
             changed: vec!["status".into()],
             kept: vec![],
             unskipped: true,
-            read: Some(read),
         }],
         inserted: vec![],
+        read: read_of(&repo, &j.id).await,
     };
 
     sqlx::query("UPDATE jobs SET status = 'closed' WHERE id = $1")
@@ -280,11 +282,7 @@ async fn a_repin_planned_before_the_first_claim_cannot_erase_its_mark() {
         .id;
 
     // The convert's read: Ready, unmarked; its plan moves the text.
-    let (mut next, read) = repo
-        .get_step_versioned(&build_id)
-        .await
-        .unwrap()
-        .expect("build");
+    let mut next = repo.get_step(&build_id).await.unwrap().expect("build");
     next.title = "Build it (v2 text)".into();
     let plan = boss_jobs::repin::RepinPlan {
         reprojected: vec![boss_jobs::repin::Reprojected {
@@ -292,9 +290,9 @@ async fn a_repin_planned_before_the_first_claim_cannot_erase_its_mark() {
             changed: vec!["title".into()],
             kept: vec![],
             unskipped: false,
-            read: Some(read),
         }],
         inserted: vec![],
+        read: read_of(&repo, &j.id).await,
     };
 
     // The FIRST claim lands between the read and the write.

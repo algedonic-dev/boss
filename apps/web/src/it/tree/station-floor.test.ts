@@ -43,7 +43,7 @@ const reads = (over: Partial<FloorReads> = {}): FloorReads => ({
     { station: 'loading-dock', kind: 'group', workflow_kind: 'ship-a-change', depth: 0, oldest_age_days: null, also_elsewhere: 0 },
   ]),
   claims: { kind: 'ready', data: parsePageClaims(claimsRead([heldClaim('j-held', 'gates', { since: ago(0.5), holder: 'automation:gate-runner', executor_kind: 'automaton' })])) },
-  flow: flowOf([['engineering', 5, 4], ['gates', 3, 2], ['loading-dock', 2, 0], ['design', 0, 0], ['forge', 1, 1], ['probe-shed', 0, 0]]),
+  flow: flowOf([['engineering', 5, 4], ['gates', 3, 2], ['loading-dock', 2, 0], ['architecture', 0, 0], ['forge', 1, 1], ['probe-shed', 0, 0]]),
   queues: new Map([['gates', queue('gates', [
     { id: 'j-held', title: 'Held at the gates', openedAt: ago(2) },
     { id: 'j-1', title: 'First in line', openedAt: ago(0.2) },
@@ -215,7 +215,7 @@ describe('the layout: fixed places', () => {
   test('the fallback grid lays the parts along the routes, the admission machine left, the Outbound record right, the peer beyond it', () => {
     const l = layoutFloor(tree(OUT_ROWS), 'engineering');
     const x = (p: string) => l.parts.get(p)!.x;
-    expect(x('gates')).toBe(x('design'));
+    expect(x('gates')).toBe(x('architecture'));
     expect(x('loading-dock')).toBeGreaterThan(x('gates'));
     expect(x('probe-shed')).toBeGreaterThan(x('loading-dock'));
     expect(l.admission.x + l.admission.w).toBeLessThan(x('gates'));
@@ -234,8 +234,8 @@ describe('the layout: fixed places', () => {
     const f = l.parts.get('forge')!;
     expect(g.placed).toBe('declared');
     expect([g.x - f.x, g.y - f.y, g.w, g.h]).toEqual([290, 0, 230, 170]);
-    expect(l.parts.get('design')!.placed).toBe('grid');
-    expect(l.parts.get('design')!.y).toBeGreaterThanOrEqual(g.y + g.h);
+    expect(l.parts.get('architecture')!.placed).toBe('grid');
+    expect(l.parts.get('architecture')!.y).toBeGreaterThanOrEqual(g.y + g.h);
   });
 
   test('only `placement` places a part: v1’s `floor` cell, or a box under that key, takes the grid', () => {
@@ -349,7 +349,7 @@ describe('the floor', () => {
     expect(route('loading-dock>probe-shed').dashed).toBe(true);
     expect(route('loading-dock>probe-shed').title).toBe('loading-dock recorded no departure in the last day, so nothing crossed here');
     // The admission machine feeds every part no sibling routes into.
-    expect(m.routes.filter((r) => r.key.startsWith('admission>')).map((r) => r.key)).toEqual(['admission>design', 'admission>forge', 'admission>gates']);
+    expect(m.routes.filter((r) => r.key.startsWith('admission>')).map((r) => r.key)).toEqual(['admission>architecture', 'admission>forge', 'admission>gates']);
     const unread = floorModel(tree(), 'engineering', reads({ flow: { kind: 'failed', error: '/api/stations/flow: HTTP 503' } }), NOW);
     expect(unread.routes.every((r) => r.unread && !r.dashed)).toBe(true);
     expect(unread.notes).toContain('The flow read failed, so no route is judged: /api/stations/flow: HTTP 503');
@@ -363,11 +363,11 @@ describe('the floor', () => {
     // arrived once, and work addressed into the subtree that no part's
     // predicate admits is in the group's row alone. Here the parts come
     // to 224 and the group read 240 (84dea947).
-    const rows = [['engineering', 240, 322], ['gates', 179, 269], ['loading-dock', 2, 0], ['design', 0, 0], ['forge', 18, 18], ['probe-shed', 25, 22]] as const;
+    const rows = [['engineering', 240, 322], ['gates', 179, 269], ['loading-dock', 2, 0], ['architecture', 0, 0], ['forge', 18, 18], ['probe-shed', 25, 22]] as const;
     const live = flowOf(rows);
     const m = floorModel(tree(), 'engineering', reads({ flow: live }), NOW);
     const admission = m.routes.filter((r) => r.key.startsWith('admission>'));
-    expect(admission.map((r) => r.key)).toEqual(['admission>design', 'admission>forge', 'admission>gates']);
+    expect(admission.map((r) => r.key)).toEqual(['admission>architecture', 'admission>forge', 'admission>gates']);
     expect(admission.every((r) => !r.dashed && !r.unread)).toBe(true);
     expect(admission[0]!.title).toBe('240 arrivals anywhere in engineering in the last day');
     // What the comment above says of this read, held to its own figures.
@@ -401,6 +401,6 @@ describe('the floor', () => {
     const t = tree();
     expect(queuesToRead(t, 'engineering', reads().load)).toEqual(['forge', 'gates']);
     expect(queuesToRead(t, 'engineering', { kind: 'loading' })).toEqual([]);
-    expect(queuesToRead(t, 'engineering', { kind: 'failed', error: 'x' })).toEqual(['design', 'forge', 'gates', 'loading-dock', 'probe-shed']);
+    expect(queuesToRead(t, 'engineering', { kind: 'failed', error: 'x' })).toEqual(['architecture', 'forge', 'gates', 'loading-dock', 'probe-shed']);
   });
 });

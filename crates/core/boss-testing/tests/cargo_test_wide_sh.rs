@@ -243,6 +243,18 @@ impl Fixture {
         self
     }
 
+    /// What `width` prints: the width `run` would take, for a caller
+    /// that starts the binaries itself.
+    fn width(&self, env: &[(&str, &str)]) -> String {
+        let out = self
+            .script(env)
+            .arg("width")
+            .output()
+            .expect("run cargo-test-wide.sh width");
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     fn run(&self, mode: &str, env: &[(&str, &str)]) -> Output {
         self.command(mode, env)
             .output()
@@ -283,12 +295,20 @@ impl Fixture {
     }
 
     fn command(&self, mode: &str, env: &[(&str, &str)]) -> Command {
+        let mut cmd = self.script(env);
+        cmd.arg(mode).arg(&self.state).arg(&self.cargo).args([
+            "test",
+            "-p",
+            "alpha",
+            "--all-features",
+            "--no-fail-fast",
+        ]);
+        cmd
+    }
+
+    fn script(&self, env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new("bash");
         cmd.arg(self.dir.join(SCRIPT))
-            .arg(mode)
-            .arg(&self.state)
-            .arg(&self.cargo)
-            .args(["test", "-p", "alpha", "--all-features", "--no-fail-fast"])
             .current_dir(&self.dir)
             .env(
                 "PATH",
@@ -661,6 +681,7 @@ fn the_width_is_half_the_build_jobs_within_the_connection_budget() {
                    "source": "server", "clients_per_binary": 18}),
             "{s}"
         );
+        assert_eq!(f.width(&env), want.to_string(), "`width` and `run` differ");
         let asked = fs::read_to_string(f.marks.join("psql-argv")).unwrap_or_default();
         assert!(
             asked.contains(URL) && asked.contains("max_connections"),

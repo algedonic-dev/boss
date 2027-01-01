@@ -493,10 +493,7 @@ pub fn fetch_employees(api_base: &str) -> std::collections::HashMap<String, Stri
     match client
         .get(&url)
         .header("x-sim-origin", "true")
-        .header(
-            "x-boss-user",
-            r#"{"id":"automation:brewery-sim","role":"platform-admin","access_tier":"operator","territory_account_ids":[],"direct_report_ids":[],"department":"platform"}"#,
-        )
+        .header("x-boss-user", SIM_IDENTITY)
         .send()
     {
         Ok(resp) if resp.status().is_success() => match resp.json::<Vec<Row>>() {
@@ -535,6 +532,10 @@ fn people_base_url(api_base: &str) -> String {
     }
 }
 
+/// Who the simulator's own reads sign as: its automation, which the
+/// roster and the vendor list answer by grant (backlog cda177ef).
+const SIM_IDENTITY: &str = r#"{"id":"automation:brewery-sim","role":"platform-admin","access_tier":"operator","territory_account_ids":[],"direct_report_ids":[],"department":"platform"}"#;
+
 /// Fetch each vendor's behavior profile from boss-inventory
 /// (`GET /api/inventory/vendors`) → `(vendor_id, VendorBehavior)` for every
 /// vendor that carries one (the supplier categories, bootstrapped from their
@@ -561,7 +562,14 @@ pub fn fetch_vendors(api_base: &str) -> Vec<(String, VendorBehavior)> {
             return out;
         }
     };
-    match client.get(&url).header("x-sim-origin", "true").send() {
+    // Signed like the roster read: the vendor list answers a caller by
+    // grant (backlog cda177ef).
+    match client
+        .get(&url)
+        .header("x-sim-origin", "true")
+        .header("x-boss-user", SIM_IDENTITY)
+        .send()
+    {
         Ok(resp) if resp.status().is_success() => match resp.json::<Vec<Row>>() {
             Ok(rows) => {
                 for r in rows {

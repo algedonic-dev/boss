@@ -4,8 +4,9 @@
 //!
 //! The switch is each row's `switch` column in infra/dev/build-runners.tsv:
 //! a runner is made only by `Runner::from_checkout`, which reads that file
-//! and refuses a row that is not `on`, so no caller can switch a row on in
-//! memory (review 650f860c F2). This pin holds every row `off` and the
+//! and refuses a row that is not `on` here and on origin/main, so no caller
+//! can switch a row on in memory (review 650f860c F2) or by an edit that
+//! has not landed (review c284f71d A2). This pin holds every row `off` and the
 //! boot wiring clear of the file, so turning a pool on is a reviewed car
 //! that changes this pin with the row.
 

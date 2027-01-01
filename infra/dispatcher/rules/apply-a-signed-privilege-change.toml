@@ -1,0 +1,24 @@
+# The write of a signed privilege change (design 71f1113a D3, David
+# 2026-11-30; backlog 844aa03d): when a platform-admin approves a
+# `change-a-privilege` packet with a passkey, the policy service is asked to
+# make that one change, and its answer closes the packet's `apply` step.
+#
+# THE NAME IS THE CALLER. The door, POST /api/policy/changes, takes this
+# rule and no other (`WRITER` in boss-policy-client's privilege_change.rs),
+# so a rename here is a rename there.
+#
+# IT CARRIES NO AUTHORITY: the service judges the write on what the signer
+# may grant, from the packet it reads itself.
+[[rule]]
+name = "apply-a-signed-privilege-change"
+why = """
+EXTERNAL TO THE PROTOCOL: the effect is a row in the policy service, which no
+Workflow definition can write. The approval, the wait and both endings are the
+protocol's own steps; this rule only asks and records the answer.
+"""
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+on_event = "step.done.sign-off"
+when = 'workflow_kind = "change-a-privilege" AND spec_slug = "authorise" AND metadata.decision = "approved"'
+[[rule.do]]
+handler = "policy.apply_signed_change"

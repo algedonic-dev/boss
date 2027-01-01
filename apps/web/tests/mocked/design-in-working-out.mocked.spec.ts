@@ -1,4 +1,4 @@
-// /engineering/design as IN, WORKING and OUT (backlog 08372fdb, from page audit
+// /engineering/architecture as IN, WORKING and OUT (backlog 08372fdb, from page audit
 // 79db48ae, 2026-09-23).
 //
 // The page rendered only an untouched IN queue: a review saved but not
@@ -81,7 +81,7 @@ async function mocks(page: Page, decided: (r: Route) => Promise<void>): Promise<
 
 test('IN says how far each review has got — a saved one does not read as untouched', async ({ page }) => {
   await mocks(page, (r) => json(r, DECIDED));
-  await page.goto('/engineering/design');
+  await page.goto('/engineering/architecture');
 
   const row = (title: string) => page.locator('.design-table tr').filter({ hasText: title });
   await expect(row('A half-answered design')).toContainText('saved · 2 of 3 answered');
@@ -90,7 +90,7 @@ test('IN says how far each review has got — a saved one does not read as untou
 
 test('WORKING and OUT render what the decided station holds', async ({ page }) => {
   await mocks(page, (r) => json(r, DECIDED));
-  await page.goto('/engineering/design');
+  await page.goto('/engineering/architecture');
 
   await expect(page.getByText('Decided, being folded (1)')).toBeVisible();
   const working = page.locator('.decided-table tr').filter({ hasText: 'A design being folded' });
@@ -102,9 +102,45 @@ test('WORKING and OUT render what the decided station holds', async ({ page }) =
   await expect(settled).toContainText('docs/architecture-decisions.md §Design docs');
 });
 
+test('question-free records keep their own fold and settled labels', async ({ page }) => {
+  await mocks(page, (r) => json(r, DECIDED));
+  await page.route(/\/api\/stations\/design-review\/queue/, (r) => json(r, {
+    ...IN,
+    lens: { ...IN.lens, panels: ['queue', 'decided', 'recorded'] },
+  }));
+  await page.route(/\/api\/stations\/design-recorded\/queue/, (r) => json(r, {
+    station: 'design-recorded',
+    discipline: ['recency'],
+    terminal_window_days: 7,
+    total: 2,
+    data: [
+      D('record-fold', 'A recorded design waiting to fold', 'open'),
+      D('record-done', 'A published decision record', 'closed', {
+        closed_on: '2026-09-23',
+        metadata: { outcome: 'published' },
+      }),
+    ],
+    steps: {
+      'record-fold': [review('r3', 'pending', [], []), fold('f3', 'ready')],
+      'record-done': [review('r4', 'pending', [], []), fold('f4', 'completed', {
+        folded_into: 'docs/architecture-decisions.md §Decisions',
+      })],
+    },
+  }));
+  await page.goto('/engineering/architecture');
+
+  await expect(page.getByText('Recorded without questions, being folded (1)')).toBeVisible();
+  await expect(page.getByText('Settled decision records in the last 7 days (1)')).toBeVisible();
+  const waiting = page.getByRole('row').filter({ hasText: 'A recorded design waiting to fold' });
+  const published = page.getByRole('row').filter({ hasText: 'A published decision record' });
+  await expect(waiting).toContainText('waiting for a builder');
+  await expect(published).toContainText('docs/architecture-decisions.md §Decisions');
+  await expect(page.getByText('Decided, being folded (1)')).toBeVisible();
+});
+
 test('a failed decided read says so, and the review queue still renders', async ({ page }) => {
   await mocks(page, (r) => json(r, 'down', 503));
-  await page.goto('/engineering/design');
+  await page.goto('/engineering/architecture');
 
   await expect(page.locator('.load-failed')).toContainText('Could not read the decided designs: HTTP 503');
   // Not an empty WORKING and OUT: a failed read is never "nothing decided".

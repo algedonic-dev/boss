@@ -25,6 +25,28 @@ use boss_testing::TestDb;
 use chrono::{NaiveDate, Utc};
 use uuid::Uuid;
 
+/// A jobs adapter beside the step-plugin registry it reads.
+type Stamping<R> = (R, Arc<dyn StepPluginRegistry>);
+
+boss_testing::adapters_agree! {
+    adapters {
+        in_memory => {
+            let registry = Arc::new(InMemoryStepPlugins::new());
+            let repo = InMemoryJobs::new().with_step_plugins(registry.clone());
+            ((repo, registry as Arc<dyn StepPluginRegistry>), ())
+        },
+        postgres => {
+            let db = TestDb::new().await;
+            let registry: Arc<dyn StepPluginRegistry> =
+                Arc::new(PgStepPlugins::new(db.pool.clone()));
+            ((PgJobs::new(db.pool.clone()), registry), db)
+        },
+    }
+    cases {
+        a_new_step_is_stamped_with_the_version_that_serves_its_kind,
+    }
+}
+
 /// A kind a plugin is published for in the test, and one nothing
 /// serves — neither exists in the migrations' own plugin rows.
 const SERVED: &str = "emerald-inspection";
@@ -78,10 +100,10 @@ async fn stored_version<R: JobsRepository>(repo: &R, step: &Step) -> i32 {
 }
 
 async fn a_new_step_is_stamped_with_the_version_that_serves_its_kind<R: JobsRepository>(
-    repo: &R,
-    registry: &dyn StepPluginRegistry,
+    (repo, registry): &Stamping<R>,
     adapter: &str,
 ) {
+    let registry = registry.as_ref();
     // Two published versions, so the stamp cannot pass as a default 1.
     publish_a_version(registry).await;
     let active = publish_a_version(registry).await;
@@ -157,20 +179,4 @@ async fn a_new_step_is_stamped_with_the_version_that_serves_its_kind<R: JobsRepo
         0,
         "{adapter}: with no active plugin the step is written at 0"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_in_memory_adapter_stamps_a_steps_plugin_version() {
-    let registry = Arc::new(InMemoryStepPlugins::new());
-    let repo = InMemoryJobs::new().with_step_plugins(registry.clone());
-    a_new_step_is_stamped_with_the_version_that_serves_its_kind(&repo, &*registry, "in-memory")
-        .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_pg_adapter_stamps_a_steps_plugin_version() {
-    let db = TestDb::new().await;
-    let repo = PgJobs::new(db.pool.clone());
-    let registry = PgStepPlugins::new(db.pool.clone());
-    a_new_step_is_stamped_with_the_version_that_serves_its_kind(&repo, &registry, "postgres").await;
 }

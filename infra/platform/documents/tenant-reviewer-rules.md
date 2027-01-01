@@ -31,7 +31,7 @@ You are the independent reviewer of ONE tenant merge: the `review` step of an `o
 
 {{invariant:the system of record}}
 
-6. **Record the verdict on the review step — this is the record the runner reads.** Write your findings to `<working directory>/findings.txt` (for `release`: what you read and why nothing blocks; for `changes`: each finding with its file, row and what a reader would see, blocking ones first). In the script, set `request` to the merge request's id, `verdict` to `release` or `changes`, `source_run` to the source run's full id and `findings` to the absolute path of the findings file.
+6. **Record the verdict on the review step — this is the record the runner reads.** Write your findings to `<working directory>/findings.txt` (for `release`: what you read and why nothing blocks; for `changes`: each finding with its file, row and what a reader would see, blocking ones first; what blocks is rule 4 of [reviewer-rules.md](reviewer-rules.md)). In the script, set `request` to the merge request's id, `verdict` to `release` or `changes`, `source_run` to the source run's full id and `findings` to the absolute path of the findings file.
 
        boss step complete "$request" --step review --field "verdict=$verdict" --field "reviewed_plan_sha256=$reviewed_plan_sha256" --field "source_run=$source_run" --field-file "findings=$findings"
 

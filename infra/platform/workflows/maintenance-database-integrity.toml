@@ -1,0 +1,40 @@
+[[workflow]]
+kind = "maintenance-database-integrity"
+label = "Database damage check"
+category = "platform"
+subject_kinds = ["custom"]
+owning_team = "platform"
+description = "Checks every B-tree index and every table of the live database for damage, after each database start and once a week. It only reads. Ordinary damage files a critical item per object. Widespread damage also files a summary with counts. A check that does not finish files its own item. A tick with nothing owed files no packet."
+metadata = { owner = "9660c60f-eb47-4405-ae08-fcbb30c71e5f", department = "it", owner_role = "platform-admin", list_group = { code = "machine", label = "Machine activity" } }
+
+[[workflow.step]]
+title = "scheduled"
+kind = "trigger"
+ready_when = "true"
+title_template = "Database started, or a week passed"
+metadata_defaults = { trigger_kind = "periodic", trigger_name = "cluster-cronjob" }
+
+[[workflow.step]]
+title = "run"
+kind = "task"
+ready_when = "steps.scheduled.done"
+title_template = "Run to completion"
+audience = { individual = "automation:boss-step" }
+metadata_defaults = { at = "134464a5-0b56-4386-86cb-d354c7448fdf" }
+fields = [{ name = "result", field_type = "string", required = true }]
+
+[[workflow.step]]
+title = "completed"
+kind = "outcome"
+ready_when = "steps.run.done AND steps.run.metadata.result = \"ok\""
+title_template = "No damage found"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "completed" }
+
+[[workflow.step]]
+title = "failed"
+kind = "outcome"
+ready_when = "steps.run.done AND steps.run.metadata.result != \"ok\""
+title_template = "Damage found, or not finished"
+metadata_defaults = { outcome_kind = "aborted" }
+terminal = { outcome = "failed" }

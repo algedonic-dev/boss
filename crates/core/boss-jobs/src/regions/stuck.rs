@@ -130,11 +130,12 @@ fn stations_stuck(inputs: &RegionInputs<'_>) -> StuckPart {
     };
     // A packet at a station that served nothing is WAITING when every
     // step that put it there waits on its named owner inside its declared
-    // bound — the region's own attention arm, read per packet — and stuck
-    // otherwise (backlog 6254e602).
+    // bound, or when its recorded block names a packet still open — the
+    // region's own attention arm, read per packet — and stuck otherwise
+    // (backlogs 6254e602 and 59dfc67e).
     let mut part = StuckPart::new("marshalling");
     for s in &stations {
-        for m in &s.members {
+        for m in super::marshalling::waiting_members(s) {
             if super::marshalling::not_draining(s) {
                 match super::marshalling::member_wait(s, m, inputs.internal_protocols, inputs.now) {
                     Ok(_) => part.waiting.push(m.clone()),
@@ -680,6 +681,7 @@ mod tests {
             flow_folded: false,
             opened: Default::default(),
             standing: Vec::new(),
+            blocked: Default::default(),
         };
         let stations = vec![
             station("design-review", &["px", aging_id.as_str()], Some(0)),
@@ -753,6 +755,7 @@ mod tests {
             auto_release: None,
             folded_into: None,
             carrier_spent: None,
+            landed_in: None,
         }];
         status.held = vec![crate::yard::HeldGreen {
             branch: "feat/held-green".into(),

@@ -124,7 +124,15 @@ pub fn same_iso_week(a: NaiveDate, b: NaiveDate) -> bool {
     a.iso_week() == b.iso_week()
 }
 
-/// `YYYY-Www`, the week a retro covers, stamped on the packet.
+/// The week a retro opened on `day` reviews: the ISO week that ended
+/// before it. The rule fires as a week begins, and naming that week left
+/// each retro nothing whole to read until the next one opened and
+/// superseded it (backlog ea55c96c).
+pub fn reviewed_week(day: NaiveDate) -> String {
+    week_label(day - chrono::Duration::days(7))
+}
+
+/// `YYYY-Www`, the ISO week `day` is in.
 pub fn week_label(day: NaiveDate) -> String {
     let w = day.iso_week();
     format!("{}-W{:02}", w.year(), w.week())
@@ -179,13 +187,13 @@ pub fn department_packet(
     json!({
         "kind": kind,
         "subject": { "subject_kind": "custom", "id": code },
-        "title": format!("{display_name} retro — week {}", week_label(today)),
+        "title": format!("{display_name} retro — week {}", reviewed_week(today)),
         "owner_id": owner,
         "priority": "standard",
         "status": "open",
         "metadata": {
             "department": code,
-            "week": week_label(today),
+            "week": reviewed_week(today),
             "spawned_by_rule": ctx.rule_name,
             "triggered_by_event_id": ctx.triggering_event_id,
             "triggered_by_topic": ctx.triggering_topic,
@@ -258,12 +266,12 @@ pub fn platform_packet(
     json!({
         "kind": kind,
         "subject": { "subject_kind": "custom", "id": subject },
-        "title": format!("{kind} — week {}", week_label(today)),
+        "title": format!("{kind} — week {}", reviewed_week(today)),
         "owner_id": owner,
         "priority": "standard",
         "status": "open",
         "metadata": {
-            "week": week_label(today),
+            "week": reviewed_week(today),
             "departments_skipped": skipped,
             "spawned_by_rule": ctx.rule_name,
             "triggered_by_event_id": ctx.triggering_event_id,
@@ -374,10 +382,11 @@ impl Handler for RetroOpen {
         }
         // THE FIRING'S DAY, DEFINED ON PURPOSE (backlog 2b03a2df). The
         // weekly rule fires as `clock.day`, which carries `_day` and no
-        // instant (eabc5943), so the week this pass judges and stamps is
-        // the day the calendar fired — never the day the dispatcher got
-        // round to it, which a catch-up or redelivery moves into the
-        // next week. No day on the firing is refused, not guessed.
+        // instant (eabc5943), so this pass judges the week of the day the
+        // calendar fired and stamps the one before it — never the day the
+        // dispatcher got round to it, which a catch-up or redelivery
+        // moves into the next week. No day on the firing is refused, not
+        // guessed.
         let today = ctx.firing_day()?;
         let owner = owner_for_filing(self.owner.as_ref(), &ctx.rule_name).await;
 
@@ -510,7 +519,7 @@ impl Handler for RetroOpen {
 
         tracing::info!(
             rule = %ctx.rule_name,
-            week = %week_label(today),
+            week = %reviewed_week(today),
             departments = departments.len(),
             opened,
             skipped = skips.len(),
@@ -585,6 +594,15 @@ mod tests {
             Decision::Open,
             "a fortnight-old packet, open or not, suppresses nothing"
         );
+    }
+
+    #[test]
+    fn a_retro_reviews_the_week_that_ended_before_it_opened() {
+        assert_eq!(reviewed_week(d("2026-12-28")), "2026-W52");
+        // A late firing inside the week still names the last whole one.
+        assert_eq!(reviewed_week(d("2026-12-31")), "2026-W52");
+        // Across a year whose last week is 53.
+        assert_eq!(reviewed_week(d("2027-01-04")), "2026-W53");
     }
 
     #[test]
@@ -697,10 +715,10 @@ mod tests {
         assert_eq!(b["subject"]["id"], "sales");
         assert_eq!(b["subject"]["subject_kind"], "custom");
         assert_eq!(b["metadata"]["department"], "sales");
-        assert_eq!(b["metadata"]["week"], "2026-W39");
+        assert_eq!(b["metadata"]["week"], "2026-W38");
         assert_eq!(b["metadata"]["spawned_by_rule"], "department-retros-weekly");
         assert_eq!(b["owner_id"], "emp-owner");
-        assert_eq!(b["title"], "Sales retro — week 2026-W39");
+        assert_eq!(b["title"], "Sales retro — week 2026-W38");
     }
 
     /// Backlog a4fda30b: the verdict is the readiness read's own
@@ -798,7 +816,36 @@ mod tests {
             b["metadata"].get("department").is_none(),
             "the platform is not a department"
         );
-        assert_eq!(b["metadata"]["week"], "2026-W39");
+        assert_eq!(b["metadata"]["week"], "2026-W38");
+    }
+
+    /// The args the weekly rule hands this handler.
+    fn weekly_args() -> Vec<(String, ExprValue)> {
+        [
+            ("department_kind", "department-retro"),
+            ("platform_kind", "protocol-retro"),
+            ("platform_subject", "infra/protocol-retro"),
+        ]
+        .map(|(k, v)| (k.to_string(), ExprValue::String(v.into())))
+        .to_vec()
+    }
+
+    fn owner() -> Arc<dyn boss_core::platform_owner::PlatformOwner> {
+        Arc::new(boss_core::platform_owner::Fixed("emp-owner".into()))
+    }
+
+    /// The packets one firing files against a far side holding `answers`.
+    async fn filed(answers: Vec<(&'static str, Value)>, ctx: &InvocationContext) -> Vec<Value> {
+        let stub = crate::handlers::listing_stub::serve(answers).await;
+        RetroOpen::new(stub.base.clone(), owner())
+            .invoke(&weekly_args(), ctx)
+            .await
+            .expect("the firing passes");
+        stub.sent()
+            .into_iter()
+            .filter(|(w, _)| w == "POST /api/jobs")
+            .map(|(_, b)| b)
+            .collect()
     }
 
     /// THE WEEK IS THE FIRING'S DAY, NOT THE CONSUMER'S (backlog
@@ -809,7 +856,7 @@ mod tests {
     /// firing's own day decides the window and the stamp now, and a
     /// firing with no day is refused rather than dated by the dispatcher.
     #[tokio::test]
-    async fn a_day_firing_files_the_retros_for_its_own_week() {
+    async fn a_day_firing_files_the_retros_for_the_week_before_its_own() {
         use crate::handlers::listing_stub::{empty_listing, serve};
         let answers = || {
             vec![
@@ -824,37 +871,12 @@ mod tests {
                 ("/api/jobs", empty_listing()),
             ]
         };
-        let args = vec![
-            (
-                "department_kind".to_string(),
-                ExprValue::String("department-retro".into()),
-            ),
-            (
-                "platform_kind".to_string(),
-                ExprValue::String("protocol-retro".into()),
-            ),
-            (
-                "platform_subject".to_string(),
-                ExprValue::String("infra/protocol-retro".into()),
-            ),
-        ];
-        let owner = || Arc::new(boss_core::platform_owner::Fixed("emp-owner".into()));
-        let stub = serve(answers()).await;
-        RetroOpen::new(stub.base.clone(), owner())
-            .invoke(&args, &ctx())
-            .await
-            .expect("the week's retros open");
-        let posts: Vec<Value> = stub
-            .sent()
-            .into_iter()
-            .filter(|(w, _)| w == "POST /api/jobs")
-            .map(|(_, b)| b)
-            .collect();
+        let posts = filed(answers(), &ctx()).await;
         assert_eq!(posts.len(), 2, "one department + the platform: {posts:?}");
         for p in &posts {
             assert_eq!(
-                p["metadata"]["week"], "2026-W39",
-                "the week of the firing's _day (2026-09-21): {p}"
+                p["metadata"]["week"], "2026-W38",
+                "the week before the firing's _day (2026-09-21): {p}"
             );
         }
 
@@ -864,10 +886,105 @@ mod tests {
             ..ctx()
         };
         let err = RetroOpen::new(dark.base.clone(), owner())
-            .invoke(&args, &no_day)
+            .invoke(&weekly_args(), &no_day)
             .await
             .expect_err("a firing with no day");
         assert!(err.is_permanent(), "{err}");
         assert_eq!(dark.writes(), Vec::<String>::new(), "nothing filed");
+    }
+
+    /// THE CHANGEOVER (backlog ea55c96c). The firing of 2026-12-28 named
+    /// W53, the week it opened in. The next firing, 2027-01-04, names W53
+    /// too, now whole: it must open beside those still-open packets, which
+    /// the daily rule then supersedes, and a repeat of the same firing, on
+    /// the day or later that week, must file no twin.
+    #[tokio::test]
+    async fn the_first_firing_to_name_the_ended_week_replaces_the_retros_that_named_it_early() {
+        use crate::handlers::jobs_supersede_by_next::JobsSupersedeByNext;
+        use crate::handlers::listing_stub::serve;
+        const FINANCE: &str = "/api/jobs?kind=department-retro&subject_id=finance";
+        const PLATFORM: &str = "/api/jobs?kind=protocol-retro&subject_id=infra/protocol-retro";
+        let firing = InvocationContext {
+            triggering_event_id: "clock-day:2027-01-04".into(),
+            event_payload: json!({ "_day": "2027-01-04" }),
+            ..ctx()
+        };
+        // A filed body as the jobs API lists it once admitted.
+        let admitted = |mut packet: Value, n: u128, day: &str| {
+            packet["id"] = json!(uuid::Uuid::from_u128(n));
+            packet["opened_on"] = json!(day);
+            packet["opened_at"] = json!(format!("{day}T00:08:00Z"));
+            packet["steps"] = json!([
+                { "spec_slug": "collect", "status": "ready", "kind": "task", "metadata": {} },
+                { "spec_slug": "superseded", "status": "pending", "kind": "outcome",
+                  "metadata": { "outcome_kind": "withdrawn" } },
+            ]);
+            packet
+        };
+        let page = |row: &Value| json!({ "data": [row], "total": 1 });
+        let holding = |finance: &Value, platform: &Value| {
+            let roster = json!({ "code": "finance", "display_name": "Finance" });
+            let ready = json!({ "protocols": { "has": true } });
+            vec![
+                ("/api/departments", page(&roster)),
+                ("/api/departments/finance/readiness", ready),
+                (FINANCE, page(finance)),
+                (PLATFORM, page(platform)),
+            ]
+        };
+        let early = |kind: &str, subject: &str, n: u128| {
+            let packet = json!({
+                "kind": kind,
+                "subject": { "subject_kind": "custom", "id": subject },
+                "status": "open",
+                "metadata": { "week": "2026-W53" },
+            });
+            admitted(packet, n, "2026-12-28")
+        };
+        let early_finance = early("department-retro", "finance", 1);
+        let early_platform = early("protocol-retro", "infra/protocol-retro", 2);
+
+        let posts = filed(holding(&early_finance, &early_platform), &firing).await;
+        let named: Vec<_> = posts
+            .iter()
+            .map(|p| (p["title"].as_str(), p["metadata"]["week"].as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (Some("Finance retro — week 2026-W53"), Some("2026-W53")),
+                (Some("protocol-retro — week 2026-W53"), Some("2026-W53")),
+            ],
+            "both open, whatever the early ones are named"
+        );
+
+        let finance = admitted(posts[0].clone(), 3, "2027-01-04");
+        let platform = admitted(posts[1].clone(), 4, "2027-01-04");
+        for (kind, newest, early, next) in [
+            ("department-retro", FINANCE, &early_finance, &finance),
+            ("protocol-retro", PLATFORM, &early_platform, &platform),
+        ] {
+            let open = json!({ "data": [next, early], "total": 2 });
+            let stub = serve(vec![(newest, page(next)), ("/api/jobs?status=open", open)]).await;
+            let args = [("kind".to_string(), ExprValue::String(kind.into()))];
+            JobsSupersedeByNext::new(&stub.base)
+                .invoke(&args, &firing)
+                .await
+                .expect("the daily pass");
+            let sent = stub.sent();
+            assert_eq!(sent.len(), 1, "only the early one is marked: {sent:?}");
+            let early_id = early["id"].as_str().expect("an id");
+            assert_eq!(sent[0].0, format!("PATCH /api/jobs/{early_id}/metadata"));
+            assert_eq!(sent[0].1["superseded_by"], next["id"]);
+        }
+
+        // The same firing again: redelivered on the day, or handled first
+        // on the Wednesday and then redelivered.
+        for day in ["2027-01-04", "2027-01-06"] {
+            let finance = admitted(posts[0].clone(), 3, day);
+            let platform = admitted(posts[1].clone(), 4, day);
+            let twins = filed(holding(&finance, &platform), &firing).await;
+            assert!(twins.is_empty(), "opened on {day}: {twins:?}");
+        }
     }
 }

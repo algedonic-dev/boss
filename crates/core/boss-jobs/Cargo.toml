@@ -93,6 +93,10 @@ name = "the_readiness_sweep_judges_as_the_engine_does_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_readiness_pass_judges_the_packet_as_it_stands"
+required-features = ["postgres"]
+
+[[test]]
 name = "cadence_history"
 required-features = ["postgres"]
 
@@ -214,6 +218,8 @@ tokio = { workspace = true }
 async-nats = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 sqlx = { version = "0.8", default-features = false, features = ["macros", "runtime-tokio", "postgres", "chrono", "json", "uuid"], optional = true }
+# A pool runner reads its switch into a private store (build_pool_runner).
+tempfile = "3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
@@ -225,7 +231,6 @@ tower = { workspace = true }
 http-body-util = "0.1"
 sqlx = { version = "0.8", default-features = false, features = ["macros", "runtime-tokio", "postgres", "chrono", "json", "uuid"] }
 proptest = "1"
-tempfile = "3"
 # A test signing key is GENERATED per test binary, never checked in.
 rsa = { version = "0.9", features = ["sha2", "getrandom"] }
 hmac = "0.13"
@@ -247,6 +252,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "open_subject_admission_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "gate_run_admission_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -323,6 +332,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "yard_moves_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "yard_status_lanes_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -418,6 +431,14 @@ name = "postgres_filter"
 required-features = ["postgres"]
 
 [[test]]
+name = "held_gate_runs_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "open_packets_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "queue_age_pg"
 required-features = ["postgres"]
 
@@ -490,11 +511,23 @@ name = "station_frame_return_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "a_frame_step_is_judged_by_its_own_protocol_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_move_refuses_a_read_step_that_changed_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "platform_bundle_marshal_a_car_pg"
 required-features = ["postgres"]
 
 [[test]]
 name = "platform_bundle_test_a_change_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "platform_bundle_the_change_line_pg"
 required-features = ["postgres"]
 
 [[test]]
@@ -534,6 +567,10 @@ name = "step_metadata_patch_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "flag_answer_relay_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "a_stale_step_write_erases_nothing_pg"
 required-features = ["postgres"]
 
@@ -563,6 +600,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "a_stale_step_write_is_judged_on_the_whole_row_pg"
+required-features = ["postgres"]
+
+[[test]]
+name = "a_step_write_lands_only_while_its_packet_reads_as_judged_pg"
 required-features = ["postgres"]
 
 [[test]]

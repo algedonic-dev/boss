@@ -731,6 +731,11 @@ impl Conductor {
             })
     }
 
+    /// A branch's head at the forge now, `None` when it has none there.
+    pub(super) async fn forge_head(&self, branch: &str) -> Result<Option<String>> {
+        self.forge.branch_head(branch).await
+    }
+
     pub(super) async fn get_job(&self, id: &str) -> Result<Value> {
         self.api(Method::GET, &format!("/api/jobs/{id}"), None)
             .await?
@@ -873,7 +878,22 @@ impl Conductor {
         } else {
             receipt
         };
-        let facts = boss_jobs::failure_facts::failure_facts(&verdict, parsed.as_ref()).writes();
+        let mut facts = boss_jobs::failure_facts::failure_facts(&verdict, parsed.as_ref()).writes();
+        // `run` was read before this pass saw the gate end. An abort is on
+        // the packet before its signal, so a read made now cannot miss one
+        // that ended this gate (bbe1914c). A failed read costs this one
+        // fact, never the verdict.
+        let abort_effect = match self.get_job(job_id(run)?).await {
+            Ok(now) => crate::gate::abort_effect(&now, &verdict, parsed.as_ref()),
+            Err(error) => {
+                log(format!(
+                    "gate-run {}: whether an abort ended it could not be read: {error:#}",
+                    id8(job_id(run)?)
+                ));
+                json!("unread")
+            }
+        };
+        facts.push(("abort_effect", abort_effect));
         self.complete_step_with(
             run,
             step,
@@ -7588,15 +7608,30 @@ impl Conductor {
         Ok(())
     }
 
-    /// The drain-order rank (`top_board::priority_rank`) of each item a
-    /// parked car carries, read once per item, for `launch_order`. NEVER
+    /// What `launch_order` ranks the dock by: the drain-order rank of each
+    /// item a parked car carries (`urgent_first::answered_rank`), read
+    /// once per item, and the loans urgent work makes to the cars. NEVER
     /// FATAL: ordering decides who goes first, not who goes, so an item
-    /// that cannot be read is logged and its car ranks standard.
+    /// that cannot be read is logged and its car walks at its own rank, and
+    /// with the loans unread each car ranks by itself and its item alone.
     async fn item_ranks(
         &self,
         dock: &[(String, Value)],
-    ) -> HashMap<String, std::cmp::Reverse<u16>> {
+    ) -> (HashMap<String, std::cmp::Reverse<u16>>, LentRanks) {
         let mut ranks = HashMap::new();
+        if !dock.iter().any(|(_, j)| parked_ready(j)) {
+            return (ranks, LentRanks::default());
+        }
+        let get = |path: String| async move { self.api(Method::GET, &path, None).await };
+        let lent = crate::urgent_first::lent_ranks(&get)
+            .await
+            .inspect_err(|e| {
+                log(format!(
+                    "which cars urgent work needs could not be read ({e}) — \
+                     each is walked by its own rank and its item's"
+                ))
+            })
+            .ok();
         for (jid, j) in dock.iter().filter(|(_, j)| parked_ready(j)) {
             let Some(item) = priority_item(j) else {
                 let reason = j
@@ -7605,7 +7640,7 @@ impl Conductor {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("no item answer recorded");
                 log(format!(
-                    "{}: no backlog_item or partial_item ({reason}) — it is walked as standard",
+                    "{}: no backlog_item or partial_item ({reason}) — it is walked at its own rank",
                     id8(jid)
                 ));
                 continue;
@@ -7615,16 +7650,17 @@ impl Conductor {
             }
             match self.get_job(item).await {
                 Ok(packet) => {
-                    ranks.insert(item.to_string(), crate::top_board::priority_rank(&packet));
+                    let rank = crate::urgent_first::answered_rank(&packet, lent.as_ref());
+                    ranks.insert(item.to_string(), crate::top_board::drain_rank(rank));
                 }
                 Err(e) => log(format!(
-                    "{}: its item {} could not be read ({e:#}) — it is walked as standard",
+                    "{}: its item {} could not be read ({e:#}) — it is walked at its own rank",
                     id8(jid),
                     id8(item)
                 )),
             }
         }
-        ranks
+        (ranks, lent.unwrap_or_default())
     }
 
     /// The parked-ready cars whose branch is actually on the fork,
@@ -7675,10 +7711,17 @@ impl Conductor {
             let j = self.get_job(&jid).await?;
             dock.push((jid, j));
         }
-        let ranks = self.item_ranks(&dock).await;
-        for (jid, j) in launch_order(dock, &ranks) {
+        let (ranks, lent) = self.item_ranks(&dock).await;
+        for (jid, j) in launch_order(dock, &ranks, &lent) {
             refresh_turn_remaining(deadline)?;
             if !parked_ready(&j) {
+                // A marked car the line still has: said, because the yard's
+                // dock count can already show it.
+                if let Some(why) = boss_jobs::testing_frame::waits_on_dock(&j)
+                    && boss_jobs::car::is_parked(&j)
+                {
+                    log(format!("{}: {why} — not boarding", id8(&jid)));
+                }
                 continue;
             }
             // The two-strike hold. Without it the auto-cancel above is
@@ -16030,6 +16073,35 @@ mod tests {
         }
     }
 
+    /// AN ABORT RECORDED AFTER THE PASS READ ITS LIST IS STILL SETTLED
+    /// (bbe1914c). The conductor holds a gate-run row it read before the
+    /// gate ended; the abort and its signal both came later. The verdict
+    /// must carry the abort's effect from the packet as it stands now.
+    #[tokio::test]
+    async fn an_abort_written_after_the_row_was_read_reaches_the_verdict() {
+        let stale = owing_gate_run();
+        let mut now = stale.clone();
+        now["metadata"]["gate_abort"] = json!({"selector": "-p boss-jobs --test smoke"});
+        let ended = json!({"verdict": "failed", "head": CARRIED_HEAD, "fails": [
+            "test: | error: test failed, to rerun pass `-p boss-jobs --test smoke` \
+             (exit status: 143, signal: 15, SIGTERM)"]});
+        for (packet, verdict, receipt, effect) in [
+            (&now, "failed", ended.to_string(), json!("delivered")),
+            (&now, "lost", "no receipt".to_string(), json!("undelivered")),
+            (&stale, "failed", ended.to_string(), Value::Null),
+        ] {
+            let (jobs, writes) = settle_api(packet.clone(), false).await;
+            let step = find_step(&stale, "record-verdict", "Record the gate verdict");
+            settle_conductor(jobs)
+                .record_gate_verdict(&stale, step, verdict.into(), receipt)
+                .await
+                .expect("recorded");
+            let writes = writes.lock().unwrap();
+            assert_eq!(writes[0].2["verdict"], verdict);
+            assert_eq!(writes[0].2["abort_effect"], effect, "{}", writes[0].2);
+        }
+    }
+
     /// The step merge door, as the server applies it: a key sent as null
     /// is deleted, a key sent is set, a key left out is kept.
     fn through_the_merge_door(patches: &[&Value]) -> Map<String, Value> {
@@ -21251,6 +21323,53 @@ mod tests {
         assert!(sor.posts.lock().unwrap().is_empty(), "no gate-run filed");
     }
 
+    /// THE DOCK READS THE LOANS (backlog 95c4b516): the younger of two
+    /// standard cars boards first while urgent work waits on it, by age
+    /// once the loan ended, and by age when the loans cannot be read. An
+    /// urgent item that closed lifts no car once the loans are read.
+    #[tokio::test]
+    async fn the_dock_walks_a_car_urgent_work_waits_on_first() {
+        let (_g, clone) = clone_fixture("dock-lent-rank");
+        let sor = Sor::default();
+        sor.put(
+            json!({"id": "item-closed", "kind": "backlog-item", "status": "closed",
+                       "priority": "urgent", "metadata": {}, "steps": []}),
+        );
+        let parked = |id: &str, md: Value, at: &str| {
+            let mut car = parked_at_review(id, "feat/x", md);
+            car["opened_at"] = json!(at);
+            (id.to_string(), car)
+        };
+        let dock = vec![
+            parked("car-old", json!({}), "2026-12-29T00:00:00Z"),
+            parked(
+                "car-done",
+                json!({boss_jobs::car::BACKLOG_ITEM: "item-closed"}),
+                "2026-12-29T12:00:00Z",
+            ),
+            parked("car-needed", json!({}), "2026-12-30T00:00:00Z"),
+        ];
+        let mut c = dock_conductor(&clone);
+        c.cfg.jobs = sor.serve().await;
+        for (lent, order) in [
+            (
+                json!({"car-needed": {"priority": "urgent", "lent_by": "2ae53ee2"}}),
+                ["car-needed", "car-old", "car-done"],
+            ),
+            (json!({}), ["car-old", "car-done", "car-needed"]),
+            // Unread: the closed item still ranks its car, as before loans.
+            (Value::Null, ["car-done", "car-old", "car-needed"]),
+        ] {
+            *sor.lent.lock().unwrap() = lent.clone();
+            let (ranks, loans) = c.item_ranks(&dock).await;
+            let walked: Vec<String> = launch_order(dock.clone(), &ranks, &loans)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(walked, order, "{lent}");
+        }
+    }
+
     /// A partial-item car has deliberately no closing edge. Its item's
     /// urgency still governs the bay it takes (backlog 4a1e4e6a).
     #[tokio::test]
@@ -21291,7 +21410,7 @@ mod tests {
         ];
         let mut c = dock_conductor(&clone);
         c.cfg.jobs = sor.serve().await;
-        let ranks = c.item_ranks(&dock).await;
+        let (ranks, lent) = c.item_ranks(&dock).await;
         // The drain rank is the number, higher first (backlog 9ca42fe5).
         assert_eq!(
             ranks.get("item-standard"),
@@ -21304,7 +21423,7 @@ mod tests {
             "partial item must be read"
         );
         assert_eq!(ranks.len(), 2, "itemless cars add no invented relation");
-        let ordered = launch_order(dock, &ranks);
+        let ordered = launch_order(dock, &ranks, &lent);
         assert_eq!(
             ordered[0].0, "car-partial",
             "urgent partial beats older standard"
@@ -21376,6 +21495,9 @@ mod tests {
         review_protocol: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
         jobs: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Value>>>,
         posts: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        /// What the lent-ranks door serves; `null`, the default, is a body
+        /// no reader can take, as an API without the door answers.
+        lent: std::sync::Arc<std::sync::Mutex<Value>>,
         /// A list query parameter this API answers 400, the way a jobs
         /// API older than the conductor answers a filter it does not
         /// know (backlog 7daa84c1). `None` answers every list.
@@ -21449,7 +21571,15 @@ mod tests {
             let protocol = self.review_protocol.clone();
             let protocol_status = self.protocol_status.clone();
             let records_status = self.records_status.clone();
+            let lent = self.lent.clone();
             let app = Router::new()
+                .route(
+                    boss_jobs::lent_rank::LENT_RANKS_PATH,
+                    get(move || {
+                        let lent = lent.lock().unwrap().clone();
+                        async move { Json(json!({ "lent": lent })) }
+                    }),
+                )
                 .route("/api/workflows/ship-a-change/versions/7", get(move || { let protocol = protocol.clone(); let status = *protocol_status.lock().unwrap(); async move {
                     if let Some(status) = status {
                         return StatusCode::from_u16(status).unwrap().into_response();
@@ -22016,6 +22146,19 @@ mod tests {
             .ensure_collected_cars_unheld(&train)
             .await
             .unwrap();
+        let mut stopped = car.clone();
+        stopped["metadata"][boss_jobs::car::OPERATOR_STOP] = json!(true);
+        sor.put(stopped);
+        let refused = conductor
+            .ensure_collected_cars_unheld(&train)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("car is stopped by an operator")
+        );
+        sor.put(car.clone());
         conductor.forge = forge_at(MOVED);
         let changed = conductor
             .ensure_collected_cars_unheld(&train)
@@ -23545,7 +23688,7 @@ mod tests {
         }
         let posted = posted.lock().unwrap().clone();
         assert_eq!(posted.len(), 1, "one alarm per hold: {posted:?}");
-        assert_eq!(posted[0]["priority"], "urgent");
+        assert_eq!(posted[0]["priority"], "critical");
         assert_eq!(
             posted[0]["metadata"][crate::gate_hold::ALARM_KEY],
             "95401d82-0000-4000-8000-000000000001"

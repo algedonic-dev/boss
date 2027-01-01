@@ -16,7 +16,8 @@
 #     the actor on its own open session, read off that packet's audit
 #     slice; a note the conductor writes onto the factory's session is
 #     not the factory speaking.
-#   - ignore_key_prefixes, `factory_restart_,factory_turn`: the keys
+#   - ignore_key_prefixes, `factory_restart_,factory_turn,seat_act`: the first
+#     two are the keys
 #     infra/dev/factory-loop.sh writes — its restart note when it
 #     relaunches the CLI after a failed or limited turn, and the
 #     `factory_turn` that rides with the `last_active_at` it stamps at
@@ -26,7 +27,9 @@
 #     while the model is not, and its writes (a turn at least every 30
 #     min while it backs off) would otherwise hold a 45-minute alarm off
 #     forever. The handler's test holds both prefixes equal to the
-#     script's keys (CLAUDE.md 9a).
+#     script's keys (CLAUDE.md 9a). `seat_act` (v4, design d7d6420a D4)
+#     is what `boss seat stop` writes about a seat. The cockpit signs as
+#     the same agent as one, and its note is not that seat speaking.
 #   - restart_key_prefixes, `factory_restart_`: the loop's RESTART note.
 #     One newer than the actor's last own write overrides a bound
 #     worker (below): the supervisor is saying the CLI itself is down.
@@ -91,9 +94,9 @@ for the recorded window. A new silence inside it is appended as a relapse.
 When the window expires without a relapse, the watch withdraws the alarm
 and can file again. Work an executor has taken stays with that executor.
 """
-version = 3
+version = 4
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "every-5-minutes", anchor_date = "2026-10-29" }
 [[rule.do]]
 handler = "jobs.silent_session_watch"
-args = { silent_minutes = "45", ignore_key_prefixes = "\"factory_restart_,factory_turn\"", restart_key_prefixes = "\"factory_restart_\"", hold_days = "7" }
+args = { silent_minutes = "45", ignore_key_prefixes = "\"factory_restart_,factory_turn,seat_act\"", restart_key_prefixes = "\"factory_restart_\"", hold_days = "7" }

@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
     info!(
         events_processed = report.events_processed,
         events_skipped = report.events_skipped,
+        events_unknown = report.events_unknown,
         vendors_upserted = report.vendors_upserted,
         vendors_deleted = report.vendors_deleted,
         purchase_orders_upserted = report.purchase_orders_upserted,

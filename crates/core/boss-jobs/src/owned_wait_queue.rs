@@ -163,6 +163,18 @@ pub fn release_wait(
     })
 }
 
+/// PURE: what a car's row says on `releaser`'s queue when its work landed
+/// inside `carrier` and only they may end it (backlog 36845335).
+pub fn twin_wait(car: &str, releaser: &str, carrier: &str) -> serde_json::Value {
+    let c8: String = carrier.chars().take(8).collect();
+    serde_json::json!({
+        "owner": releaser,
+        "on": format!("your close: its work already landed in car {c8}. Do not release it"),
+        "car": car,
+        "landed_in": carrier,
+    })
+}
+
 /// Is this row the `proven` step an actor's wait holds?
 fn is_held_proof(row: &AssignmentRow) -> bool {
     row.step.spec_slug.as_deref() == Some(PROVEN_SLUG) && row.step.status == StepStatus::Ready

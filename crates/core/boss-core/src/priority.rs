@@ -72,6 +72,18 @@ pub struct Band {
     /// actor holds ready work in it (D2, the URGENT FIRST guard); no
     /// reader yet.
     pub first_dispatch_guard: bool,
+    /// How long a priority in this band holds after it was last set or
+    /// reaffirmed, in hours (design fe4a08fc D1). Past it, an open
+    /// backlog item with no car in flight lapses one band down, by the
+    /// dispatcher's `jobs.urgent_item_watch`. Absent: it never lapses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_after_hours: Option<u16>,
+    /// How many open backlog items the band holds (design fe4a08fc D1).
+    /// A person or an agent bringing in one more is refused, at the doors
+    /// that set a priority; a machine's alarm is let in and the excess
+    /// recorded. Absent: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open: Option<u16>,
     /// Each word of the old closed enum this band absorbs, and the
     /// number it becomes (D6).
     #[serde(default)]
@@ -102,6 +114,18 @@ pub enum PriorityError {
     },
     #[error("priority band `{band}` declares version {version}; a version is 1 or above")]
     BadVersion { band: String, version: i32 },
+    #[error(
+        "priority band `{0}` expires after 0 hours: every priority set in it would lapse at once; leave the key out for a band that does not lapse"
+    )]
+    ExpiresAtOnce(String),
+    #[error(
+        "priority band `{0}` declares expires_after_hours, and no band lies below it for a priority to lapse to"
+    )]
+    NowhereToLapse(String),
+    #[error(
+        "priority band `{0}` holds at most 0 open items, so nobody could set a priority in it; leave the key out for a band with no limit"
+    )]
+    HoldsNone(String),
     #[error("priority band file {file} names band `{name}`; a band's name is its file name")]
     NameIsNotFile { file: String, name: String },
     #[error("priority band `{0}` is declared twice")]
@@ -182,6 +206,12 @@ pub fn parse(files: &[(&str, &str)]) -> Result<Bands, PriorityError> {
                     version: band.version,
                 });
             }
+            if band.expires_after_hours == Some(0) {
+                return Err(PriorityError::ExpiresAtOnce(band.name));
+            }
+            if band.max_open == Some(0) {
+                return Err(PriorityError::HoldsNone(band.name));
+            }
             Ok(band)
         })
         .collect::<Result<Vec<Band>, PriorityError>>()?;
@@ -198,6 +228,13 @@ pub fn parse(files: &[(&str, &str)]) -> Result<Bands, PriorityError> {
         ));
     }
     let bands = Bands { bands };
+    if let Some(stuck) = bands
+        .all()
+        .iter()
+        .find(|b| b.expires_after_hours.is_some() && bands.below(b).is_none())
+    {
+        return Err(PriorityError::NowhereToLapse(stuck.name.clone()));
+    }
     let mut seen = BTreeSet::new();
     if let Some(twice) = bands.all().iter().find(|b| !seen.insert(b.name.as_str())) {
         return Err(PriorityError::Duplicate(twice.name.clone()));
@@ -331,9 +368,10 @@ pub fn band_of(p: Priority) -> Result<&'static Band, LegacyBandError> {
 /// The word `p`'s number was recorded under: as the log spells it in
 /// every event before the number was served (2026-12-13), and as the
 /// `jobs.priority` column still holds it — or `None` for a number between
-/// the four consts, which no word names (car 2b-2b-2b). Nothing serves
-/// it. It outlives the consts all the same: a bounded close recorded the
-/// sha256 of a row that spelt it, and
+/// the four consts, which no word names (car 2b-2b-2b). No job read
+/// serves it, and a saved view's filter naming one is read as the
+/// numbers it stood for ([`numbers_named`]). The word outlives the consts:
+/// a bounded close recorded the sha256 of a row that spelt it, and
 /// `boss_jobs::packet_budget::row_digest` reproduces that through here
 /// (`each_recorded_word_is_spelt_for_its_number_and_reads_back`). Prose
 /// that wants a priority spelt either way uses its `Display`.
@@ -394,15 +432,53 @@ pub fn of_word(s: &str) -> Option<Priority> {
     LEGACY.into_iter().find(|&p| word(p) == Some(s))
 }
 
-/// A packet's priority as a read serves it (`row["priority"]`): a number
-/// 0..=MAX, or the word a read served and the log recorded before
-/// 2026-12-13 (car 2b-2b-2b, readers first). `None`
-/// when the row carries none or carries something that is neither. Each
-/// caller says what `None` means for it, as it did when it kept its own
-/// table.
+/// The numbers a text priority names, both ends included: a band's name
+/// is its band, and a stored word is every number recorded under it, from
+/// its own up to the next word's. A word that is also a band's name is the
+/// band. `None` for any other text. A saved view's filter is read through
+/// it (boss-views `filter`), so a view written with either still answers.
+pub fn numbers_named(s: &str) -> Option<(u16, u16)> {
+    let bands = bands().ok()?;
+    if let Some(band) = bands.band(s) {
+        return Some((band.floor, bands.ceiling(band)));
+    }
+    let at = of_word(s)?.number();
+    let others = || LEGACY.iter().map(|p| p.number());
+    let low = if others().any(|n| n < at) { at } else { 0 };
+    let high = others().filter(|n| *n > at).min().map_or(MAX, |n| n - 1);
+    Some((low, high))
+}
+
+/// A priority spelt as TEXT, read as the wire reads it: a stored word
+/// ([`of_word`]), else a band's NAME as that band's default (D4).
+/// `Ok(None)` for any other text; `Err` only when the text is no word
+/// and the tree's registry does not validate. The ONE reading of a text
+/// priority, shared by the typed wire ([`WireVisitor`]) and the untyped
+/// reader ([`on_wire`]): the wire took a band's name from 2026-12-17
+/// (car 4a88dc88) while `on_wire` kept a reading of its own that knew
+/// only the words, so a value a writer sent and a reader took back
+/// without the server between them read as none once it named a band
+/// (review c74399ea A1/A2; pinned by
+/// `the_untyped_reader_reads_what_the_wire_reads`).
+fn of_text(s: &str) -> Result<Option<Priority>, &'static PriorityError> {
+    if let Some(p) = of_word(s) {
+        return Ok(Some(p));
+    }
+    Ok(bands()?
+        .band(s)
+        .and_then(|b| Priority::try_from(b.default).ok()))
+}
+
+/// A packet's priority as JSON carries it (`row["priority"]`, or a body
+/// a writer sent): a number 0..=MAX, the word a read served and the log
+/// recorded before 2026-12-13 (car 2b-2b-2b, readers first), or a band's
+/// name, read as its default exactly as the wire reads it ([`of_text`],
+/// D4). `None` when the value carries none or carries something that is
+/// none of those. Each caller says what `None` means for it, as it did
+/// when it kept its own table.
 pub fn on_wire(v: &serde_json::Value) -> Option<Priority> {
     match v {
-        serde_json::Value::String(s) => of_word(s),
+        serde_json::Value::String(s) => of_text(s).ok().flatten(),
         serde_json::Value::Number(n) => n
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
@@ -423,11 +499,29 @@ pub fn spelt(v: &serde_json::Value) -> Option<String> {
     on_wire(v).map(|p| p.to_string())
 }
 
+/// Refuse a body's `priority` that is a word of the old enum and no
+/// band's name: `emergency`, `urgent`, `scheduled` (D4, "no alias
+/// period"). The error names the band and the number to send instead. The
+/// jobs API asks this of each body that sets a priority; the type itself
+/// still reads the words ([`WireVisitor`]), because the log spells one in
+/// every event before 2026-12-13 and a replay must read it. Anything else
+/// is left for the type's own reading to take or refuse.
+pub fn refuse_old_word(sent: &serde_json::Value) -> Result<(), PriorityError> {
+    let (Some(word), Ok(bands)) = (sent.as_str(), bands()) else {
+        return Ok(());
+    };
+    match bands.setting(word) {
+        Err(old @ PriorityError::LegacyWord { .. }) => Err(old),
+        _ => Ok(()),
+    }
+}
+
 /// How the wire's priority is read (`job::Priority`'s `Deserialize`): an
 /// integer 0..=MAX (car 2b-2b-2b), a band's NAME, which reads as that
 /// band's `default` (D4, 2026-12-17), or a stored word. A number out of
 /// range is refused naming it; any other text is refused naming the
-/// bands and the words.
+/// bands. A door refuses a stored word before this reads it
+/// ([`refuse_old_word`]).
 ///
 /// THE WIRE READS A BAND NAME (design 67f17da0 D4, readers before
 /// writers; backlog 9ca42fe5, 2026-12-17). `boss job priority` took
@@ -446,21 +540,15 @@ impl serde::de::Visitor<'_> for WireVisitor {
     type Value = Priority;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "a priority: a number 0..={MAX}, a band's name or one of `emergency`, `urgent`, `standard`, `scheduled`"
-        )
+        write!(f, "a priority: a number 0..={MAX} or a band's name")
     }
 
     fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Priority, E> {
-        if let Some(p) = of_word(s) {
+        if let Some(p) = of_text(s).map_err(E::custom)? {
             return Ok(p);
         }
-        let bands = bands().map_err(E::custom)?;
-        if let Some(band) = bands.band(s) {
-            return Priority::try_from(band.default).map_err(E::custom);
-        }
-        let names = bands
+        let names = bands()
+            .map_err(E::custom)?
             .all()
             .iter()
             .rev()
@@ -468,7 +556,7 @@ impl serde::de::Visitor<'_> for WireVisitor {
             .collect::<Vec<_>>()
             .join(", ");
         Err(E::custom(format_args!(
-            "unknown priority `{s}`: expected a number 0..={MAX}, a band ({names}) or one of `emergency`, `urgent`, `standard`, `scheduled`"
+            "unknown priority `{s}`: expected a number 0..={MAX} or a band ({names})"
         )))
     }
 
@@ -566,6 +654,14 @@ impl Bands {
     /// The band named `name`.
     pub fn band(&self, name: &str) -> Option<&Band> {
         self.bands.iter().find(|b| b.name == name)
+    }
+
+    /// The band next below `band`, or `None` for the lowest.
+    pub fn below(&self, band: &Band) -> Option<&Band> {
+        self.bands
+            .iter()
+            .filter(|b| b.floor < band.floor)
+            .max_by_key(|b| b.floor)
     }
 
     /// The highest number `band` holds: the next band's floor less one,
@@ -721,6 +817,29 @@ mod tests {
         bands().expect("the tree's priority bands validate")
     }
 
+    /// A window of no hours, or one with no band to lapse to, is refused
+    /// at parse: either would be a rule that acts on every item at once
+    /// or on none.
+    #[test]
+    fn a_window_that_cannot_work_is_refused() {
+        let zero =
+            band("a", 0, 5, "").replace("version = 1\n", "version = 1\nexpires_after_hours = 0\n");
+        assert!(matches!(
+            parse(&[("a.toml", zero.as_str())]),
+            Err(PriorityError::ExpiresAtOnce(b)) if b == "a"
+        ));
+        let lowest = zero.replace("hours = 0", "hours = 72");
+        assert!(matches!(
+            parse(&[("a.toml", lowest.as_str())]),
+            Err(PriorityError::NowhereToLapse(b)) if b == "a"
+        ));
+        let full = band("a", 0, 5, "").replace("version = 1\n", "version = 1\nmax_open = 0\n");
+        assert!(matches!(
+            parse(&[("a.toml", full.as_str())]),
+            Err(PriorityError::HoldsNone(b)) if b == "a"
+        ));
+    }
+
     #[test]
     fn the_tree_registry_parses() {
         let names: Vec<&str> = tree().all().iter().map(|b| b.name.as_str()).collect();
@@ -747,6 +866,21 @@ mod tests {
             "standard"
         );
         assert!(c.outranks_standard && c.triggers_escalation && c.first_dispatch_guard);
+        // David, design fe4a08fc Q2: 72 hours, and only Critical lapses.
+        assert_eq!(
+            [&c, &h, &s].map(|band| band.expires_after_hours),
+            [Some(72), None, None]
+        );
+        // David, design fe4a08fc Q1: ten, and only Critical is limited.
+        assert_eq!(
+            [&c, &h, &s].map(|band| band.max_open),
+            [Some(10), None, None]
+        );
+        let below = |band| b.below(band).map(|b| b.name.as_str());
+        assert_eq!(
+            [&c, &h, &s].map(below),
+            [Some("high"), Some("standard"), None]
+        );
         for quiet in [&h, &s] {
             assert!(
                 !(quiet.outranks_standard
@@ -918,6 +1052,28 @@ mod tests {
         }
     }
 
+    /// A band's name is its whole band and an old word the numbers that
+    /// were stored under it; `standard`, both, is the band. The words
+    /// between them cover the scale above the band without a gap.
+    #[test]
+    fn a_text_priority_names_a_range_of_numbers() {
+        let set = bands().expect("the tree's bands");
+        for band in set.all() {
+            assert_eq!(
+                numbers_named(&band.name),
+                Some((band.floor, set.ceiling(band))),
+                "{}",
+                band.name
+            );
+        }
+        assert_eq!(numbers_named("scheduled"), Some((0, 199)));
+        assert_eq!(numbers_named("urgent"), Some((800, 899)));
+        assert_eq!(numbers_named("emergency"), Some((900, MAX)));
+        for not in ["", "Urgent", "someday"] {
+            assert_eq!(numbers_named(not), None, "{not:?}");
+        }
+    }
+
     /// Car 2b-2b-2a: a priority IS its number (D1). Each of the four
     /// temporary variant-named consts holds exactly the number the
     /// tree's registry migrates its word to (D6), so the type and
@@ -973,7 +1129,7 @@ mod tests {
             .expect_err("a word that is neither a band nor one of the four is refused");
         assert_eq!(
             refused.to_string(),
-            "unknown priority `loud`: expected a number 0..=1000, a band (critical, high, standard) or one of `emergency`, `urgent`, `standard`, `scheduled`"
+            "unknown priority `loud`: expected a number 0..=1000 or a band (critical, high, standard)"
         );
     }
 
@@ -1009,6 +1165,48 @@ mod tests {
             let err = read(json!(bad)).expect_err("refused").to_string();
             assert!(err.contains("critical, high, standard"), "{bad:?}: {err}");
         }
+    }
+
+    /// §9a, readers before writers (design 67f17da0 D4; review c74399ea
+    /// A1/A2 of car 4a88dc88, 2026-12-17): the untyped reader, `on_wire`,
+    /// reads exactly what the wire reads. The wire took a band's name
+    /// from 4a88dc88 while `on_wire` still read only a number or a word,
+    /// so a value a WRITER sent and a reader took back without the server
+    /// between them — a filed withdrawal baseline, a handler's target
+    /// level, an operator's `--priority high` on a follow-up — read as
+    /// none the moment a writer said `critical` or `high`. Two readings
+    /// of one string are pinned equal here, input class by input class.
+    #[test]
+    fn the_untyped_reader_reads_what_the_wire_reads() {
+        use serde_json::json;
+        let names = tree().all().iter().map(|b| json!(b.name));
+        let words = LEGACY
+            .into_iter()
+            .map(|p| json!(word(p).expect("a legacy const has its word")));
+        let others = [
+            json!(0),
+            json!(650),
+            json!(MAX),
+            json!(MAX + 1),
+            json!(-1),
+            json!(650.5),
+            json!("High"),
+            json!(" high"),
+            json!("loud"),
+            json!(""),
+            json!("650"),
+            json!(null),
+            json!(true),
+            json!(["high"]),
+        ];
+        for v in names.chain(words).chain(others) {
+            let wire = serde_json::from_value::<Priority>(v.clone()).ok();
+            assert_eq!(on_wire(&v), wire, "{v}");
+        }
+        assert_eq!(on_wire(&json!("high")).map(Priority::number), Some(500));
+        assert_eq!(on_wire(&json!("critical")), Some(Priority::Urgent));
+        assert_eq!(spelt(&json!("high")).as_deref(), Some("500"));
+        assert_eq!(spelt(&json!("critical")).as_deref(), Some("urgent"));
     }
 
     /// Car 2b-2b-2a: the in-band questions are answered from the number,

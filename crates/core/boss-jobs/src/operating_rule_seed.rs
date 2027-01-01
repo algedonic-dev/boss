@@ -48,7 +48,8 @@ fn seed_plan(row: &OperatingRule, live: &OperatingRuleLineage) -> Result<SeedPla
     } else if newest != 0 {
         return Ok(SeedPlan::Inactive(newest));
     }
-    if newest.checked_add(1) != Some(row.version) {
+    // A fresh instance has no v1 to follow, so it takes the file's version.
+    if newest != 0 && newest.checked_add(1) != Some(row.version) {
         bail!(
             "baseline v{} is not the next version after v{newest}",
             row.version
@@ -219,7 +220,10 @@ mod tests {
             seed_plan(&row(1, "rate limit"), &empty).unwrap(),
             SeedPlan::Publish
         );
-        assert!(seed_plan(&row(2, "rate limit"), &empty).is_err());
+        assert_eq!(
+            seed_plan(&row(2, "rate limit"), &empty).unwrap(),
+            SeedPlan::Publish
+        );
 
         let live = lineage(Some(row(2, "live edit")));
         assert_eq!(
@@ -236,6 +240,31 @@ mod tests {
             SeedPlan::Publish
         );
         assert!(seed_plan(&row(4, "skips v3"), &live).is_err());
+    }
+
+    /// The files this tree ships, into the store a new instance starts with
+    /// (backlog 599745b4), and once more, which changes nothing.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_fresh_instance_takes_every_authored_rule_at_its_own_version() {
+        let db = boss_testing::TestDb::new().await;
+        let registry = crate::PgJobs::new(db.pool.clone());
+        let rows = load_baselines(&boss_testing::repo_root().join("infra/platform/rules")).unwrap();
+        assert!(!rows.is_empty(), "the tree ships rules");
+        let actor = ActorId::automation("platform-seed");
+        for _ in 0..2 {
+            seed_baselines(&registry, &rows, &actor, false)
+                .await
+                .unwrap();
+        }
+        for row in &rows {
+            let live = registry
+                .operating_rule_lineage(&row.name, None)
+                .await
+                .unwrap();
+            assert_eq!(live.active.as_ref(), Some(row));
+            assert_eq!(live.versions.len(), 1, "{}", row.name);
+        }
     }
 
     #[test]

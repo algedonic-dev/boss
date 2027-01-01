@@ -15,7 +15,8 @@ use crate::port::{InventoryError, InventoryRepository};
 use crate::procurement::signer::{Claimed, signed_write};
 use crate::types::{PoStatus, PurchaseOrder, PurchaseOrderLine};
 
-/// Purchase-order and vendor CRM reads have no ownership predicate (cda177ef).
+/// Purchase orders, vendors, their bills and the vendor CRM reads have no
+/// ownership predicate (cda177ef).
 pub(crate) async fn require_purchase_order_read(
     policy: &dyn PolicyClient,
     user: &User,

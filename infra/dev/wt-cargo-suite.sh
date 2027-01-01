@@ -59,7 +59,7 @@
 #     below the floor the call stops NOT GREEN YET (75) naming it — a
 #     full volume is never a red verdict on the branch. The floor is
 #     dev-build.py's WORKER_FULL_BYTES, the bound under which the
-#     controller names a failure DISK FULL IN THE WORKER (pinned equal
+#     controller reports low free space after a failure (pinned equal
 #     by wt_cargo_sh::the_suites_floor_is_the_controllers_disk_full_bound).
 #
 # Exit: 0 every target passed on this tree; 101 a target failed (named);

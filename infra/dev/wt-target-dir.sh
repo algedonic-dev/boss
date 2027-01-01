@@ -34,8 +34,10 @@
 # that shares a target dir with a checkout it does not own. The
 # cluster gate runner `git clone`s into a per-run emptyDir and exports
 # its own /gate-target/target (infra/gate-runner/run.sh), forge CI
-# clones too, and the operator's /work/boss owns /scratch/target — all
-# three are MAIN worktrees, all three are left exactly as they are.
+# clones too, and the operator's /work/boss uses the target named
+# below (/scratch/target-boss) when built through wt-cargo. The
+# isolation check leaves the already-selected target in a main
+# checkout alone.
 # Redirecting a gate would trade a false red for a cold ~74 GB build.
 
 # wt_target_dir <target-root> <repo-root>
@@ -48,7 +50,7 @@ wt_target_dir() {
     printf '%s/target-%s\n' "$1" "$(basename "$2")"
 }
 
-# wt_target_lock <target-root> <repo-root>
+# wt_target_lock <target-root> <repo-root> [resolved-target]
 #
 # The lock a build holds on that dir (backlog 94cd0c23, 2026-09-27):
 # wt-cargo takes it SHARED for cargo's whole run, and a green's free
@@ -58,7 +60,48 @@ wt_target_dir() {
 # it holds the lock; a plain file, so the reclaim's `*/` walk never
 # counts it as a target.
 wt_target_lock() {
-    printf '%s.lock\n' "$(wt_target_dir "$1" "$2")"
+    printf '%s.lock\n' "${3:-$(wt_target_dir "$1" "$2")}"
+}
+
+# wt_uses_native_cargo_settings <repo-root>
+#
+# The native controller's standalone source tree and environment name
+# one private volume (backlog ad1d559d). Both cargo doors use that
+# published target and jobs value. dev-build_test.py checks this reader
+# against the controller's own environment declaration.
+wt_uses_native_cargo_settings() {
+    [[ "$1" == /workspace/source &&
+        "${CARGO_TARGET_DIR:-}" == /workspace/target &&
+        "${CARGO_HOME:-}" == /workspace/cargo &&
+        "${WT_TARGET_ROOT:-}" == /workspace/cache &&
+        "${WT_SEED:-}" == /workspace/no-seed &&
+        "${CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]
+}
+
+# wt_drop_unread_incremental <repo-root>
+#
+# In a dev worker, and nowhere else, delete cargo's incremental output
+# before a pre-flight measures its disk floor (backlog f821f2b9). wt-cargo
+# writes it to make the next edit's build quicker; gate.sh compiles with
+# CARGO_INCREMENTAL=0 and never reads it. MEASURED 2026-12-29 (run
+# bbce4bb7): after the tests of three crates it held 15 GB of the worker's
+# 40 GB, and the pre-flight refused with 11 GB free of the 12 it needs. A
+# run gets one worker, so a finished change had to be built again in a new
+# one.
+#
+# A build after this is slower once and otherwise the same. The deps
+# directory stays: that is what the pre-flight reuses. Everywhere but a
+# worker the directory is some checkout's own and is left alone.
+wt_drop_unread_incremental() {
+    wt_uses_native_cargo_settings "$1" || return 0
+    local unread="${CARGO_TARGET_DIR:?}/debug/incremental" held
+    [ -d "$unread" ] || return 0
+    held=$(du -sh "$unread" 2>/dev/null | cut -f1)
+    if rm -rf -- "$unread"; then
+        echo "gate: freed ${held:-an unread amount} of incremental output ($unread), which this run never reads" >&2
+    else
+        echo "gate: could not free $unread; the disk floor judges what is left" >&2
+    fi
 }
 
 # wt_isolate_target_dir [repo-root]
@@ -129,6 +172,36 @@ wt_build_jobs() {
         agent-*) printf '%s\n' "${WT_JOBS:-4}" ;;
         *) printf '%s\n' "${WT_JOBS:-$2}" ;;
     esac
+}
+
+# wt_test_build_jobs <width>
+#
+# <width>, or as many jobs as this container's memory holds when that is
+# fewer: one for each 6.5 GiB. For a build of TEST BINARIES, whose crates
+# are far heavier to compile than anything clippy checks.
+#
+# WHY (backlog 99711220). A builder's worker has 16 GiB and builds 4 wide.
+# Measured 2026-12-25 in one, through a whole `gate.sh --lint`: the pin
+# build held rustc on boss-cli, boss-jobs and boss-dispatcher-handlers at
+# once, at 5.4, 5.4 and 4.6 GiB, 14.4 GiB with cargo, and the largest any
+# one reached was 6.3 (6.4 the next day). Whether a worker lived
+# depended on the three peaking apart. By 2026-12-26 four had been killed, three of them with
+# the pre-flight alone in its worker, and a run whose worker dies starts
+# again as a fresh run.
+#
+# No limit, or one that cannot be read, narrows nothing. An empty <width>
+# is a build cargo would size by the node's CPUs, and takes what fits.
+# WT_MEMORY_LIMIT_FILE is a test's own limit.
+wt_test_build_jobs() {
+    local width="$1" limit fits
+    limit=$(cat "${WT_MEMORY_LIMIT_FILE:-/sys/fs/cgroup/memory.max}" 2>/dev/null) || limit=
+    case ${limit:-empty} in
+        empty | *[!0-9]*) printf '%s\n' "$width"; return 0 ;;
+    esac
+    fits=$((limit / (6656 * 1024 * 1024)))
+    [ "$fits" -ge 1 ] || fits=1
+    if [ -z "$width" ] || [ "$fits" -lt "$width" ]; then width=$fits; fi
+    printf '%s\n' "$width"
 }
 
 # wt_bound_build_jobs [repo-root]

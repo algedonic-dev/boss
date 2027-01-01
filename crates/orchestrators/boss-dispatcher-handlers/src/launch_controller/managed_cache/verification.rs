@@ -8,10 +8,24 @@ use rsa::signature::Verifier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(super) const ISSUER: &str = "https://auth.openai.com";
+pub(crate) const ISSUER: &str = "https://auth.openai.com";
 const CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const LIMIT: usize = 256 * 1024;
 const RESPONSE_LIMIT: usize = 64 * 1024;
+
+pub(crate) mod recovery;
+
+/// Every original a renewal keeps, in the order it keeps them.
+pub(crate) const RENEWAL: [&str; 8] = [
+    "original",
+    "keys",
+    "access-before",
+    "refresh-intent",
+    "refresh-response",
+    "replacement-keys",
+    "access-after",
+    "replacement",
+];
 
 /// Trusted broker installation/lease context, not caller or cached claims.
 pub(crate) struct Expected {
@@ -45,12 +59,17 @@ impl EnrollmentExpected {
     }
 }
 
+/// What may be asked of a provider without spending anything. A recovery is
+/// given these alone, so it has no way to repeat a refresh.
 #[async_trait]
-pub(crate) trait Provider: Send + Sync {
+pub(crate) trait Reads: Send + Sync {
     /// The whole key-set answer, so its original is retained before it is
     /// read for keys.
     async fn keys(&self) -> Result<PrivateResponse, CacheError>;
     async fn userinfo(&self, access: &str) -> Result<PrivateResponse, CacheError>;
+}
+#[async_trait]
+pub(crate) trait Provider: Reads {
     /// Full private response; missing/uncertain replacements never qualify.
     async fn refresh(&self, refresh: &str) -> Result<PrivateResponse, CacheError>;
 }
@@ -63,7 +82,7 @@ pub(crate) struct PrivateResponse {
     pub complete: bool,
 }
 impl PrivateResponse {
-    fn original(&self) -> Result<Vec<u8>, CacheError> {
+    pub(super) fn original(&self) -> Result<Vec<u8>, CacheError> {
         serde_json::to_vec(&json!({"status":self.status,"complete":self.complete,
             "body_base64":base64::engine::general_purpose::STANDARD.encode(&self.body)}))
         .map_err(|_| CacheError::Unavailable)
@@ -257,13 +276,16 @@ impl OpenAiProvider {
     }
 }
 #[async_trait]
-impl Provider for OpenAiProvider {
+impl Reads for OpenAiProvider {
     async fn keys(&self) -> Result<PrivateResponse, CacheError> {
         self.exchange(Operation::Keys, "").await
     }
     async fn userinfo(&self, access: &str) -> Result<PrivateResponse, CacheError> {
         self.exchange(Operation::Userinfo, access).await
     }
+}
+#[async_trait]
+impl Provider for OpenAiProvider {
     async fn refresh(&self, refresh: &str) -> Result<PrivateResponse, CacheError> {
         self.exchange(Operation::Refresh, refresh).await
     }
@@ -456,6 +478,10 @@ async fn trusted_keys<P: Provider, L: PrivateOriginals>(
 ) -> Result<Vec<TrustedKey>, CacheError> {
     let response = provider.keys().await?;
     ledger.retain(phase, &response.original()?).await?;
+    key_set(&response)
+}
+/// The keys one whole answer names, of which there must be some.
+fn key_set(response: &PrivateResponse) -> Result<Vec<TrustedKey>, CacheError> {
     response.object()?;
     let text = std::str::from_utf8(&response.body).map_err(|_| CacheError::Unavailable)?;
     boss_jobs::credentials::broker_stage::parse_key_set(text)
@@ -472,11 +498,27 @@ async fn userinfo<P: Provider, L: PrivateOriginals>(
 ) -> Result<(), CacheError> {
     let response = provider.userinfo(access).await?;
     ledger.retain(phase, &response.original()?).await?;
-    let response = response.object()?;
-    if response["sub"].as_str() != Some(expected.subject.as_str()) {
+    names_subject(&response, expected)
+}
+/// The access token this answer was given for belongs to the expected account.
+fn names_subject(response: &PrivateResponse, expected: &Expected) -> Result<(), CacheError> {
+    if response.object()?["sub"].as_str() != Some(expected.subject.as_str()) {
         return Err(CacheError::InvalidBinding);
     }
     Ok(())
+}
+
+/// The record a renewal keeps before its one refresh: which login it is about
+/// to spend, by digest, for which run, and when.
+fn refresh_intent(
+    expected: &Expected,
+    began: i64,
+    input_sha256: &str,
+) -> Result<Vec<u8>, CacheError> {
+    serde_json::to_vec(&json!({"run":expected.run,"nonce":expected.nonce,
+        "issuer":ISSUER,"client":CLIENT,"operation":"managed-refresh","began":began,
+        "input_sha256":input_sha256}))
+    .map_err(|_| CacheError::Unavailable)
 }
 
 /// Only the signed id_token supplies a verified issuance time. Opaque
@@ -535,10 +577,7 @@ async fn attempt<P: Provider, L: PrivateRenewal>(
     ledger
         .retain(
             "refresh-intent",
-            &serde_json::to_vec(&json!({"run":expected.run,"nonce":expected.nonce,
-        "issuer":ISSUER,"client":CLIENT,"operation":"managed-refresh","began":began,
-        "input_sha256":crate::launch_controller::hash(&input)}))
-            .map_err(|_| CacheError::Unavailable)?,
+            &refresh_intent(expected, began, &crate::launch_controller::hash(&input))?,
         )
         .await?;
     // Only after the durable intent may the rotating effect be attempted.
@@ -684,12 +723,14 @@ pub(crate) async fn verify_initial_enrollment<P: Provider, L: PrivateEnrollment>
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::Engine;
     use rsa::signature::{SignatureEncoding, Signer};
     use serde_json::{Value, json};
     use std::sync::Mutex;
+
+    mod recovery;
 
     const EMAIL: &str = "approved@example.invalid";
 
@@ -710,7 +751,7 @@ pub(super) mod tests {
         calls: Mutex<Vec<String>>,
     }
     #[async_trait]
-    impl Provider for FakeProvider {
+    impl Reads for FakeProvider {
         async fn keys(&self) -> Result<PrivateResponse, CacheError> {
             use rsa::traits::PublicKeyParts;
             let key = self.key.to_public_key();
@@ -738,6 +779,9 @@ pub(super) mod tests {
                 body: serde_json::to_vec(&json!({"sub":subject})).unwrap(),
             })
         }
+    }
+    #[async_trait]
+    impl Provider for FakeProvider {
         async fn refresh(&self, refresh: &str) -> Result<PrivateResponse, CacheError> {
             assert_eq!(refresh, "SYNTHETIC_OLD_REFRESH");
             self.calls.lock().unwrap().push("refresh".into());
@@ -760,6 +804,13 @@ pub(super) mod tests {
                 complete: true,
                 body,
             })
+        }
+    }
+    impl FakeProvider {
+        /// How often a refresh token was spent on it.
+        pub(crate) fn refreshes(&self) -> usize {
+            let calls = self.calls.lock().unwrap();
+            calls.iter().filter(|call| *call == "refresh").count()
         }
     }
     struct Ledger {
@@ -835,7 +886,9 @@ pub(super) mod tests {
             "last_refresh":"2026-01-01T00:00:00Z"})).unwrap()
     }
     fn fixture() -> (Expected, FakeProvider, Ledger) {
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        fixture_signed_by(rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+    }
+    fn fixture_signed_by(key: rsa::RsaPrivateKey) -> (Expected, FakeProvider, Ledger) {
         let now = boss_clock_client::wall_now().timestamp();
         let old = signed(&key, &claims(now - 30, "original"));
         (
@@ -875,6 +928,67 @@ pub(super) mod tests {
     pub(crate) fn provider_fixture() -> (Expected, FakeProvider, Vec<u8>) {
         let (expected, provider, ledger) = fixture();
         (expected, provider, ledger.bytes)
+    }
+    /// One synthetic person's enrollment, verified through the production door
+    /// each time a proof is asked for. All are signed by one issuer key,
+    /// because making a key is the slow part.
+    pub(crate) struct Enrolled {
+        provider: FakeProvider,
+        ledger: Ledger,
+    }
+    impl Enrolled {
+        pub(crate) fn new() -> Self {
+            static KEY: std::sync::OnceLock<rsa::RsaPrivateKey> = std::sync::OnceLock::new();
+            let key = KEY
+                .get_or_init(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap());
+            let (_, provider, mut ledger) = fixture_signed_by(key.clone());
+            // Its own token, however close in time two people enroll.
+            let now = boss_clock_client::wall_now().timestamp();
+            let serial = uuid::Uuid::new_v4().to_string();
+            ledger.bytes = input(&signed(key, &claims(now - 30, &serial)));
+            Self { provider, ledger }
+        }
+        pub(crate) fn operation(&self) -> uuid::Uuid {
+            self.ledger.enrollment.enrollment_operation
+        }
+        pub(crate) fn login(&self) -> &[u8] {
+            &self.ledger.bytes
+        }
+        pub(crate) async fn proof(&mut self) -> Verified {
+            let enrollment = self.ledger.enrollment.clone();
+            verify_initial_enrollment(&enrollment, &self.provider, &mut self.ledger)
+                .await
+                .unwrap()
+        }
+        /// The same login after a renewal: a rotated token, not a consent.
+        pub(crate) async fn renewal(&mut self) -> Verified {
+            let (expected, _, _) = fixture_signed_by(self.provider.key.clone());
+            renew(&expected, &self.provider, &mut self.ledger)
+                .await
+                .unwrap()
+        }
+    }
+    impl Enrolled {
+        pub(crate) fn provider(&self) -> &FakeProvider {
+            &self.provider
+        }
+        /// The same login renewed through the production door, by the store
+        /// that leased it and holds what its run left.
+        pub(crate) async fn renew_in(
+            &self,
+            store: super::super::files::FileStore<super::super::files::AwaitingVerification>,
+            lease: super::super::Lease,
+        ) -> super::super::files::FileStore<Verified> {
+            let expected = Expected {
+                run: lease.run.clone(),
+                nonce: lease.nonce,
+                subject: "synthetic-subject".into(),
+                workspace: "synthetic-workspace".into(),
+            };
+            renew_store(&expected, &self.provider, store, lease)
+                .await
+                .unwrap()
+        }
     }
     /// The cache a Job leaves when it ran past the `exp` of the id_token in it:
     /// signed two hours ago, expired for one.

@@ -11,9 +11,11 @@
 # the estate observer's readings. The forge journal carries every alert
 # the moment it is raised, whatever the API is doing.
 #
-# Shape: an urgent backlog-item owned by the PLATFORM OWNER, titled
-# from the alert, with the facts in metadata. Not an ops-request: that
-# kind asks a host to run a verb; this one asks a person to look.
+# Shape: a Critical backlog-item (the band, by name: the registry reads
+# it as 800, what `urgent` was; backlog 9ca42fe5) owned by the PLATFORM
+# OWNER, titled from the alert, with the facts in metadata. Not an
+# ops-request: that kind asks a host to run a verb; this one asks a
+# person to look.
 #
 # WHO THE OWNER IS (backlog 3c23662d — until 2026-09-18 this file wrote
 # a named person into every alert). BOSS_PLATFORM_OWNER when the unit
@@ -142,7 +144,7 @@ _esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '; }
 python_free_json() {
     local title detail at owner
     title=$(_esc "$1"); detail=$(_esc "$2"); at="$3"; owner=$(_esc "${4:-}")
-    printf '{"kind":"backlog-item","status":"open","owner_id":"%s","priority":"urgent","tags":["alert","cluster"],"subject":{"subject_kind":"custom","id":"boss-cluster"},"title":"%s","metadata":{"area":"alert","filed_by":"%s","raised_at":"%s","detail":"%s"}}' "$owner" "$title" "$ALERT_ACTOR" "$at" "$detail"
+    printf '{"kind":"backlog-item","status":"open","owner_id":"%s","priority":"critical","tags":["alert","cluster"],"subject":{"subject_kind":"custom","id":"boss-cluster"},"title":"%s","metadata":{"area":"alert","filed_by":"%s","raised_at":"%s","detail":"%s"}}' "$owner" "$title" "$ALERT_ACTOR" "$at" "$detail"
 }
 
 # alert_post JSON [ANSWER_FILE] — POST one alert packet. Returns 0 on
@@ -201,6 +203,51 @@ alert_count() { [ -d "$ALERT_SPOOL" ] || { echo 0; return; }; ls -1 "$ALERT_SPOO
 # alert_refused_count — alerts the jobs API refused ALERT_REFUSALS_MAX
 # times, moved aside under $ALERT_SPOOL/refused/ (see alert_replay).
 alert_refused_count() { [ -d "$ALERT_SPOOL/refused" ] || { echo 0; return; }; ls -1 "$ALERT_SPOOL/refused" 2>/dev/null | grep -c '\.json$'; }
+
+# alert_spool_counts — what the spool holds, as the one JSON object both
+# forge runs leave on their packet as `alert_spool` (run_summary_json;
+# backlog 9ca42fe5): {spool, kept, kept_not_critical, refused}, numbers
+# and never a body. `kept_not_critical` is how many kept bodies do not
+# carry the one priority alert_body writes, so 0 says no body an older
+# copy of this lib kept still waits with a word the jobs API may come to
+# refuse. Bodies already under refused/ are never filed again, so they
+# are counted and not read.
+#
+# A SPOOL IT CANNOT READ IS {spool, unread: why} AND CARRIES NO COUNT.
+# alert_count and alert_refused_count answer 0 for a spool they cannot
+# list; on a packet that reads as "nothing waits". Nobody having made
+# the spool yet IS nothing kept, but only when its parent can be
+# searched: otherwise the name cannot be told from a hidden one. The
+# reason names no file, because a name in the spool is not this lib's to
+# trust with the shape of the JSON.
+alert_spool_counts() {
+    local spool="$ALERT_SPOOL" parent names="" aside="" f body why="" kept=0 other=0 refused=0
+    parent=$(dirname -- "$spool")
+    if [ ! -e "$spool" ] && [ ! -L "$spool" ]; then
+        { [ -d "$parent" ] && [ -x "$parent" ]; } || why="it is not there, and its parent $parent cannot be searched"
+    elif ! names=$(ls -1 -- "$spool/" 2> /dev/null); then
+        why="it cannot be listed as a directory"
+    elif [ -e "$spool/refused" ] || [ -L "$spool/refused" ]; then
+        aside=$(ls -1 -- "$spool/refused/" 2> /dev/null) || why="its refused/ cannot be listed as a directory"
+    fi
+    refused=$(grep -c '\.json$' <<< "$aside") || [ $? -eq 1 ] || why="its refused/ could not be counted"
+    while [ -z "$why" ] && IFS= read -r f; do
+        case "$f" in *.json) ;; *) continue ;; esac
+        # -f first: opening a pipe named like a body would never return.
+        if [ ! -f "$spool/$f" ] || [ ! -r "$spool/$f" ]; then
+            why="a kept body in it cannot be read"
+            break
+        fi
+        kept=$((kept + 1)) body=""
+        IFS= read -r -d '' body < "$spool/$f" || :
+        case "$body" in *'"priority":"critical"'*) ;; *) other=$((other + 1)) ;; esac
+    done <<< "$names"
+    if [ -n "$why" ]; then
+        printf '{"spool":"%s","unread":"%s"}' "$(_esc "$spool")" "$(_esc "$why")"
+    else
+        printf '{"spool":"%s","kept":%d,"kept_not_critical":%d,"refused":%d}' "$(_esc "$spool")" "$kept" "$other" "$refused"
+    fi
+}
 
 # alert_spool_trusted — 0 when ALERT_SPOOL is a spool only this account
 # could have written; otherwise 1, with a refusal naming the path.

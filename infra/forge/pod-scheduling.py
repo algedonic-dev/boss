@@ -225,7 +225,7 @@ def observe(data, node, minutes, sampled_at, completed_at):
             job_deleted = deleting(job["metadata"])
             for c in terminal:
                 if c.get("lastTransitionTime") is not None:
-                    need(instant(c["lastTransitionTime"]) <= start, "Job terminal timestamp is in the future")
+                    need(instant(c["lastTransitionTime"]) <= end, "Job terminal timestamp is in the future")
         with unknown_at("producer", "node-intent", **producer):
             intent, binding = node_intent(pod, category, pvcs, pvs)
         # An unqualified producer still makes the observation unknown.
@@ -249,7 +249,9 @@ def observe(data, node, minutes, sampled_at, completed_at):
                 need(bool(assigned) == (scheduled == "True"), "nodeName and PodScheduled contradict")
                 need(not assigned or assigned == intent, "assignment and required node disagree")
                 transitioned = instant(condition.get("lastTransitionTime"))
-                need(created <= transitioned <= start, "Pod timestamps are future or contradictory")
+                # Up to the end of the reads, as for a newborn: a pod can be
+                # placed while this sample is being read (backlog a95c79ec).
+                need(created <= transitioned <= end, "Pod timestamps are future or contradictory")
             if job["metadata"].get("creationTimestamp") is not None:
                 need(instant(job["metadata"]["creationTimestamp"]) <= created, "Job and Pod creation timestamps contradict")
             if not assigned and not newborn:
@@ -278,7 +280,7 @@ def observe(data, node, minutes, sampled_at, completed_at):
         if assigned:
             placed.append(identity)
             continue
-        age = int((start - transitioned).total_seconds())
+        age = max(0, int((start - transitioned).total_seconds()))
         bound = min(minutes * 60, WORKER_BOUND_SECONDS) if category == "worker" else minutes * 60
         capacity = reason == "Unschedulable" and bool(re.search(r"\bInsufficient (cpu|memory)\b", message))
         wait = {**identity, "unscheduled_since": condition["lastTransitionTime"],

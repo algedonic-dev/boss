@@ -66,7 +66,7 @@ export const ROUTES: ReadonlyArray<string> = [
   // `load-failed`.
   '/engineering/registry/rules/auto-park-on-gate-green',
   '/operations/perf',
-  '/engineering/registry/step-plugins', '/engineering/kb', '/engineering/design',
+  '/engineering/registry/step-plugins', '/engineering/kb', '/engineering/architecture',
   // Modeling + admin surfaces (System Model).
   '/engineering/registry', '/engineering/registry/new',
   '/engineering/registry/seasonal-release', '/operations/vault/auth-admin',

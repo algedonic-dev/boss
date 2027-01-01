@@ -21,7 +21,8 @@
 //!
 //!  1. work whose priority band outranks standard (Critical: urgent,
 //!     emergency, or any number from its floor) — the item the gate
-//!     answers, the car it carries, or the gate-run itself — a lost gate's one machine
+//!     answers, the car it carries, or the gate-run itself, each at its own
+//!     rank or the one urgent work lends it (95c4b516) — a lost gate's one machine
 //!     relaunch (fc994023), and anything that has waited
 //!     past that same bound ([`past_the_bound`]), so a first gate can
 //!     never starve. ONE bound, not two: an aged request that passes the
@@ -33,8 +34,9 @@
 //!     age.
 //!
 //! Within a tier the order is the one it always was: original acceptance,
-//! then packet id.
+//! then the packet accepted (`gate_move::LineKey`, a moved request's too).
 use boss_core::job::Priority;
+use boss_jobs::lent_rank::LentRanks;
 use serde_json::Value;
 
 /// A CAR'S PLACE HAS AN AGE BOUND, AND PAST IT THE DOCK YIELDS (backlog
@@ -79,26 +81,27 @@ pub(crate) enum GateQueueAge<'a> {
 
 /// The oldest live wait by the yard's measured age (d2535fc2). A priority
 /// position can move ahead of an older request. An unread queue or age
-/// cannot establish which wait is oldest, even among measured rows.
+/// cannot establish which wait is oldest, even among measured rows. Each
+/// row comes with the id a tie is broken by (`gate_move::tie_breaker`).
 pub(crate) fn gate_queue_age<'a>(
-    queue: Option<&[&'a boss_jobs::yard::QueuedGate]>,
+    queue: Option<&[(&'a boss_jobs::yard::QueuedGate, String)]>,
     bound_mins: Option<i64>,
 ) -> GateQueueAge<'a> {
     let Some(queue) = queue else {
         return GateQueueAge::Unread;
     };
-    let mut oldest: Option<(&str, i64)> = None;
-    for gate in queue {
+    let mut oldest: Option<(&str, &str, i64)> = None;
+    for (gate, tie) in queue {
         let Some(seconds) = gate.waiting_seconds.filter(|seconds| *seconds >= 0) else {
             return GateQueueAge::Unread;
         };
-        if oldest.is_none_or(|(packet, age)| {
-            seconds > age || (seconds == age && gate.packet_id.as_str() < packet)
-        }) {
-            oldest = Some((&gate.packet_id, seconds));
+        if oldest
+            .is_none_or(|(_, first, age)| seconds > age || (seconds == age && tie.as_str() < first))
+        {
+            oldest = Some((&gate.packet_id, tie, seconds));
         }
     }
-    let Some((packet, seconds)) = oldest else {
+    let Some((packet, _, seconds)) = oldest else {
         return GateQueueAge::Empty;
     };
     let Some(bound_mins) = bound_mins.filter(|bound| *bound > 0) else {
@@ -274,8 +277,10 @@ fn short(id: &str) -> &str {
 }
 
 /// PURE: where one request stands. `ranks` maps an item id to its
-/// priority (`top_board::priority_of`); an item missing from it ranks
+/// rank (`urgent_first::answered_rank`); an item missing from it ranks
 /// standard, because ordering decides who goes first, never who goes.
+/// `lent` holds what urgent work lends the car and the gate-run it waits
+/// on (backlog 95c4b516), as the pulls rank them; empty when unread.
 /// The front tier is the band's: a priority whose band outranks standard
 /// (`top_board::outranks_standard`, the Critical band's flag), read off
 /// the NUMBER since backlog 9ca42fe5's readers-first car — the old
@@ -286,6 +291,7 @@ pub(crate) fn standing(
     gate: &Value,
     cars: &[Value],
     ranks: &std::collections::HashMap<String, Priority>,
+    lent: &LentRanks,
     accepted_at: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
     bound_mins: i64,
@@ -298,6 +304,16 @@ pub(crate) fn standing(
     }
     let car = car_of(gate, cars);
     let pressing = |p: Priority| crate::top_board::outranks_standard(p).then_some(p);
+    let loan = |id: &str, at: Priority| {
+        lent.of(id)
+            .filter(|loan| loan.priority == at)
+            .map(|loan| loan.said())
+    };
+    let own_or_lent = |row: &Value| {
+        let id = row["id"].as_str().unwrap_or_default();
+        let r = pressing(lent.above(id, crate::top_board::priority_of(row)))?;
+        Some((r, loan(id, r).unwrap_or_else(|| pressing_word(r))))
+    };
     let item = answered_item(gate, car);
     let car_id = car
         .and_then(|c| c.get("id"))
@@ -308,17 +324,15 @@ pub(crate) fn standing(
     let said = [
         item.and_then(|i| {
             let r = ranks.get(i).copied().and_then(pressing)?;
-            Some((r, format!("answers {} item {}", pressing_word(r), short(i))))
+            let said = match loan(i, r) {
+                Some(needed) => format!("answers item {}, {needed}", short(i)),
+                None => format!("answers {} item {}", pressing_word(r), short(i)),
+            };
+            Some((r, said))
         }),
-        pressing(crate::top_board::priority_of(gate))
-            .map(|r| (r, format!("the gate-run itself is {}", pressing_word(r)))),
-        car.and_then(|c| pressing(crate::top_board::priority_of(c)))
-            .map(|r| {
-                (
-                    r,
-                    format!("its car {} is {}", short(car_id), pressing_word(r)),
-                )
-            }),
+        own_or_lent(gate).map(|(r, is)| (r, format!("the gate-run itself is {is}"))),
+        car.and_then(own_or_lent)
+            .map(|(r, is)| (r, format!("its car {} is {is}", short(car_id)))),
     ]
     .into_iter()
     .flatten()
@@ -445,7 +459,15 @@ mod tests {
             .iter()
             .map(|(id, when)| {
                 let row = gates.iter().find(|g| g["id"] == *id).unwrap();
-                let s = standing(row, cars, ranks, at(when), now, BOUND);
+                let s = standing(
+                    row,
+                    cars,
+                    ranks,
+                    &LentRanks::default(),
+                    at(when),
+                    now,
+                    BOUND,
+                );
                 (s.tier, at(when), id.to_string())
             })
             .collect();
@@ -554,6 +576,7 @@ mod tests {
             &gates[2],
             &cars,
             &ranks,
+            &LentRanks::default(),
             at("2026-11-19T14:37:31Z"),
             at("2026-11-19T14:52:13Z"),
             BOUND,
@@ -607,12 +630,62 @@ mod tests {
             &gates[1],
             &cars,
             &ranks,
+            &LentRanks::default(),
             at("2026-11-19T16:05:00Z"),
             at("2026-11-19T16:10:00Z"),
             BOUND,
         );
         assert_eq!(s.tier, Tier::Released);
         assert!(s.why.contains("next stop is a train"), "{}", s.why);
+    }
+
+    /// WHAT URGENT WORK WAITS ON TAKES THE NEXT BAY (backlog 95c4b516).
+    /// On 2026-12-30 car 619f9e9e, standard with a standard item, was lent
+    /// urgent through 5f7fd06c by 2ae53ee2; its gate stood by age. An item
+    /// with no car yet is lent the same way, and with the loan ended the
+    /// gate goes back to the tier its own car gives it.
+    #[test]
+    fn a_gate_lent_urgent_rank_goes_first_and_names_who_needs_it() {
+        let gates = [
+            gate("older", "fix/older", ("park_backlog_item", "plain")),
+            gate("carried", "fix/carried", ("park_partial_item", "plain")),
+        ];
+        let cars = [car("fix/carried", "plain", "active", json!({}))];
+        let ranks = HashMap::from([("plain".to_string(), Priority::Standard)]);
+        let then = at("2026-12-30T14:23:00Z");
+        let stands = |gate: &Value, ranks: &HashMap<String, Priority>, lent: &LentRanks| {
+            standing(gate, &cars, ranks, lent, then, then, BOUND)
+        };
+        for borrower in ["car-fix/carried", "carried"] {
+            let lent: LentRanks = serde_json::from_value(json!({
+                borrower: {"priority": "urgent", "lent_by": "2ae53ee2-88b8"}
+            }))
+            .unwrap();
+            let s = stands(&gates[1], &ranks, &lent);
+            assert_eq!(s.tier, Tier::Front, "{borrower}: {}", s.why);
+            assert!(
+                s.why.contains("urgent because 2ae53ee2 needs it"),
+                "{}",
+                s.why
+            );
+            assert_eq!(stands(&gates[0], &ranks, &lent).tier, Tier::Arrival);
+        }
+        let raised = HashMap::from([("plain".to_string(), Priority::Urgent)]);
+        let lent: LentRanks =
+            serde_json::from_value(json!({"plain": {"priority": "urgent", "lent_by": "2ae53ee2"}}))
+                .unwrap();
+        let s = stands(&gates[0], &raised, &lent);
+        assert_eq!(s.tier, Tier::Front);
+        assert!(
+            s.why
+                .contains("answers item plain, urgent because 2ae53ee2 needs it"),
+            "{}",
+            s.why
+        );
+        assert_eq!(
+            stands(&gates[1], &ranks, &LentRanks::default()).tier,
+            Tier::Released
+        );
     }
 
     /// FAIR: a first gate past the age bound joins the front tier and,
@@ -645,6 +718,7 @@ mod tests {
             &gates[0],
             &[],
             &ranks,
+            &LentRanks::default(),
             at("2026-11-19T10:00:00Z"),
             at("2026-11-19T12:00:01Z"),
             BOUND,
@@ -662,19 +736,45 @@ mod tests {
         let then = at("2026-11-19T11:50:00Z");
         let unread = gate("u", "fix/u", ("park_backlog_item", "never-read"));
         assert_eq!(
-            standing(&unread, &[], &HashMap::new(), then, now, BOUND).tier,
+            standing(
+                &unread,
+                &[],
+                &HashMap::new(),
+                &LentRanks::default(),
+                then,
+                now,
+                BOUND
+            )
+            .tier,
             Tier::Arrival
         );
         let mut own = gate("o", "fix/o", ("park_backlog_item", "never-read"));
         own["priority"] = json!("urgent");
         assert_eq!(
-            standing(&own, &[], &HashMap::new(), then, now, BOUND).tier,
+            standing(
+                &own,
+                &[],
+                &HashMap::new(),
+                &LentRanks::default(),
+                then,
+                now,
+                BOUND
+            )
+            .tier,
             Tier::Front
         );
         let mut hot_car = car("fix/c", "never-read", "active", json!({"hold": "review"}));
         hot_car["priority"] = json!("emergency");
         let bare = json!({"id": "c", "priority": "standard", "metadata": {"branch": "fix/c"}});
-        let s = standing(&bare, &[hot_car], &HashMap::new(), then, now, BOUND);
+        let s = standing(
+            &bare,
+            &[hot_car],
+            &HashMap::new(),
+            &LentRanks::default(),
+            then,
+            now,
+            BOUND,
+        );
         assert_eq!(s.tier, Tier::Front);
         assert!(s.why.contains("emergency"), "{}", s.why);
     }
@@ -690,13 +790,30 @@ mod tests {
         let then = at("2026-11-19T11:50:00Z");
         let mut critical = gate("c", "fix/c", ("park_backlog_item", "never-read"));
         critical["priority"] = json!(750);
-        let s = standing(&critical, &[], &HashMap::new(), then, now, BOUND);
+        let s = standing(
+            &critical,
+            &[],
+            &HashMap::new(),
+            &LentRanks::default(),
+            then,
+            now,
+            BOUND,
+        );
         assert_eq!(s.tier, Tier::Front, "{}", s.why);
         assert!(s.why.contains("750"), "{}", s.why);
         let mut high = gate("h", "fix/h", ("park_backlog_item", "never-read"));
         high["priority"] = json!(650);
         assert_eq!(
-            standing(&high, &[], &HashMap::new(), then, now, BOUND).tier,
+            standing(
+                &high,
+                &[],
+                &HashMap::new(),
+                &LentRanks::default(),
+                then,
+                now,
+                BOUND
+            )
+            .tier,
             Tier::Arrival
         );
     }
@@ -732,7 +849,7 @@ mod tests {
         );
         let stands = |gate: &Value| {
             let at = at("2026-10-17T01:54:00Z");
-            standing(gate, &cars, &ranks, at, at, BOUND)
+            standing(gate, &cars, &ranks, &LentRanks::default(), at, at, BOUND)
         };
         let s = stands(&gates[3]);
         assert_eq!(s.tier, Tier::Front);
@@ -853,6 +970,7 @@ mod tests {
             &gates[3],
             &cars,
             &HashMap::new(),
+            &LentRanks::default(),
             at("2026-11-29T01:05:00Z"),
             at("2026-11-29T01:52:00Z"),
             BOUND,

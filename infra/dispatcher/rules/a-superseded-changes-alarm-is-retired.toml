@@ -1,0 +1,15 @@
+[[rule]]
+name = "a-superseded-changes-alarm-is-retired"
+why = """
+Revisit the repair watch's open alarms even after a car leaves the held lane
+(0ad0a353). A changed held head, later recorded release, merged terminal or
+abandoned terminal settles the alarm for its original review. The jobs API
+rechecks that evidence under the step write's locks. Claimed steps and human
+nominations stay with their executors.
+"""
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+schedule = { cadence = "hourly", anchor_date = "2026-12-24" }
+
+[[rule.do]]
+handler = "jobs.changes_alarm_retirement"

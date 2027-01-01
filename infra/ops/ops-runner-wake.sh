@@ -54,11 +54,25 @@
 # stream is a reconnect after a backoff (5 s, doubling to 5 min), said on
 # one line with curl's own words. The stream anchors at the log's head
 # when it connects, so a filing during a gap is the timer's — never
-# replayed, never guessed. It exits 0 after OPS_WAKE_MAX_S (an hour), at
-# the first frame past it once that frame's wake is done, and systemd
-# starts it again: the forge runs units from
+# replayed, never guessed. After OPS_WAKE_MAX_S (an hour), at the first
+# frame past it once that frame's wake is done, it asks systemd to restart
+# its own unit: the forge runs units from
 # root's tree by its `current` link, so a long-lived process would keep
 # running a generation the next refresh may prune.
+#
+# ASKED FOR, NOT LEFT TO Restart= (backlog fb5bd095). It used to exit 0 and
+# be started again 5 s later. A converge's `enable --now` of the timer
+# wants this unit too, and one landing in those 5 s met "Start request
+# repeated too quickly": the unit was left failed until the next converge
+# (the forge, 2026-12-31 08:51Z, and again at 10:01Z, because the start
+# that repairs it sets the next hour's end beside another converge). A
+# restart is one job with no gap for a start to land in. It runs the unit
+# and the drop-in systemd has already loaded, and reads the script and the
+# address file (/etc/boss/sor.env) afresh, as the exit did. A changed unit
+# file or drop-in is loaded by the daemon-reload in install-ops-runner.sh,
+# not by this restart (backlog 81e4e5c0). Only while the timer is active,
+# as with a wake; otherwise, or when systemd will not take it, the exit is
+# as before.
 #
 # NOT UNDER A TREE HELPER. boss-gcp starts its runner through
 # gcp-root-launch.sh, whose `run` holds the root tree's SHARED lock until
@@ -68,7 +82,8 @@
 # its tree directly, and says so where it does not.
 #
 # EXIT
-#   0   the lifetime ran out (the unit restarts it)
+#   0   the lifetime ran out and its own restart was not taken (the unit
+#       restarts it after RestartSec)
 #   78  no usable HOST_ID or system of record — a configuration fault the
 #       unit does not restart (RestartPreventExitStatus=78), so it stays
 #       red where somebody looks
@@ -92,6 +107,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 SYSTEMCTL="${INSTALL_SYSTEMCTL:-systemctl}"
 RUNNER="boss-ops-runner.service"
+SELF="boss-ops-runner-wake.service"
 TIMER="boss-ops-runner.timer"
 MAX_S="${OPS_WAKE_MAX_S:-3600}"
 case "$MAX_S" in '' | *[!0-9]*) MAX_S=3600 ;; esac
@@ -245,7 +261,14 @@ while :; do
         || say "$why ($STREAM): $(head -c 300 "$errf" 2>/dev/null | tr '\n' ' ')— until it is back the timer is the only wake"
     [ "$errf" = /dev/null ] || rm -f "$errf"
     if [ "$SECONDS" -ge "$MAX_S" ]; then
-        say "lifetime of ${MAX_S}s reached; exiting for a fresh start from the current tree"
+        say "lifetime of ${MAX_S}s reached; a fresh start from the current tree follows"
+        if [ "$MAX_S" -gt 0 ] \
+            && [ "$(word "$("$SYSTEMCTL" is-active -- "$TIMER" 2>/dev/null)")" = active ] \
+            && "$SYSTEMCTL" --no-block restart -- "$SELF" >/dev/null 2>&1; then
+            # systemd stops this process as the first half of that restart.
+            sleep 5
+            say "the restart of $SELF was queued and did not come in 5s; exiting for the unit to restart"
+        fi
         exit 0
     fi
     [ $((SECONDS - started)) -lt 60 ] || backoff=5

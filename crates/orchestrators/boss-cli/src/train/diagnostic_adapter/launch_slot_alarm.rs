@@ -127,7 +127,7 @@ pub(super) async fn check(door: &NativeDoor<'_>, now: DateTime<Utc>) -> Result<(
         let acknowledged = conductor.api(Method::POST, "/api/jobs", Some(json!({
             "id":alarm_id,
             "kind":"backlog-item","subject":{"subject_kind":"custom","id":"bosspipeline"},
-            "title":title,"status":"open","priority":"urgent","tags":[],"owner_id":owner,
+            "title":title,"status":"open","priority":"critical","tags":[],"owner_id":owner,
             "metadata":{
                 "title":title,"source":SOURCE,"reporter":"conductor",
                 "diagnostic_request":request,"request_title":request_title,

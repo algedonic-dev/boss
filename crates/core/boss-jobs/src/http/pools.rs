@@ -9,7 +9,9 @@
 //! ([`crate::pools::PoolRegistry`]): append-only and versioned, every
 //! write one fact in the same transaction, gated on the `pool` resource.
 //!
-//! - `GET  /api/pools` — the active rows, by name.
+//! - `GET  /api/pools` — the active rows, by name. The one door here that
+//!   Read on `pool-active` also opens, for four named fields of each row
+//!   and not the row (backlog 32258e45).
 //! - `GET  /api/pools/{name}/versions` — the lineage, oldest first.
 //! - `POST /api/pools/_validate` — the publish's lint without the write:
 //!   always 200 with `{ok, problems}`.
@@ -73,6 +75,63 @@ async fn pool_policy_check<R: JobsRepository, B: EventBus>(
     }
 }
 
+/// How much of the active rows a caller of `GET /api/pools` is served.
+enum ActiveRead {
+    /// Read on `pool`: every row whole.
+    Rows,
+    /// Read on `pool-active` alone: [`ActivePoolMembership`] of each row.
+    Membership,
+}
+
+/// Everything Read on `pool-active` serves of an active row: which version
+/// is live and the models it lists (backlog 32258e45, design 5c5a76a2 Q1).
+/// An allow-list of its own fields, never a `PoolSpec` with some taken out,
+/// so a column added to the row reaches no narrow reader until someone
+/// writes it here. A row also carries a provider's grant, credit balance
+/// and weekly allowance, which this read has no decision to show.
+#[derive(serde::Serialize)]
+struct ActivePoolMembership {
+    name: String,
+    version: i32,
+    status: crate::registry::WorkflowStatus,
+    models: Vec<String>,
+}
+
+impl From<PoolSpec> for ActivePoolMembership {
+    fn from(row: PoolSpec) -> Self {
+        Self {
+            name: row.name,
+            version: row.version,
+            status: row.status,
+            models: row.models,
+        }
+    }
+}
+
+/// Which active read this caller holds. `pool` is asked first and decides
+/// as it did before `pool-active` existed: its holder reads whole rows, and
+/// one refused both is refused in `pool`'s words. A caller DENIED `pool`
+/// who holds `pool-active` is served the membership and no more of the row:
+/// no default rule grants that control, so holding it is a grant a person
+/// made as well as the denial. To close the list to someone holding both,
+/// take that grant back. A policy that did not answer is an error on either
+/// leg, never a pass to the next.
+async fn active_read<R: JobsRepository, B: EventBus>(
+    state: &JobsApiState<R, B>,
+    user: &boss_policy_client::User,
+) -> Result<ActiveRead, Response> {
+    let refused = match state.policy.ask(user, controls::READ_POOL).await {
+        Ok(Decision::Allow { .. }) => return Ok(ActiveRead::Rows),
+        Ok(Decision::Deny { reason }) => reason,
+        Err(e) => return Err(e.into_response()),
+    };
+    match state.policy.ask(user, controls::READ_POOL_ACTIVE).await {
+        Ok(Decision::Allow { .. }) => Ok(ActiveRead::Membership),
+        Ok(Decision::Deny { .. }) => Err((StatusCode::FORBIDDEN, refused).into_response()),
+        Err(e) => Err(e.into_response()),
+    }
+}
+
 fn pool_err_response(err: PoolError) -> Response {
     match err {
         PoolError::Invalid(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -126,24 +185,31 @@ async fn lint_context<R: JobsRepository, B: EventBus>(
     Ok((pools, stations, workflows))
 }
 
-/// The active pools with `name` replaced by `with` (or removed, for a
-/// retire).
-fn changed(active: &[PoolSpec], name: &str, with: Option<&PoolSpec>) -> Vec<PoolSpec> {
-    active
-        .iter()
-        .filter(|p| p.name != name)
-        .chain(with)
-        .cloned()
-        .collect()
+/// The cross-registry lint, asked again under the write's own lock with the
+/// stations that stand there (backlog 2e49ef93). The protocols are the ones
+/// the door read, which no station write changes.
+fn change_judge(
+    workflows: &[WorkflowSpec],
+) -> impl Fn(&[PoolSpec], &[PoolSpec], &[crate::stations::StationSpec]) -> Result<(), String>
++ Send
++ Sync
++ '_ {
+    move |before, after, stations| match crate::pools::registry_change_failures(
+        before, after, stations, workflows,
+    ) {
+        added if added.is_empty() => Ok(()),
+        added => Err(added.join("; ")),
+    }
 }
 
 /// Every problem a publish of `given` would be refused for: the row's
 /// own (as the seed's loader reads a file), then the cross-registry lint.
+/// With none, the protocols it was judged by, for [`change_judge`].
 async fn publish_problems<R: JobsRepository, B: EventBus>(
     state: &JobsApiState<R, B>,
     reg: &Arc<dyn PoolRegistry>,
     given: &serde_json::Value,
-) -> Result<Result<PoolSpec, Vec<String>>, Response> {
+) -> Result<Result<Vec<WorkflowSpec>, Vec<String>>, Response> {
     let spec = match crate::pools::authored_row(given) {
         Ok(spec) => spec,
         Err(e) => return Ok(Err(vec![e.to_string()])),
@@ -151,7 +217,7 @@ async fn publish_problems<R: JobsRepository, B: EventBus>(
     let (active, stations, workflows) = lint_context(state, reg).await?;
     let mut failures = crate::pools::registry_change_failures(
         &active,
-        &changed(&active, &spec.name, Some(&spec)),
+        &crate::pools::pools_after(&active, &spec.name, Some(&spec)),
         &stations,
         &workflows,
     );
@@ -170,26 +236,44 @@ async fn publish_problems<R: JobsRepository, B: EventBus>(
         failures.extend(crate::pools::validate_draw_claimants(&spec, &agents));
     }
     Ok(if failures.is_empty() {
-        Ok(spec)
+        Ok(workflows)
     } else {
         Err(failures)
     })
 }
 
-/// `GET /api/pools` — the active rows.
+/// `GET /api/pools` — the active rows with available API credit observations,
+/// or their membership alone for a caller holding only `pool-active`.
 pub(super) async fn list_pools<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
 ) -> Response {
-    if let Err(r) = pool_policy_check(&state, &user, controls::READ_POOL).await {
-        return r;
-    }
+    let read = match active_read(&state, &user).await {
+        Ok(read) => read,
+        Err(r) => return r,
+    };
     let reg = match pools_or_503(&state) {
         Ok(r) => r,
         Err(r) => return r,
     };
     match reg.list_active().await {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(rows) if matches!(read, ActiveRead::Membership) => Json(
+            rows.into_iter()
+                .map(ActivePoolMembership::from)
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Ok(mut rows) => {
+            // Provider grants expire in operational time, independent of tenant time.
+            let now = state.claims_history_clock.now().await.now;
+            for row in &mut rows {
+                row.api_credit_balance = row
+                    .api_credit_balance
+                    .take()
+                    .filter(|reading| reading.read_at <= now && now < reading.expires_at);
+            }
+            Json(rows).into_response()
+        }
         Err(e) => pool_err_response(e),
     }
 }
@@ -248,11 +332,11 @@ pub(super) struct PublishQuery {
 }
 
 /// `POST /api/pools/{name}/publish` — land the row at its declared
-/// version over the active one, through
-/// [`PoolRegistry::publish_declared`] (or [`PoolRegistry::publish_over`]
-/// when `?over=` names the signed baseline), whose transaction holds the
-/// version bound, the signed baseline and the outstanding-allocation
-/// fence.
+/// version over the active one, through [`PoolRegistry::publish_judged`],
+/// whose transaction holds the version bound, the signed baseline `?over=`
+/// names, the outstanding-allocation fence and the lint again, against the
+/// stations as they stand when the row lands: 409 when that adds a failure
+/// the lint above did not see.
 pub(super) async fn publish_pool<R: JobsRepository + 'static, B: EventBus + 'static>(
     State(state): State<Arc<JobsApiState<R, B>>>,
     CurrentUser(user): CurrentUser,
@@ -283,19 +367,18 @@ pub(super) async fn publish_pool<R: JobsRepository + 'static, B: EventBus + 'sta
         )
             .into_response();
     }
-    match publish_problems(&state, reg, &given).await {
-        Ok(Ok(_)) => {}
+    let workflows = match publish_problems(&state, reg, &given).await {
+        Ok(Ok(workflows)) => workflows,
         Ok(Err(problems)) => {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(lint_body(&problems))).into_response();
         }
         Err(r) => return r,
-    }
-    let (actor, now) = super::kinds::write_stamp(&state, &user).await;
-    let written = match query.over {
-        Some(over) => reg.publish_over(spec, over, &actor, now).await,
-        None => reg.publish_declared(spec, &actor, now).await,
     };
-    match written {
+    let (actor, now) = super::kinds::write_stamp(&state, &user).await;
+    match reg
+        .publish_judged(spec, query.over, &actor, now, &change_judge(&workflows))
+        .await
+    {
         Ok(written) => Json(written).into_response(),
         Err(e) => pool_err_response(e),
     }
@@ -322,7 +405,7 @@ pub(super) async fn retire_pool<R: JobsRepository + 'static, B: EventBus + 'stat
     };
     let problems = crate::pools::registry_change_failures(
         &active,
-        &changed(&active, &name, None),
+        &crate::pools::pools_after(&active, &name, None),
         &stations,
         &workflows,
     );
@@ -330,7 +413,10 @@ pub(super) async fn retire_pool<R: JobsRepository + 'static, B: EventBus + 'stat
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(lint_body(&problems))).into_response();
     }
     let (actor, now) = super::kinds::write_stamp(&state, &user).await;
-    match reg.retire(&name, &actor, now).await {
+    match reg
+        .retire_judged(&name, &actor, now, &change_judge(&workflows))
+        .await
+    {
         Ok(Some(retired)) => Json(retired).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -338,5 +424,80 @@ pub(super) async fn retire_pool<R: JobsRepository + 'static, B: EventBus + 'stat
         )
             .into_response(),
         Err(e) => pool_err_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pools::{
+        ApiCreditBalance, ApiCreditBalanceSource, PoolCapacity, PoolKind, PoolShape, ProviderGrant,
+        RosterDeclaration, SubscriptionWeeklyUsage,
+    };
+
+    /// Review 712f2dfc F1: the narrow read's keys, exactly. The row is
+    /// spelled with every field and no `..`, so a column added to
+    /// `PoolSpec` does not compile until it is filled here, and is then
+    /// held out of the narrow read by the equality below.
+    #[test]
+    fn the_membership_of_a_full_row_is_four_fields() {
+        let at: chrono::DateTime<chrono::Utc> = "2026-12-28T00:00:00Z".parse().unwrap();
+        let some = |text: &str| Some(text.to_string());
+        let row = PoolSpec {
+            name: "robots:full".into(),
+            version: 9,
+            status: crate::registry::WorkflowStatus::Active,
+            unit: "slot".into(),
+            kind: PoolKind::Flow,
+            shape: Some(PoolShape::Capacity),
+            capacity: PoolCapacity::Unknown {},
+            roster: Some(RosterDeclaration {
+                eligibility: Vec::new(),
+                basis: None,
+                unknown_reason: some("unread"),
+            }),
+            reclaimer: some("reclaimer"),
+            reclaimer_kind: some("reclaimer-kind"),
+            program: some("program"),
+            return_verifier: some("verifier"),
+            identity_pin_unenforced: some("pin"),
+            department: some("department"),
+            station: some("station"),
+            keeper: some("keeper"),
+            models: vec!["model-a".into()],
+            draws: vec!["agent-a".into()],
+            subscription_weekly_usage: Some(SubscriptionWeeklyUsage {
+                used_percent: 1.0,
+                resets_at: at,
+                read_at: at,
+            }),
+            provider_grant: Some(ProviderGrant {
+                account: "account:example:one".into(),
+                basis: "plan".into(),
+                granted_at: at,
+                expires_at: at,
+                evidence: "page".into(),
+            }),
+            api_credit_balance: Some(ApiCreditBalance {
+                remaining: crate::resources::Quantity::parse("1").unwrap(),
+                expires_at: at,
+                read_at: at,
+                source: ApiCreditBalanceSource::ProviderConsole,
+            }),
+            capacity_from: some("a sentence"),
+            created_at: at,
+        };
+        let whole = serde_json::to_value(&row).unwrap();
+        assert!(
+            whole.as_object().unwrap().values().all(|v| !v.is_null()),
+            "every field is filled: {whole}"
+        );
+        assert_eq!(
+            serde_json::to_value(ActivePoolMembership::from(row)).unwrap(),
+            serde_json::json!({
+                "name": "robots:full", "version": 9, "status": "active",
+                "models": ["model-a"]
+            })
+        );
     }
 }

@@ -339,7 +339,7 @@ esac
 # behind main paid the install wait or an exit-78 fallback (269ef05b,
 # run 15102628). `rule publish` and `rule revert` stay writes.
 case "${1:-}:${2:-}" in
-  rule:show|rule:drift|rule:classify-seat-limit) read_verb=1 ;;
+  rule:show|rule:drift|rule:classify-seat-limit|factory:seats) read_verb=1 ;;
 esac
 for a in "$@"; do case "$a" in --help|-h) read_verb=1 ;; esac; done
 

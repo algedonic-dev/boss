@@ -10,11 +10,19 @@
 #
 # THE SWITCH. `switch` is the only activation: a runner is made only by
 # Runner::from_checkout, which reads this file and refuses every row that
-# is not `on` (review 650f860c F2). Every row ships `off`, and nothing in the boot
+# is not `on` (review 650f860c F2), or that is not the row this file holds
+# on the forge's main, asked of the forge before each pass (reviews c284f71d
+# A2 and 4788418d F1): an edit here stops a runner, only a landed change
+# starts one, and a forge that does not answer stops it too. Every row ships `off`, and nothing in the boot
 # wiring (dev-session.sh, boss-dev.yaml) names this file; the boss-testing
 # pin the_pool_runners_ship_switched_off holds both. Turning a pool on is
 # David's signed act (activation was not decided on 2026-12-09): a
 # reviewed car that sets that row's switch to `on` and changes the pin.
+#
+# RUNNING ONE (item 5f7fd06c). `boss pool start-records` starts the pull
+# journal and one robot ledger a row, once; `boss pool run <pool>`, as the
+# row's own account, then goes until its row here is not `on`. Nothing
+# runs either: that is the activation's own car.
 #
 # HOW MANY ROBOTS is not in this file (item b261d5c1, 59d3cd97 Q1: "easy
 # to change"). A runner keeps as many robots as the build station's live

@@ -20,12 +20,50 @@ pub struct Expected {
 
 /// A read of one step on the packet whose metadata is being changed.
 /// The adapter compares it under its write lock as part of the command.
+///
+/// The step is named by the keys the writer judged, by one digest of all
+/// its metadata, or by both. The command is kept whole in its receipt, so
+/// a writer that judged every key names the digest: a copy of a large step
+/// beside the packet can pass the event bound though each fits its own
+/// (review 22136d3f F2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepExpectation {
     pub id: boss_core::job::StepId,
     pub status: boss_core::job::StepStatus,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub metadata: std::collections::BTreeMap<String, Expected>,
+    /// [`StepExpectation::digest`] of the metadata as it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_sha256: Option<String>,
+}
+
+impl StepExpectation {
+    /// PURE: what `metadata_sha256` holds for a step reading `metadata`.
+    pub fn digest(metadata: &Value) -> String {
+        boss_core::evidence::sha256_hex(&boss_core::job::canonical_json_bytes(metadata))
+    }
+
+    /// PURE: does the step, as the write finds it, still read so?
+    pub(crate) fn matches(&self, metadata: &Value) -> bool {
+        expectations_match(&self.metadata, metadata)
+            && self
+                .metadata_sha256
+                .as_ref()
+                .is_none_or(|read| *read == Self::digest(metadata))
+    }
+
+    fn judges_something(&self) -> bool {
+        match &self.metadata_sha256 {
+            None => !self.metadata.is_empty(),
+            Some(digest) => {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }
+        }
+    }
 }
 
 /// One presence/value contract for conditional writes and translation
@@ -83,10 +121,10 @@ impl Command {
         if let Some(step) = &self.expected_step {
             if self.contract_version != 2
                 || step.id.inner().as_uuid().is_nil()
-                || step.metadata.is_empty()
+                || !step.judges_something()
             {
                 return Err(
-                    "a conditional step read requires version 2, a step id, and metadata expectations",
+                    "a conditional step read requires version 2, a step id, and metadata expectations or a sha256 of its metadata",
                 );
             }
             validate_expectations(&step.metadata)?;
@@ -144,6 +182,8 @@ impl Command {
             metadata: Value::Object(metadata),
             ..job.clone()
         };
+        crate::block::judge_deferral_write(job, &next.metadata, self)
+            .map_err(crate::port::JobsError::ImmutableMetadata)?;
         crate::metadata_immutability::apply_guarded(&job.metadata, &mut next.metadata, self)
             .map_err(crate::port::JobsError::ImmutableMetadata)?;
         crate::metadata_immutability::bind(&job.metadata, &mut next.metadata, &self.immutable_keys)
@@ -188,6 +228,18 @@ pub(crate) fn admit_events(
     packet_budget::admit(marker, false).map_err(JobsError::OverBudget)
 }
 
+/// Would `command`, landing on `job` as read, stage events the outbox
+/// carries? For a writer with a write to make before it: a refusal here
+/// is one the command would meet after that write.
+pub(crate) fn fits(
+    stamp: &boss_core::publisher::EventStamp,
+    command: &Command,
+    job: &Job,
+) -> Result<(), JobsError> {
+    let (_, pair) = recorded_pair(stamp, command, command.apply(job)?)?;
+    admit_events(&pair, &job.metadata)
+}
+
 /// The existing state fact and original receipt form one transaction record.
 /// Version1 keeps its historical serialized receipt shape.
 pub fn recorded_pair(
@@ -195,6 +247,8 @@ pub fn recorded_pair(
     command: &Command,
     job: Job,
 ) -> Result<(Receipt, [boss_core::event::Event; 2]), crate::port::JobsError> {
+    crate::block::signed_by(command, &stamp.actor().to_string())
+        .map_err(crate::port::JobsError::ImmutableMetadata)?;
     let mut state = stamp.event(
         crate::events::JOB_UPDATED,
         serde_json::to_value(&job)

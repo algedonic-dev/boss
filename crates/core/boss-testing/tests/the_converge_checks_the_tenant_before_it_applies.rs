@@ -417,7 +417,7 @@ fn a_refused_tenant_keeps_the_previous_configmap_records_the_line_and_files_a_pa
     );
     let packet: serde_json::Value = serde_json::from_str(&run.spooled[0]).unwrap();
     assert_eq!(packet["kind"], "backlog-item");
-    assert_eq!(packet["priority"], "urgent");
+    assert_eq!(packet["priority"], "critical");
     let title = packet["title"].as_str().unwrap();
     assert!(
         title.contains("seeds/workflows.toml:2")

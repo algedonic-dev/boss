@@ -671,14 +671,14 @@ fn more_replicas_than_the_retirement_floor_is_a_persons_choice_between_retiring_
 fn a_ceiling_is_not_a_placement_bound_and_asks_no_move() {
     // At the script's ceiling nothing a replica move changes could admit a
     // growth, so the move read is never made. This claim's ceiling is its
-    // reviewed scoped one, 135Gi (design ac19d2e1, backlog 70feebed).
+    // reviewed scoped one, 200Gi (design ac19d2e1, backlog 5a00a337).
     let c = Cluster::new("decisive-ceiling");
-    c.put(&format!("pvc-{NS}-{PVC}.json"), pvc(135));
-    c.put(&format!("vol-{VOL}.json"), volume(3, 135));
+    c.put(&format!("pvc-{NS}-{PVC}.json"), pvc(200));
+    c.put(&format!("vol-{VOL}.json"), volume(3, 200));
     let (code, words) = c.nothing_proposed(&[]);
     assert_eq!(code, Some(78), "{words}");
     assert!(
-        words.contains("the ceiling 135Gi") && words.contains("no replica move would change that"),
+        words.contains("the ceiling 200Gi") && words.contains("no replica move would change that"),
         "{words}"
     );
     assert!(!c.asked_the_move_read(), "{:?}", c.calls());

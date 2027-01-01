@@ -46,6 +46,149 @@ const INSTALLER: &str = "infra/forge/install-recovery-kit-reader.sh";
 const READER: &str = "/usr/local/libexec/boss/recovery-kit-read";
 const REQUEST: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
 
+#[test]
+fn jump_installer_preserves_enrolled_keys_and_refuses_unsafe_account_state() {
+    let root = scratch_dir("recovery-jump-installer");
+    let home = root.join("home");
+    let state = root.join("account-created");
+    let bin = root.join("bin");
+    create_dir(&bin);
+    let installer = root.join("installer.sh");
+    let source =
+        std::fs::read_to_string(repo_root().join("infra/gcp/install-recovery-kit-jump.sh"))
+            .expect("read the jump installer");
+    // Relocate the fixed home and replace the root prerequisite for this
+    // unprivileged fixture. The ownership stub reports root and reads real modes.
+    assert!(source.contains("\nhome=/var/lib/boss-kit-jump\n"));
+    assert!(source.contains("$EUID == 0"));
+    write_file(
+        &installer,
+        &source
+            .replace(
+                "\nhome=/var/lib/boss-kit-jump\n",
+                "\nhome=\"$FIXTURE_HOME\"\n",
+            )
+            .replace("$EUID == 0", "-n \"$FIXTURE_HOME\""),
+    );
+    write_exec(
+        &bin.join("getent"),
+        r#"#!/usr/bin/env bash
+[[ $* == 'passwd boss-kit-jump' ]] || exit 1
+[[ -f $FIXTURE_STATE ]] || exit 2
+printf 'boss-kit-jump:x:988:988::%s:%s\n' "$FIXTURE_HOME" "$FIXTURE_SHELL"
+"#,
+    );
+    write_exec(
+        &bin.join("useradd"),
+        r#"#!/usr/bin/env bash
+[[ $* == "--system --no-create-home --home-dir $FIXTURE_HOME --shell /usr/sbin/nologin boss-kit-jump" ]] || exit 1
+(set -o noclobber; : > "$FIXTURE_STATE")
+"#,
+    );
+    write_exec(
+        &bin.join("passwd"),
+        r#"#!/usr/bin/env bash
+[[ $* == '-S boss-kit-jump' ]] || exit 1
+printf 'boss-kit-jump %s\n' "$FIXTURE_PASSWORD_STATUS"
+"#,
+    );
+    write_exec(
+        &bin.join("install"),
+        r#"#!/usr/bin/env bash
+[[ $# == 9 && ${*:1:8} == '-d -o root -g root -m 0755 --' ]] || exit 1
+[[ $9 == "$FIXTURE_HOME" || $9 == "$FIXTURE_HOME/.ssh" ]] || exit 1
+/usr/bin/install -d -m 0755 -- "$9"
+"#,
+    );
+    write_exec(
+        &bin.join("stat"),
+        r#"#!/usr/bin/env bash
+set -e
+[[ $# == 4 && ${*:1:3} == '-c %u:%g:%a --' ]] || exit 1
+[[ $4 == "$FIXTURE_HOME" || $4 == "$FIXTURE_HOME/"* ]] || exit 1
+mode=$(/usr/bin/stat -c '%a' -- "$4")
+printf '0:0:%s\n' "$mode"
+"#,
+    );
+
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("compose fixture PATH");
+    let run = |password_status: &str, shell: &str| {
+        Command::new("bash")
+            .arg(&installer)
+            .env("PATH", &path)
+            .env("FIXTURE_HOME", &home)
+            .env("FIXTURE_STATE", &state)
+            .env("FIXTURE_PASSWORD_STATUS", password_status)
+            .env("FIXTURE_SHELL", shell)
+            .output()
+            .expect("run jump installer fixture")
+    };
+    let nologin = "/usr/sbin/nologin";
+    let first = run("L", nologin);
+    assert!(first.status.success(), "{}", text(&first).1);
+    assert!(state.is_file(), "first converge creates the account");
+    let keys = home.join(".ssh/authorized_keys");
+    assert!(std::fs::read(&keys).expect("read new keys").is_empty());
+
+    let enrolled = "fixture manually enrolled entry\n";
+    write_file(&keys, enrolled);
+    let second = run("L", nologin);
+    assert!(second.status.success(), "{}", text(&second).1);
+    assert_eq!(std::fs::read_to_string(&keys).unwrap(), enrolled);
+
+    for (status, shell, reason) in [
+        ("P", nologin, "password is not locked"),
+        (
+            "L",
+            "/bin/bash",
+            "does not match the restricted jump account",
+        ),
+    ] {
+        let refused = run(status, shell);
+        assert!(!refused.status.success(), "accepted {status}, {shell}");
+        assert!(text(&refused).1.contains(reason), "{}", text(&refused).1);
+        assert_eq!(std::fs::read_to_string(&keys).unwrap(), enrolled);
+    }
+
+    let retained = root.join("retained-keys");
+    std::fs::rename(&keys, &retained).expect("move fixture key file");
+    std::os::unix::fs::symlink(&retained, &keys).expect("replace keys with a fixture symlink");
+    let refused = run("L", nologin);
+    assert!(!refused.status.success(), "accepted a symlink key file");
+    assert!(
+        text(&refused)
+            .1
+            .contains("is not a root-owned regular file")
+    );
+    assert_eq!(std::fs::read_to_string(&retained).unwrap(), enrolled);
+}
+
+#[test]
+fn recovery_key_audit_classifies_both_hosts() {
+    let dir = scratch_dir("audit-installer-recovery-key-line");
+    let installer = install(&dir, true, "kitwriter");
+    let (stdout, stderr) = text(&installer);
+    assert!(installer.status.success(), "{stderr}");
+    let forge_options = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_suffix(" <public key>"))
+        .expect("installer prints the forge authorized_keys options");
+    let output = Command::new("python3")
+        .arg(repo_root().join("infra/gcp/audit-recovery-kit-keys_test.py"))
+        .env("BOSS_TEST_FORGE_KEY_OPTIONS", forge_options)
+        .output()
+        .expect("run the recovery-key audit fixture");
+    assert!(
+        output.status.success(),
+        "recovery-key audit fixture failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 /// One sentinel per credential the kit carries. Short, and each says
 /// `fake` — they are fixtures, and must read as such to the secret lint.
 const SENTINELS: [&str; 9] = [
@@ -1452,6 +1595,63 @@ fn the_writer_can_name_a_different_jump_user_without_changing_the_forge_user() {
         }),
         "{calls}"
     );
+}
+
+#[test]
+fn the_writer_offers_the_dedicated_key_to_the_restricted_jump() {
+    let c = case("restricted-jump-key", Opts::default());
+    let (code, output, error) = assemble(&c);
+    assert_eq!(code, 0, "{error}");
+    let version = field(&output, "kit_version");
+    let out = write(
+        &c,
+        &version,
+        &[
+            ("BOSS_KIT_JUMP", "hub.example.test"),
+            ("BOSS_KIT_JUMP_USER", "boss-kit-jump"),
+            ("BOSS_KIT_SSH_USER", "forge-reader"),
+            ("BOSS_KIT_SSH_KEY", "/somewhere/key with % and '"),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out).1);
+    let calls = read(&c.calls);
+    let requests: Vec<_> = calls
+        .lines()
+        .filter(|line| line.starts_with("ssh "))
+        .collect();
+    assert_eq!(requests.len(), 4, "{calls}");
+    for request in requests {
+        assert!(request.contains("ProxyCommand=ssh"), "{request}");
+        assert!(request.contains("key with %%%% and '\\''"), "{request}");
+        assert!(request.contains("-W "), "{request}");
+        assert!(
+            request.contains(":22' -- 'boss-kit-jump@hub.example.test'"),
+            "{request}"
+        );
+        assert!(
+            request.contains("-i /somewhere/key with %% and '"),
+            "{request}"
+        );
+        assert!(!request.contains(" -J "), "{request}");
+    }
+}
+
+#[test]
+fn the_restricted_jump_refuses_to_use_an_ambient_identity() {
+    let c = case("restricted-jump-without-key", Opts::default());
+    let out = write(
+        &c,
+        "0123456789ab",
+        &[
+            ("BOSS_KIT_JUMP", "hub.example.test"),
+            ("BOSS_KIT_JUMP_USER", "boss-kit-jump"),
+            ("BOSS_KIT_SSH_KEY", ""),
+        ],
+    );
+    let (_, error) = text(&out);
+    assert!(!out.status.success());
+    assert!(error.contains("BOSS_KIT_SSH_KEY is required"), "{error}");
+    assert!(!read(&c.calls).contains("ssh "), "{error}");
 }
 
 #[test]

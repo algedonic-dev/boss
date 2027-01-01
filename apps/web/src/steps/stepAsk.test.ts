@@ -8,12 +8,14 @@
 // this module derives comes from the Workflow's own step graph: the
 // `ready_when` predicates already say which step each value opens.
 
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import {
   askRoutes,
   completeLabel,
+  listIn,
   missingRequired,
   needsLine,
+  readSpecSteps,
   specSlugOf,
 } from './stepAsk';
 
@@ -135,5 +137,47 @@ describe('the missing required field is NAMED, not hinted', () => {
     expect(needsLine(['disposition', 'evidence'])).toBe('Needs: disposition, evidence');
     expect(needsLine(['context_md'])).toBe('Needs: context md');
     expect(needsLine([])).toBeNull();
+  });
+});
+
+describe('a read that failed is never an empty answer', () => {
+  const real = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = real;
+  });
+  const serve = (rows: Readonly<Record<string, unknown>>): void => {
+    globalThis.fetch = (async (path: string) =>
+      path in rows
+        ? new Response(JSON.stringify(rows[path]), { status: 200 })
+        : new Response('down', { status: 503 })) as unknown as typeof fetch;
+  };
+  const JOB = { kind: 'backlog-item', workflow_version: 5 };
+  const PINNED = '/api/workflows/backlog-item/versions/5';
+
+  test('the steps are those of the version the packet is pinned to', async () => {
+    serve({ '/api/jobs/j': JOB, [PINNED]: { steps: BACKLOG_STEPS } });
+    expect(await readSpecSteps('j')).toEqual({ kind: 'ready', data: BACKLOG_STEPS });
+  });
+
+  test('a refused packet, a refused version and a body without steps each name their read', async () => {
+    serve({});
+    expect(await readSpecSteps('j')).toEqual({ kind: 'failed', error: '/api/jobs/j: HTTP 503' });
+    serve({ '/api/jobs/j': {} });
+    expect(await readSpecSteps('j')).toEqual({
+      kind: 'failed',
+      error: '/api/jobs/j: the packet names no kind',
+    });
+    serve({ '/api/jobs/j': JOB });
+    expect(await readSpecSteps('j')).toEqual({ kind: 'failed', error: `${PINNED}: HTTP 503` });
+    serve({ '/api/jobs/j': JOB, [PINNED]: {} });
+    expect(await readSpecSteps('j')).toEqual({
+      kind: 'failed',
+      error: `${PINNED}: the answer is not a list`,
+    });
+  });
+
+  test('an empty list is an answer, and a body that is no list is not', () => {
+    expect(listIn('/p', [])).toEqual([]);
+    expect(() => listIn('/p', { data: [] })).toThrow('/p: the answer is not a list');
   });
 });

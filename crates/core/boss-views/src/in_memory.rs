@@ -98,7 +98,7 @@ impl ViewsRepo for InMemoryViewsRepo {
 
     async fn create(&self, owner_id: &str, input: &ViewInput) -> Result<View, ViewsError> {
         refuse_unstorable(Some(owner_id), input)?;
-        filter::compile(&input.filter)?;
+        filter::check(&input.filter, input.source)?;
         let id = self.mint_id()?;
         let now = self.stamp()?;
         let view = View {
@@ -128,7 +128,7 @@ impl ViewsRepo for InMemoryViewsRepo {
         input: &ViewInput,
     ) -> Result<View, ViewsError> {
         refuse_unstorable(None, input)?;
-        filter::compile(&input.filter)?;
+        filter::check(&input.filter, input.source)?;
         let now = self.stamp()?;
         let mut rows = self
             .rows

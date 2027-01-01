@@ -41,7 +41,7 @@ use std::future::Future;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use super::super::api_server::{ApiServerPods, ReaderUnbuilt};
@@ -56,14 +56,19 @@ use crate::root_invocation::observer::{
 #[async_trait]
 pub trait UnfinishedFactoryLaunches: Send + Sync {
     /// Every one of them, or an error. Never a part: a launch missing from
-    /// this list ends its watch.
-    async fn unfinished(&self) -> Result<Vec<Uuid>, LaunchRefusal>;
+    /// this list ends its watch. `paged` is told each time a page is read
+    /// and more are to follow, and of nothing else.
+    async fn unfinished(&self, paged: &(dyn Fn() + Sync)) -> Result<Vec<Uuid>, LaunchRefusal>;
 }
 
 /// What the program tells its caller. The unchanged rounds are told too: a
 /// program that only spoke on change could not be told from one that died.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Report<'a> {
+    /// A page of a list still being read arrived. A long list is many
+    /// requests, each with its own deadline, so without this its reader
+    /// could not be told from a stuck one (review of car ef74fcf6).
+    Paged,
     /// A whole list was read, holding this many launches.
     Listed(usize),
     /// No whole list was read, so no watch was started or ended.
@@ -153,10 +158,11 @@ where
         // its watch to end; the entry stays until the watch has ended.
         let mut watched: HashMap<Uuid, Option<oneshot::Sender<()>>> = HashMap::new();
         tokio::pin!(until);
+        let (pages, mut paged) = watch::channel(());
         let ended = 'rounds: loop {
             let round = async {
                 rounds.tick().await;
-                self.launches.unfinished().await
+                self.launches.unfinished(&|| pages.send_replace(())).await
             };
             tokio::pin!(round);
             let listed = loop {
@@ -170,6 +176,8 @@ where
                             break 'rounds Err(why);
                         }
                     }
+                    // `pages` outlives the loop, so this is never an error.
+                    Ok(()) = paged.changed() => report(Report::Paged),
                     listed = &mut round => break listed,
                 }
             };

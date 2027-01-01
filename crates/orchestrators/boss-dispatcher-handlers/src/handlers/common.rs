@@ -909,7 +909,7 @@ pub(crate) async fn write_json(
     body: &Value,
     rule_name: &str,
 ) -> Result<(), HandlerError> {
-    send_json(client, method, url, body, rule_name, None, None)
+    send_json(client, method, url, body, rule_name, On::default())
         .await
         .map(|_| ())
 }
@@ -935,7 +935,43 @@ pub(crate) async fn write_json_expecting(
     expect: &serde_json::Map<String, Value>,
     rule_name: &str,
 ) -> Result<Judged, HandlerError> {
-    send_json(client, method, url, body, rule_name, Some(expect), None).await
+    let on = On {
+        expect: Some(expect),
+        ..On::default()
+    };
+    send_json(client, method, url, body, rule_name, on).await
+}
+
+/// [`write_json_expecting`] for a step PUT that also JUDGED its packet:
+/// it lands only while the packet's metadata still reads every key of
+/// `packet` so, under the write's own lock
+/// (`boss_jobs::while_packet_reads`). Either refusal is [`Judged::Moved`].
+pub(crate) async fn write_json_while_packet_reads(
+    client: &boss_core::machine_token::Client,
+    method: reqwest::Method,
+    url: &str,
+    body: &Value,
+    expect: &serde_json::Map<String, Value>,
+    packet: &serde_json::Map<String, Value>,
+    rule_name: &str,
+) -> Result<Judged, HandlerError> {
+    let on = On {
+        expect: Some(expect),
+        packet: Some(packet),
+        ..On::default()
+    };
+    send_json(client, method, url, body, rule_name, on).await
+}
+
+/// What a write was judged on, each sent in its own header.
+#[derive(Clone, Copy, Default)]
+struct On<'a> {
+    /// Keys of the step it writes.
+    expect: Option<&'a serde_json::Map<String, Value>>,
+    /// Another step of the packet, by id, being open.
+    while_open: Option<&'a str>,
+    /// Keys of the packet.
+    packet: Option<&'a serde_json::Map<String, Value>>,
 }
 
 /// Merge `patch` into packet `id`'s metadata while every key in `judged`
@@ -1013,9 +1049,13 @@ async fn send_json(
     url: &str,
     body: &Value,
     rule_name: &str,
-    expect: Option<&serde_json::Map<String, Value>>,
-    while_open: Option<&str>,
+    on: On<'_>,
 ) -> Result<Judged, HandlerError> {
+    let On {
+        expect,
+        while_open,
+        packet,
+    } = on;
     let verb = method.to_string();
     let request = client
         .request(method, url)
@@ -1031,6 +1071,13 @@ async fn send_json(
     };
     let request = match while_open {
         Some(open) => request.header(boss_jobs::while_open::HEADER, open),
+        None => request,
+    };
+    let request = match packet {
+        Some(packet) => request.header(
+            boss_jobs::while_packet_reads::HEADER,
+            boss_jobs::step_metadata_write::expectation_header(packet),
+        ),
         None => request,
     };
     let resp = request
@@ -1055,6 +1102,13 @@ async fn send_json(
             && status == reqwest::StatusCode::CONFLICT
             && serde_json::from_str::<Value>(&text)
                 .is_ok_and(|b| boss_jobs::while_open::is_refusal(&b))
+        {
+            return Ok(Judged::Moved);
+        }
+        if packet.is_some()
+            && status == reqwest::StatusCode::CONFLICT
+            && serde_json::from_str::<Value>(&text)
+                .is_ok_and(|b| boss_jobs::while_packet_reads::is_refusal(&b))
         {
             return Ok(Judged::Moved);
         }
@@ -1177,7 +1231,11 @@ pub(crate) async fn complete_read_step_while_open(
         match method {
             reqwest::Method::PUT => {
                 let body = boss_jobs::flow_resources::exiting(step, body);
-                return send_json(client, method, &url, &body, rule_name, None, Some(open)).await;
+                let on = On {
+                    while_open: Some(open),
+                    ..On::default()
+                };
+                return send_json(client, method, &url, &body, rule_name, on).await;
             }
             _ => write_json(client, method, &url, &body, rule_name).await?,
         }
@@ -1368,8 +1426,8 @@ fn served_priority(v: &Value) -> Option<String> {
 // Critical by the registry, set by a typed number — was read by none of
 // them. Each declared word now stands for the band it names or migrates
 // into, and a packet is watched when its NUMBER falls in one of them:
-// `urgent,emergency` and `critical` are one scope. The rows keep their
-// words until the writers car moves every word to a band name (D4).
+// `urgent,emergency` and `critical` are one scope. The rows say
+// `critical`; the old words are read until the words themselves go (D4).
 
 /// The band a rule's declared priority names: a band's own name, or a
 /// word of the old enum, read as the band it migrates into (D6). `None`
@@ -1436,12 +1494,16 @@ pub(crate) enum Recovery {
 /// is later.
 pub(crate) fn withdrawal(item: &Value, own: &BTreeSet<String>) -> Recovery {
     let meta = item.get("metadata");
+    // The record a machine's item is born with when its band was full is
+    // the filing's, not an act on it (design fe4a08fc D3).
+    let born_over = meta.is_some_and(boss_jobs::priority::only_filed_over);
     let written: Vec<&str> = meta
         .and_then(|m| m.as_object())
         .into_iter()
         .flat_map(|m| m.keys())
         .map(String::as_str)
         .filter(|k| !own.contains(*k))
+        .filter(|k| !(born_over && *k == boss_jobs::priority::PRIORITY_CHANGES_KEY))
         .collect();
     if !written.is_empty() {
         return Recovery::Note {
@@ -1876,7 +1938,7 @@ pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
             return None;
         }
         return Some(serde_json::json!({
-            "priority": "scheduled",
+            "priority": scheduled,
             "why": format!(
                 "{marker}: out of the pull while its window runs, so nobody hand-closes it; \
                  a relapse or work taking it restores {priority}."
@@ -1918,7 +1980,7 @@ pub(crate) fn hold_priority_move(alarm: &Value) -> Option<Value> {
         "priority": from,
         "why": format!("{HOLD_LOWERING}: restored to {from}: {because}."),
         "expected": {
-            "priority": "scheduled",
+            "priority": scheduled,
             "metadata": {PRIORITY_CHANGES_KEY: stored},
         },
     }))
@@ -1950,10 +2012,8 @@ pub(crate) fn with_note(alarm: &Value, note: &Value) -> Value {
     merged
 }
 
-/// Make `alarm`'s priority agree with its hold ([`hold_priority_move`]).
-/// A 409 — the row moved since it was read, or the packet finished — is
-/// an answer, not a failure: nothing was written, and the next pass
-/// judges the row as it then stands.
+/// Make `alarm`'s priority agree with its hold ([`hold_priority_move`]),
+/// through [`move_priority`].
 pub(crate) async fn hold_priority(
     client: &boss_core::machine_token::Client,
     jobs_base: &str,
@@ -1970,21 +2030,38 @@ pub(crate) async fn hold_priority(
     else {
         return Ok(());
     };
+    move_priority(client, jobs_base, id, &body, rule_name)
+        .await
+        .map(|_| ())
+}
+
+/// One guarded move through the priority door; `body` carries what it was
+/// judged on as `expected`. `false` is a 409 — the row moved since it was
+/// read, or the packet finished — which is an answer, not a failure:
+/// nothing was written, and the next pass judges the row as it then
+/// stands.
+pub(crate) async fn move_priority(
+    client: &boss_core::machine_token::Client,
+    jobs_base: &str,
+    id: &str,
+    body: &Value,
+    rule_name: &str,
+) -> Result<bool, HandlerError> {
     let url = format!("{}/api/jobs/{id}/priority", jobs_base.trim_end_matches('/'));
     let resp = client
         .request(reqwest::Method::PUT, &url)
         .header("content-type", "application/json")
         .header("x-boss-user", dispatcher_actor_header(rule_name))
         .header("x-sim-origin", sim_origin_value())
-        .json(&body)
+        .json(body)
         .send()
         .await
         .map_err(|e| HandlerError::Downstream(format!("PUT {url}: {e}")))?;
     let status = resp.status();
     if status == reqwest::StatusCode::CONFLICT {
         let text = resp.text().await.unwrap_or_default();
-        tracing::info!(rule = rule_name, packet = id, %text, "the recovery hold's priority move found the row moved; nothing written");
-        return Ok(());
+        tracing::info!(rule = rule_name, packet = id, %text, "a guarded priority move found the row moved; nothing written");
+        return Ok(false);
     }
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -1992,7 +2069,7 @@ pub(crate) async fn hold_priority(
             "PUT {url} returned {status}: {text}"
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -2490,6 +2567,61 @@ mod tests {
         }
     }
 
+    /// A finding filed into a full band is born with the excess on its
+    /// priority record (design fe4a08fc D3). Nobody has acted on it, so it
+    /// still closes itself; a person's reaffirmation after it is an act.
+    #[test]
+    fn a_finding_filed_over_a_full_band_still_withdraws_until_someone_acts() {
+        let mut item = untouched_finding(json!(800), json!("critical"));
+        let by = "automation:rule:file-backlog-items-on-x";
+        let entry = |by: &str| {
+            json!({"from": 800, "to": 800, "by": by, "why": "w",
+                                      "at": "2026-12-30T18:00:00Z"})
+        };
+        let mut born = entry(by);
+        born["over_bound"] = json!({"count": 11, "max_open": 10});
+        item["metadata"]["opened_by"] = json!(by);
+        item["metadata"]["priority_changes"] = json!([born]);
+        let mut own = judges_own();
+        own.insert("opened_by".into());
+        assert!(matches!(withdrawal(&item, &own), Recovery::Close { .. }));
+        for acted in [json!([born, entry("emp-david")]), json!([entry(by)])] {
+            item["metadata"]["priority_changes"] = acted;
+            assert!(matches!(withdrawal(&item, &own), Recovery::Note { .. }));
+        }
+    }
+
+    /// The band-name half of the comment above (design 67f17da0 D4;
+    /// review c74399ea A2, 2026-12-17): a producer moved onto band names
+    /// files `critical` or `high`, and the wire stores each band's
+    /// default. Read through a reader that took only a number or a word,
+    /// the baseline was unreadable, so every such finding was held open
+    /// with "missing or unreadable" though nobody had touched it.
+    #[test]
+    fn a_finding_filed_under_a_band_name_is_withdrawn_at_its_default() {
+        for (served, filed) in [
+            (json!(800), json!("critical")),
+            (json!(500), json!("high")),
+            (json!(200), json!("standard")),
+        ] {
+            assert_eq!(
+                withdrawal(
+                    &untouched_finding(served.clone(), filed.clone()),
+                    &judges_own()
+                ),
+                Recovery::Close {
+                    step_id: "s-triage".into()
+                },
+                "served {served}, filed {filed}"
+            );
+        }
+        let moved = withdrawal(&untouched_finding(json!(650), json!("high")), &judges_own());
+        assert!(
+            matches!(&moved, Recovery::Note { why_open } if why_open.contains("differs")),
+            "{moved:?}"
+        );
+    }
+
     /// Fail closed: a priority that moved keeps the finding open, and so
     /// does one that cannot be read on either side — an unreadable value
     /// is never taken for the one filed, nor for standard.
@@ -2840,7 +2972,7 @@ mod tests {
     #[test]
     fn a_held_alarm_is_lowered_to_scheduled_once_guarded_on_what_it_read() {
         let body = hold_priority_move(&held_urgent()).expect("lowered");
-        assert_eq!(body["priority"], "scheduled");
+        assert_eq!(body["priority"], 100);
         assert!(
             body["why"]
                 .as_str()
@@ -2889,7 +3021,7 @@ mod tests {
         let relapsed = with_note(&lowered(held_urgent()), &relapse_patch());
         let body = hold_priority_move(&relapsed).expect("restored on relapse");
         assert_eq!(body["priority"], 800);
-        assert_eq!(body["expected"]["priority"], "scheduled");
+        assert_eq!(body["expected"]["priority"], 100);
         assert_eq!(
             body["expected"]["metadata"]["priority_changes"],
             relapsed["metadata"]["priority_changes"]
@@ -2971,7 +3103,7 @@ mod tests {
         let mut between = held_urgent();
         between["priority"] = json!(150);
         let body = hold_priority_move(&between).expect("150 is above scheduled");
-        assert_eq!(body["priority"], "scheduled");
+        assert_eq!(body["priority"], 100);
         assert_eq!(body["expected"]["priority"], json!(150));
 
         let relapsed = with_note(&lowered(between), &relapse_patch());
@@ -3293,9 +3425,12 @@ mod lane_pin {
         // since `jobs.station_feed_alarm` (22d20e93), a gate feed and
         // terminal-packet observation stamped `Telemetry`. Thirty-five
         // since `jobs.claims_retention_watch` (604eae6d), a claims-history
-        // retention reading stamped `Telemetry`.
+        // retention reading stamped `Telemetry`. Thirty-six since
+        // `estate.alarm`'s memory alarm (a954fcb4), a node whose kernel
+        // logged memory errors, stamped `Telemetry` like the estate alarms
+        // beside it.
         assert_eq!(
-            filings, 35,
+            filings, 36,
             "the number of machine filing sites changed. That is fine — but check the new \
              one stamps a lane, then update this count, which exists so a filing that \
              DISAPPEARS from the scan (a renamed key, a reshaped body) cannot read as \

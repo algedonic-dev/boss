@@ -187,6 +187,8 @@
 #   OPS_TIMEOUT    (default 30) seconds before a verb is killed, unless
 #                  the verb's allowlist entry declares its own `timeout`
 #   OPS_OUTPUT_CAP (default 102400) bytes of output kept
+#   OPS_ANSWERS_DIR (default the unit's $STATE_DIRECTORY; neither: none is
+#                  kept) where an answer waits until it is delivered
 #   BOSS_MACHINE_TOKEN_DIR (default /etc/boss/machine-token) the mounted
 #     machine token; its `current` slot rides as x-boss-machine-token in
 #     a 0600 header file, never in argv, and only to an estate host —
@@ -272,6 +274,14 @@ retry_spent=0
 
 workdir=$(mktemp -d) || exit 1
 trap 'rm -rf "$workdir"' EXIT
+
+# ANSWERS NOT YET DELIVERED OUTLIVE THE PASS (backlog 2956a189): see
+# `keep_answer`. The unit's own StateDirectory=, so a run outside the unit
+# keeps nothing and says so rather than write a path of the host's. It is
+# taken out of the environment: a verb's script reads STATE_DIRECTORY as
+# its OWN unit's (infra/boss-step.sh).
+OPS_ANSWERS_DIR="${OPS_ANSWERS_DIR:-${STATE_DIRECTORY:-}}"
+unset STATE_DIRECTORY
 
 # THE ALLOWLIST IS ASSEMBLED ONCE PER RUN from the directory, by the one
 # script every sh/python reader shares, into a file the per-packet jq
@@ -835,6 +845,87 @@ complete_step() {
     finish_step "$2" "$3" "$4"
 }
 
+# AN ANSWER IS KEPT UNTIL IT IS DELIVERED (backlog 2956a189). On
+# 2026-12-27 shutdown-node powered w-3 off under a passkey and ended in
+# 74 s; the system of record went down with the node, every write of the
+# answer got 503 for two minutes, and the pass exited, which deleted
+# $workdir and the only copy of the answer in it. The next pass then
+# recorded "claimed, outcome unknown" about an outcome this host had
+# held. For a verb that needs no approval the same loss ran the verb
+# AGAIN. So the answer of a verb that RAN is written here before it is
+# sent, delivered by whichever later pass first reaches the system of
+# record, and removed once execute is completed. One file per request:
+# the step it answers, the claimant that earned it, the payload.
+
+# answer_file <job id> — the path, or nothing for an id that is not a
+# plain uuid: the id comes off the packet and is never a path part
+# otherwise.
+answer_file() {
+    [ -n "$OPS_ANSWERS_DIR" ] || return 1
+    case "$1" in
+        ''|*[!0-9a-f-]*) return 1 ;;
+    esac
+    printf '%s/%s.json' "$OPS_ANSWERS_DIR" "$1"
+}
+
+# keep_answer <job id> <step id> <claimant> <payload file> — written
+# beside its name and moved into place, so a pass that dies here leaves
+# no half answer. A host that cannot keep it says so and still sends it.
+keep_answer() {
+    ka_file=$(answer_file "$1") \
+        && install -d -m 0700 "$OPS_ANSWERS_DIR" \
+        && (umask 077; jq -c --arg s "$2" --arg c "$3" \
+            '{step_id: $s, claimant: $c, payload: .}' "$4" > "$ka_file.part") \
+        && mv -f "$ka_file.part" "$ka_file"
+}
+
+# drop_answer <job id> — delivered: the packet holds it now.
+drop_answer() {
+    da_file=$(answer_file "$1") || return 0
+    rm -f -- "$da_file"
+}
+
+# settle_kept <this pass's open requests> — A DELIVERY WHOSE REPLY WAS
+# LOST IS SETTLED FROM THE RECORD (review of car f94fde9c, F1). The
+# server completed execute, the request closed, and the pass died or never
+# heard: no later pass lists that request, so nothing else would clear its
+# file, and a command's output would stay on this host for good. So each
+# kept file whose request this pass does not walk is held against that
+# request. It goes only when the completed execute holds every key of the
+# kept answer, value for value. Anything else keeps it and says so: the
+# file is then the only copy of what the verb answered.
+settle_kept() {
+    [ -n "$OPS_ANSWERS_DIR" ] || return 0
+    for sk_file in "$OPS_ANSWERS_DIR"/*.json; do
+        [ -e "$sk_file" ] || continue
+        sk_id=$(basename "$sk_file" .json)
+        [ "$(answer_file "$sk_id")" = "$sk_file" ] || continue
+        [ "$(printf '%s' "$1" | jq --arg id "$sk_id" 'any(.[]; .id == $id)')" = false ] || continue
+        if ! curl -q -fsS -H "x-boss-user: $BOSS_USER" \
+                ${MT_HDR:+-H "$MT_HDR"} ${RC_HDR:+-H "$RC_HDR"} \
+                "$BASE/api/jobs/$sk_id" > "$workdir/kept-job" 2>"$workdir/kept-err"; then
+            echo "ops-runner: kept answer $sk_file not settled — its request could not be read: $(head -c 300 "$workdir/kept-err")" >&2
+            continue
+        fi
+        sk_said=$(jq -rs '
+            .[0] as $kept | .[1] as $job
+            | ([$job.steps[]? | select(.id == $kept.step_id)][0]) as $x
+            | if $x.status == "completed"
+                 and ($kept.payload | type) == "object" and ($kept.payload | length) > 0
+                 and all($kept.payload | to_entries[]; . as $e | $x.metadata[$e.key] == $e.value)
+              then "delivered"
+              elif $job.status == "open" then "open"
+              else "other" end' "$sk_file" "$workdir/kept-job" 2>/dev/null)
+        case "$sk_said" in
+            delivered)
+                drop_answer "$sk_id"
+                echo "ops-runner: $(printf '%s' "$sk_id" | cut -c1-8) already holds the answer this host kept — file removed" ;;
+            open) ;;
+            *) echo "ops-runner: kept answer $sk_file is not what its closed request recorded — kept; read that file" >&2 ;;
+        esac
+    done
+}
+
 # record_refused_completion <http status> <response body file> <verb ran:
 # true|false> — a completion the SERVER refused, written onto the
 # request ($job, $job_id, $short) through the job metadata door. It
@@ -1063,16 +1154,20 @@ plan_stderr_of() {
     [ "$pe_declared" = true ] || return 0
     pe_n=$(wc -c < "$workdir/plan-err")
     pe_sha=$(sha256sum "$workdir/plan-err" | cut -c1-64)
-    pe_back=$(jq -jn --rawfile e "$workdir/plan-err" '$e' | sha256sum | cut -c1-64)
-    if [ "$pe_n" -le "$OPS_OUTPUT_CAP" ] && [ "$pe_back" = "$pe_sha" ]; then
-        jq -n --rawfile e "$workdir/plan-err" '$e' > "$workdir/plan-stderr"
-    else
-        jq -n --arg n "$pe_n" --arg s "$pe_sha" --arg c "$OPS_OUTPUT_CAP" '
-            "the plan verb printed \($n) bytes on stderr (sha256 \($s)), not shown here: "
-            + (if ($n | tonumber) > ($c | tonumber)
-               then "more than OPS_OUTPUT_CAP=\($c)" else "they are not UTF-8" end)' \
-            > "$workdir/plan-stderr"
+    # The count and hash stream the bytes. jq's rawfile holds them all
+    # in memory, even for the round trip that checks UTF-8 (a3667efe).
+    if [ "$pe_n" -le "$OPS_OUTPUT_CAP" ]; then
+        pe_back=$(jq -jn --rawfile e "$workdir/plan-err" '$e' | sha256sum | cut -c1-64)
+        if [ "$pe_back" = "$pe_sha" ]; then
+            jq -n --rawfile e "$workdir/plan-err" '$e' > "$workdir/plan-stderr"
+            return
+        fi
     fi
+    jq -n --arg n "$pe_n" --arg s "$pe_sha" --arg c "$OPS_OUTPUT_CAP" '
+        "the plan verb printed \($n) bytes on stderr (sha256 \($s)), not shown here: "
+        + (if ($n | tonumber) > ($c | tonumber)
+           then "more than OPS_OUTPUT_CAP=\($c)" else "they are not UTF-8" end)' \
+        > "$workdir/plan-stderr"
 }
 
 # render_plan <job json> <plan verb> <args json> <approve step json>
@@ -1726,6 +1821,8 @@ else
     echo "ops-runner: queue host=$HOST_ID depth>=$depth oldest_wait_s>=$oldest_wait truncated: $truncated"
 fi
 
+settle_kept "$mine"
+
 if [ "$n" -eq 0 ]; then
     echo "ops-runner: no open ops-request for $HOST_ID"
     exit 0
@@ -1979,12 +2076,49 @@ while [ "$i" -lt "$n" ]; do
                       and ($na == "no"
                            or ($rp == "yes" and $m.claimed_as == (.assignee_id // null)))))
           then $m.disposition else "" end')
-    if [ -n "$own_disp" ]; then
+    # AN ANSWER THIS HOST KEPT AND NEVER DELIVERED IS SENT, NEVER EARNED
+    # TWICE (backlog 2956a189, `keep_answer`). It is for this step, and an
+    # ACTIVE approved execute takes it only under the very claim that
+    # earned it: the server rebinds nothing here, so this is the check
+    # that one pass's answer is never signed under another's claim. A
+    # READY one takes it whoever it names, because the verb ran and must
+    # not run again. A file this pass cannot read still says the verb ran,
+    # so nothing is run over it either.
+    kept=""
+    if kept_file=$(answer_file "$job_id") && [ -z "$own_disp" ] && [ -e "$kept_file" ]; then
+        if ! jq_doc_file "$kept_file" \
+            || ! jq -e --arg s "$step_id" '.step_id == $s and (.payload.disposition == "answered")' \
+                "$kept_file" >/dev/null 2>&1; then
+            echo "ops-runner: $short has a kept answer this pass cannot use ($kept_file) — $verb ran on this host and is NOT run again; read that file" >&2
+            failed=$((failed + 1))
+            continue
+        fi
+        kept_by=$(jq -r '.claimant // ""' "$kept_file")
+        if [ "$needs_approval" = no ] || [ "$step_status" = ready ] \
+            || { [ "$runner_pass" = yes ] && [ "$kept_by" = "$exec_holder" ]; }; then
+            kept=yes
+        fi
+    fi
+    if [ -n "$own_disp" ] || [ -n "$kept" ]; then
         putbodyf="$workdir/put-body"
-        finish_step "$putbodyf" "$BASE/api/jobs/$job_id/steps/$step_id" "$short"
+        if [ -n "$kept" ]; then
+            own_disp=answered
+            # `answer_kept` rides in the answer's own write (review of car
+            # f94fde9c, F2): the step's times then read as a verb that ran
+            # for as long as the outage lasted, and this says why.
+            jq -c '.payload + {answer_kept: "yes"}' "$kept_file" > "$workdir/kept-payload"
+            echo "ops-runner: $short — delivering the answer this host kept; $verb is not run again"
+            complete_step "$workdir/kept-payload" "$putbodyf" "$BASE/api/jobs/$job_id/steps/$step_id" "$short"
+        else
+            finish_step "$putbodyf" "$BASE/api/jobs/$job_id/steps/$step_id" "$short"
+        fi
         case "${cs_code:-000}" in
             2??)
-                if [ "$own_disp" = answered ]; then
+                drop_answer "$job_id"
+                if [ -n "$kept" ]; then
+                    echo "ops-runner: answered $verb on $short — with the answer this host kept"
+                    answered=$((answered + 1))
+                elif [ "$own_disp" = answered ]; then
                     echo "ops-runner: answered $verb on $short — this host's answer was already on the step and its status was not; sent the status alone, ran nothing"
                     answered=$((answered + 1))
                 else
@@ -2021,7 +2155,13 @@ while [ "$i" -lt "$n" ]; do
     # it knows, once, on the request, and leaves the step active so the
     # packet looks as troubled as it is. The claimant's id names the pass;
     # that host's journal says how far it got. Resolving it is a person's
-    # act. An execute held by ANYONE ELSE is not this record: no pass of
+    # act: this note readies the request's `settle` step, which closes the
+    # request as indeterminate on their passkey (backlog 2956a189). What
+    # that passkey signs, the approved command and the pass that claimed
+    # it, goes onto the step before this runner records the note. If the
+    # request was already marked before it acquired a settle step, fill
+    # that step once so a person can sign it.
+    # An execute held by ANYONE ELSE is not this record: no pass of
     # this runner AS CONFIGURED NOW claimed it, and it is refused by name
     # below (re-review, 2026-09-25) — saying the outcome is unknown, never
     # that nothing ran, because an unrecognised holder may be a pass
@@ -2029,6 +2169,22 @@ while [ "$i" -lt "$n" ]; do
     if [ "$needs_approval" = yes ] && [ "$step_status" = active ] && [ "$runner_pass" = yes ]; then
         claimed_by=$(printf '%s' "$step" | jq -r '.assignee_id // "an unnamed claimant"')
         noted=$(printf '%s' "$job" | jq -r 'if .metadata.execute_outcome_unknown != null then "yes" else "no" end')
+        settle_id=$(printf '%s' "$job" | jq -r '
+            (.steps // []) | map(select(.spec_slug == "settle")) | .[0]
+            | select((.metadata.claimed_by // "") == "") | .id // empty')
+        if [ -n "$settle_id" ]; then
+            printf '%s' "$job" | jq -c --arg by "$claimed_by" '
+                ((.steps // []) | map(select(.spec_slug == "approve")) | .[0].metadata // {})
+                | {verb, host, args, claimed_by: $by}' > "$workdir/settle"
+            step_write PATCH "$workdir/settle" "$workdir/settle-body" \
+                "$BASE/api/jobs/$job_id/steps/$settle_id/metadata"
+            case "${sw_code:-000}" in
+                2??) ;;
+                *) echo "ops-runner: could not record what $short's settle step asks about — merge HTTP ${sw_code:-none}: $(head -c 2000 "$workdir/settle-body" | tr '\n' ' ')$(cat "$workdir/put-err")" >&2
+                   failed=$((failed + 1))
+                   continue ;;
+            esac
+        fi
         if [ "$noted" = yes ]; then
             echo "ops-runner: $short held — claimed, outcome unknown (recorded on the request): $verb was claimed by $claimed_by and never answered" >&2
             held=$((held + 1))
@@ -2039,7 +2195,7 @@ while [ "$i" -lt "$n" ]; do
             {execute_outcome_unknown: {
                 state: "claimed, outcome unknown",
                 claimed_by: $by, runner_host: $h, seen_at: $at,
-                reason: "execute was claimed by \($by) under a single-use passkey approval to run \($v), and no answer from this claimant was recorded: whether \($v) ran is unknown. It will not be run again (design 17835005 q4), and the request is NOT closed refused, because that would say nothing ran. The journal on \($h) says how far that pass got; to run \($v) again, file a new request and approve its fresh plan"}}' \
+                reason: "execute was claimed by \($by) under a single-use passkey approval to run \($v), and no answer from this claimant was recorded: whether \($v) ran is unknown. It will not be run again (design 17835005 q4), and the request is NOT closed refused, because that would say nothing ran. The journal on \($h) says how far that pass got, and the settle step, where this request has one, closes it on a passkey; to run \($v) again, file a new request and approve its fresh plan"}}' \
             > "$workdir/unknown"
         if ! patch_err=$(curl -q -fsS -X PATCH -H "content-type: application/json" \
                 -H "x-boss-user: $BOSS_USER" \
@@ -2501,6 +2657,9 @@ ARGV
     # answer — the step completion below still lands — but it is
     # counted, and the unit goes red for it.
     if [ "$disp" = "answered" ]; then
+        # Kept BEFORE the first write that can fail.
+        keep_answer "$job_id" "$step_id" "$claimant" "$payloadf" \
+            || echo "ops-runner: could not keep $short's answer in ${OPS_ANSWERS_DIR:-no state directory} — if this pass cannot deliver it, it is lost" >&2
         exitf="$workdir/exit"
         # A lower bound rides under its own key, never as `queue_depth`
         # — a reader of that key takes it as the count (2cfb4562).
@@ -2571,6 +2730,7 @@ ARGV
     esac
 
     if [ "$disp" = "answered" ]; then
+        drop_answer "$job_id"
         echo "ops-runner: answered $verb on $short (exit $rc_str, ${size}B, ${dur_ms:--}ms)"
         answered=$((answered + 1))
     else

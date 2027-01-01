@@ -304,6 +304,60 @@ async fn a_repaired_cars_review_is_refused_to_its_repairer_and_offered_to_its_bu
     }
 }
 
+/// THE NAME GONE, THE RULE STAYS (efe5454e). A re-review whose CHANGES a
+/// repair answered now stands ready and nobody's: the claim door alone
+/// keeps its latest editor out. The step is as the return leaves it, its
+/// run edge still naming the first round's closed run. The repairer is
+/// refused in either spelling and by a claim made for it, and the step
+/// stays nobody's; the seat that asked for the changes and the car's
+/// first builder may each take it.
+#[tokio::test]
+async fn an_unnamed_re_review_is_refused_to_its_repairer_and_open_to_the_other_seats() {
+    let repair = run(OTHER_ID);
+    let seed = || async {
+        let (app, jobs, mut step) = seeded_with(
+            serde_json::json!({
+                boss_jobs::car::BUILT_BY: BUILDER_LOGIN,
+                "agent_run": repair.id.to_string(),
+            }),
+            Some(&repair),
+        )
+        .await;
+        let first_round = run(THIRD_ID);
+        jobs.create_job(&first_round).await.unwrap();
+        let held = "b".repeat(40);
+        step.metadata["hold"] = serde_json::json!("trust boundary");
+        step.metadata["hold_sha"] = serde_json::json!(held);
+        step.metadata["agent_run"] = serde_json::json!(first_round.id.to_string());
+        step.metadata["returned_to_station"] = serde_json::json!({
+            "reason": "repaired", "actor": THIRD_ID, "holder": THIRD_ID,
+            "reviewed_sha": "a".repeat(40), "hold_sha": held,
+        });
+        jobs.update_step(&step).await.unwrap();
+        (app, jobs, step)
+    };
+    for (signer, claimed_for) in [
+        (OTHER_LOGIN, None),
+        (OTHER_ID, None),
+        (THIRD_LOGIN, Some(OTHER_ID)),
+    ] {
+        let (app, jobs, step) = seed().await;
+        let (status, body) = claim(&app, &step, signer, claimed_for).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{signer}: {body}");
+        assert_eq!(body["latest_editor"], OTHER_ID, "{body}");
+        let stored = jobs.get_step(&step.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, StepStatus::Ready, "{signer}");
+        assert_eq!(stored.assignee_id, None, "{signer}");
+    }
+    for signer in [THIRD_LOGIN, BUILDER_LOGIN] {
+        let (app, jobs, step) = seed().await;
+        let (status, body) = claim(&app, &step, signer, None).await;
+        assert_eq!(status, StatusCode::OK, "{signer}: {body}");
+        let stored = jobs.get_step(&step.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, StepStatus::Active, "{signer}");
+    }
+}
+
 /// A car the auto-park filed records no `built_by`, only its run: the
 /// run's agent is its editor and is refused; another seat claims it.
 #[tokio::test]

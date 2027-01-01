@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# a-map-edge-is-served-not-drawn.sh — the IT map draws the routes the
-# server serves, and no page source names a station pair of its own.
+# a-map-edge-is-served-not-drawn.sh — the IT tree draws the edges declared
+# by served station rows, and no map source names a station pair of its own.
 #
 # WHY THIS EXISTS (design e765b3fc, car R3 on feedback 84cba7e2,
 # 2026-09-26). Every edge on both /it maps came from one hand-written
@@ -14,16 +14,16 @@
 # track. A pin between copies cannot catch an edge no packet takes.
 # Car R2 derived the routes from the protocols and serves them at
 # GET /api/yard/routes; car R3 deleted the two web copies and draws only
-# what that read serves. This lint keeps a hand-drawn edge from coming
-# back: the next person to want "just one more line" on the map adds a
-# protocol step, a hand-off declaration, or nothing.
+# what that read serves. The transit map later retired (23a4b4d7). Its
+# replacement, TreeFloor, reads GET /api/stations?under= and draws edges
+# from the returned station rows through treeEdges (9458ceef).
 #
-# THE RULE. Under apps/web/src/it/yard/, no code line may carry
+# THE RULE. Under apps/web/src/it/tree/, no code line may carry
 #   * a station-pair object literal, `from: 'gates', to: 'dock'` (either
 #     end may be `null` — an exit or an entry is an edge too — but not
 #     both, and either quote);
 #   * a station-pair key literal, `'dock→track'` or `'dock->track'`.
-# A pair built from data (`${from}→${to}`, `sectionKey(r.from, r.to)`)
+# A pair built from data (`${from}→${to}`, `{ from: n.name, to }`)
 # is not a literal and passes.
 #
 # WHAT IS EXEMPT, and each is a judgement a reader can check:
@@ -31,8 +31,8 @@
 #     the server's answer standing in, not a drawing
 #     (apps/web/tests/fixtures/yard.ts holds the shared ones);
 #   * comments — `//`, `/* */`, `<!-- -->`: prose may name a route.
-# No marker and no allowlist: a map that needs a pair the server does
-# not serve needs the server to serve it.
+# No marker and no allowlist. A line needs a declared edge on its
+# source station row.
 #
 # EXIT STATUS (house style, infra/lint/lib/git-answer.sh):
 #   0  the tree was read and no page source names a pair
@@ -45,7 +45,7 @@
 set -uo pipefail
 
 NAME="a-map-edge-is-served-not-drawn"
-SCOPE="apps/web/src/it/yard"
+SCOPE="apps/web/src/it/tree"
 LINT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=infra/lint/lib/scanned.sh
 . "$LINT_DIR/lib/scanned.sh" || exit 3
@@ -151,8 +151,8 @@ self_test() {
             return 1
         }
     done
-    exempt "apps/web/tests/fixtures/yard.ts" && exempt "apps/web/src/it/yard/transit.test.ts" \
-        && ! exempt "apps/web/src/it/yard/transit.ts" || {
+    exempt "apps/web/tests/fixtures/yard.ts" && exempt "apps/web/src/it/tree/tree-layout.test.ts" \
+        && ! exempt "apps/web/src/it/tree/tree-layout.ts" || {
         echo "$NAME: self-test FAILED — the exemption predicate answers wrongly" >&2
         return 1
     }
@@ -185,24 +185,14 @@ EOF
 if [ "$findings" -gt 0 ]; then
     cat >&2 <<'MSG'
 
-FAIL — the line(s) above write a map edge by hand. The IT map draws
-exactly the routes GET /api/yard/routes serves (design e765b3fc §2b),
-each derived from one of three sources, and a route appears on the map
-by appearing there:
-
-  * a protocol step — a Workflow row whose ready_when moves a packet
-    from one region to another (walked by boss_jobs::routes::walk);
-  * a declared hand-off — infra/platform/yard/handoffs.toml, one row
-    per rule, cadence or verb that turns one packet into another;
-  * an observed move — the moves record; one no protocol or hand-off
-    declares is drawn dashed red, which is the finding, not a fix.
-
-Build a pair from the data (`sectionKey(route.from, route.to)`), never
-from a literal. A test's fixture lives under apps/web/tests/fixtures/.
+FAIL — the line(s) above write a map edge by hand. The IT tree draws
+the edges returned on station rows by GET /api/stations?under=.
+Declare the edge on its source station row and derive the endpoints
+from the served data. Station-pair literals belong in test fixtures.
 MSG
     exit 1
 fi
 
 lint_scanned "$NAME" "$scanned" "map source file(s) read for a station-pair literal"
-echo "$NAME: ok — every edge on the map is one the server serves"
+echo "$NAME: ok — station tree source names no station-pair literal"
 exit 0

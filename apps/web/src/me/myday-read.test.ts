@@ -320,8 +320,24 @@ test('a malformed optional step slug is refused before rendering', async () => {
   expect(await fetchMyDay('me', 'brewer')).toMatchObject({ kind: 'error', status: 0 });
 });
 
+test('the declared executor separates analyst work from a human sign-off in shared work', async () => {
+  const review = row('mirror-review');
+  const approval = row('mirror-approval');
+  const rows: AssignmentRow[] = [
+    { ...review, step: { ...review.step, kind: 'checklist',
+      agent_takes: undefined, expected_executor: 'agent' } },
+    { ...approval, step: { ...approval.step, expected_executor: 'person' } },
+  ];
+  mock(url => page(url, url.searchParams.get('held') === 'own' ? [] : rows));
+  const result = await fetchMyDay('me', 'brewer');
+  expect(result.kind).toBe('ready');
+  if (result.kind !== 'ready') return;
+  expect(result.queues.upForGrabs.map(r => r.job_id)).toEqual(['mirror-approval']);
+  expect(result.queues.notMineToDo.map(r => r.job_id)).toEqual(['mirror-review']);
+});
+
 test.each([
-  ['completion', true], ['agent_takes', 'yes'], ['decision_shaped', 'yes'],
+  ['completion', true], ['agent_takes', 'yes'], ['decision_shaped', 'yes'], ['expected_executor', 42],
 ] as const)('a malformed optional step %s stays unread', async (key, value) => {
   const invalid = row('mine', 'me');
   mock(url => page(url, [{ ...invalid, step: { ...invalid.step, [key]: value } } as unknown as AssignmentRow]));

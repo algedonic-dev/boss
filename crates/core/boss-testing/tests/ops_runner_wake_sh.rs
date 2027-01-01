@@ -19,7 +19,7 @@
 //! Nothing here touches a host: `systemctl` and `curl` are stubs on every
 //! path, and every file lives in a scratch directory.
 
-use boss_testing::{repo_root, scratch_dir, write_exec, write_file};
+use boss_testing::{repo_root, scratch_dir, with_default_signals, write_exec, write_file};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -531,6 +531,65 @@ fn a_stream_that_is_never_idle_still_reaches_its_lifetime() {
         return;
     }
     let h = Host::new("never-idle");
+    let (code, text) = one_lifetime(&h);
+    assert_eq!(
+        code,
+        Some(0),
+        "the lifetime ended it, not the timeout: {text}"
+    );
+    assert!(text.contains("lifetime"), "{text}");
+    assert_eq!(starts(&h), 0, "{:?}", h.calls());
+}
+
+/// At its lifetime the waker asks systemd for one restart of its own unit
+/// (backlog fb5bd095). An exit left RestartSec= open, and a converge's
+/// start landing in it used up the start limit: the unit stayed failed.
+/// Never while the timer is off, and an ask that is refused is an exit.
+#[test]
+fn a_lifetime_ends_in_one_restart_of_its_own_unit_and_only_under_the_timer() {
+    if !tools() || !has("timeout") {
+        return;
+    }
+    let restart = format!("--no-block restart -- {WAKE}");
+    for (tag, timer, refused, asked) in [
+        ("renew", "active", false, 1),
+        ("renew-retired", "inactive", false, 0),
+        ("renew-refused", "active", true, 1),
+    ] {
+        let h = Host::new(tag);
+        h.unit(TIMER, timer);
+        // The real one ends the caller as the restart's first half.
+        let answer = if refused {
+            "exit 1"
+        } else {
+            "kill -TERM \"$PPID\"; exit 0"
+        };
+        write_exec(
+            &h.bin.join("systemctl"),
+            &SYSTEMCTL_STUB.replacen(
+                "case \"$cmd\" in",
+                &format!("case \"$cmd\" in\n--no-block) {answer} ;;"),
+                1,
+            ),
+        );
+        let (code, text) = one_lifetime(&h);
+        let acts = h.acts();
+        assert_eq!(acts.len(), asked, "{tag}: {acts:?}\n{text}");
+        assert!(acts.iter().all(|a| *a == restart), "{tag}: {acts:?}");
+        if tag == "renew" {
+            assert_ne!(code, Some(0), "stopped by the restart, no exit: {text}");
+        } else {
+            assert_eq!(
+                code,
+                Some(0),
+                "{tag}: Restart=always is the way back: {text}"
+            );
+        }
+    }
+}
+
+/// The waker over a stream that is never idle, with a lifetime of 1 s.
+fn one_lifetime(h: &Host) -> (Option<i32>, String) {
     // Frames for another host, back to back, never a keep-alive.
     let other = frame("ops-request", "boss-gcp", FILED, "other host").replace('\n', "\\n");
     write_exec(
@@ -540,7 +599,7 @@ fn a_stream_that_is_never_idle_still_reaches_its_lifetime() {
         ),
     );
     // Bounded from outside, so the defect is a red, not a hung suite.
-    let mut cmd = Command::new("timeout");
+    let mut cmd = with_default_signals("timeout");
     cmd.arg("30")
         .arg("bash")
         .arg(repo_root().join(WAKER))
@@ -558,13 +617,7 @@ fn a_stream_that_is_never_idle_still_reaches_its_lifetime() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the lifetime ended it, not the timeout: {text}"
-    );
-    assert!(text.contains("lifetime"), "{text}");
-    assert_eq!(starts(&h), 0, "{:?}", h.calls());
+    (out.status.code(), text)
 }
 
 /// The timer is read again after waiting out a running pass (N1): a
@@ -631,8 +684,8 @@ fn the_timer_is_the_net_and_the_waker_lives_and_dies_with_it() {
         "Restart=always".to_string(),
         "RestartPreventExitStatus=78".to_string(),
         "ExecStart=/opt/boss/infra/ops/ops-runner-wake.sh".to_string(),
-        // A backstop for any death that is not the script's own: hourly
-        // lifetime exits never come near it.
+        // A backstop for any death that is not the script's own: the
+        // hourly restart never comes near it.
         "StartLimitIntervalSec=10min".to_string(),
         "StartLimitBurst=5".to_string(),
     ] {

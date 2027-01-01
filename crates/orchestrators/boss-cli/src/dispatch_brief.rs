@@ -480,8 +480,14 @@ pub(crate) async fn pin_run_originals(
     Ok(originals)
 }
 
+/// How long one run's pins may take together. They are a few small
+/// requests, and the caller may hold the pull journal's lock.
+const PINS_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Retry the pins from a committed run, and name any failure without
-/// changing the result of the operation that found the run.
+/// changing the result of the operation that found the run. A content
+/// service that never answers ends at [`PINS_BOUND`] with a warning; the
+/// pin door keeps the first pin, so what was cut short is safe to retry.
 pub(crate) async fn reconcile_run_originals(
     http: &crate::machine_http::MachineClient,
     base: &str,
@@ -495,15 +501,22 @@ pub(crate) async fn reconcile_run_originals(
         None => crate::tenant_publish::service_on_door(base, "content"),
     };
     match content {
-        Ok(content) => pin_run_originals(http, &content, actor, run, metadata)
-            .await
-            .map(|pinned| {
-                format!(
+        Ok(content) => {
+            let pins = pin_run_originals(http, &content, actor, run, metadata);
+            match tokio::time::timeout(PINS_BOUND, pins).await {
+                Ok(Ok(pinned)) => format!(
                     "{} retained original(s) pinned as evidence of it",
                     pinned.len()
-                )
-            })
-            .unwrap_or_else(|e| format!("WARNING: {e:#}")),
+                ),
+                Ok(Err(e)) => format!("WARNING: {e:#}"),
+                Err(_) => format!(
+                    "WARNING: the content service did not finish pinning run {run}'s retained \
+                     originals within {} seconds, so which are pinned is NOT known; pin each \
+                     through POST /api/files/<file>/pin naming packet {run} and its key",
+                    PINS_BOUND.as_secs()
+                ),
+            }
+        }
         Err(e) => {
             format!("WARNING: its retained originals are NOT pinned: no content door ({e:#})")
         }
@@ -1515,6 +1528,47 @@ mod tests {
             .await
             .expect("nothing to pin");
         assert!(pinned.is_empty());
+    }
+
+    /// A CONTENT SERVICE THAT NEVER ANSWERS HOLDS NO PULL (backlog
+    /// b1b5c0aa, review a166660f F2). The pins are retried under the pull's
+    /// journal lock, so a service that takes the connection and says
+    /// nothing held every later pull of this actor too. The clock is
+    /// paused: the ten minutes pass as soon as nothing else can happen.
+    #[tokio::test(start_paused = true)]
+    async fn a_content_service_that_never_answers_ends_the_pins_with_a_warning() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let content = format!("http://{}", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap());
+            }
+        });
+        let http = crate::sor_client::machine_client().unwrap();
+        let metadata = json!({"brief": {
+            "kind": "attachment", "file_id": uuid::Uuid::new_v4(), "sha256": "0".repeat(64),
+            "size_bytes": 5, "encoding": "utf-8",
+        }});
+        let said = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            reconcile_run_originals(
+                &http,
+                "http://jobs",
+                Some(&content),
+                "agent-test",
+                RUN,
+                &metadata,
+            ),
+        )
+        .await
+        .expect("the pins end by their own bound");
+        silent.abort();
+        assert!(said.starts_with("WARNING: "), "{said}");
+        assert!(
+            said.contains("did not finish") && said.contains(RUN),
+            "{said}"
+        );
     }
 
     /// A refused pin cannot unsay the run: every original is tried, and

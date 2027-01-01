@@ -43,6 +43,13 @@ case "$1" in
     echo "ATTACHED tmux $* HOME=$HOME" >> "$STUB_LOG"
     exit 0
     ;;
+  list-sessions)
+    for name in ${STUB_SESSIONS:-}; do echo "$name"; done
+    ;;
+  show-environment)
+    [ "${3#=}" = "${STUB_SESSION_NAME:-}" ] || exit 1
+    echo "BOSS_ACTOR=$STUB_SESSION_ACTOR"
+    ;;
 esac
 exit 0
 "#;
@@ -147,6 +154,10 @@ impl Fixture {
         cmd.env_clear()
             .env("PATH", &self.path)
             .env("BOSS_DEV_ROOT", &self.root)
+            .env(
+                "BOSS_DEV_SEATS",
+                repo_root().join("crates/core/boss-testing/tests/fixtures/factory-seat-table.txt"),
+            )
             // Generous: typed input is in the pipe before the first read
             // and end of input answers at once, so no case waits on it
             // except the timeout's own, which sets it short — a short
@@ -326,6 +337,12 @@ fn identity(alias: &str, who: &str, registered: bool) -> String {
 fn factory_identity(registered: bool) -> String {
     identity("codex@algedonic.dev", "Codex (engineering)", registered)
         .replace("BOSS_ACTOR=codex@algedonic.dev", "BOSS_ACTOR=agent-codex")
+}
+
+fn claude_b_factory_identity() -> String {
+    let alias = "claude-b@algedonic.dev";
+    let identity = identity(alias, "Claude (engineering, account B)", true);
+    format!("{}agent-claude-b", identity.trim_end_matches(alias))
 }
 
 /// Options 2-4 each join or create their own session, running their own
@@ -1163,6 +1180,256 @@ fn option_six_runs_the_factory_loop_as_codex() {
     }
 }
 
+#[test]
+fn boot_waits_for_a_successful_published_seat_read() {
+    let f = Fixture::new("published-seats-wait", &["codex"]);
+    login_stub(&f, "codex", 0);
+    write_exec(
+        &f.root.join("stubs/boss"),
+        r#"#!/usr/bin/env bash
+[ "$*" = "factory seats" ] || exit 9
+echo "boss factory seats" >> "$STUB_LOG"
+if [ ! -e "$STUB_LOG.unpublished" ]; then
+  echo "unpublished" > "$STUB_LOG.unpublished"
+  echo "stale codex agent-codex infra/dev/factory-drain.md 60 codex -"
+  exit 3
+fi
+if [ ! -e "$STUB_LOG.unread" ]; then
+  echo "unread" > "$STUB_LOG.unread"
+  echo "stale codex agent-codex infra/dev/factory-drain.md 60 codex -"
+  exit 1
+fi
+echo '# Factory seat revision 2'
+echo "published codex agent-codex infra/dev/factory-drain.md 60 codex -"
+"#,
+    );
+    let (rc, out) = boot(
+        &f,
+        &[
+            ("BOSS_DEV_SEATS", ""),
+            ("BOSS_DEV_BOOT_IDENTITY_PAUSE", "0"),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("no published revision"), "{out}");
+    assert!(out.contains("read failed"), "{out}");
+    assert!(f.attached().contains(" -s published "), "{}", f.log());
+    assert!(
+        f.attached()
+            .contains("BOSS_FACTORY_LAUNCH=published|# Factory seat revision 2"),
+        "{}",
+        f.log()
+    );
+    assert_eq!(f.log().matches("boss factory seats").count(), 3);
+    assert!(!f.log().contains(" -s stale "), "{}", f.log());
+}
+
+#[test]
+fn boot_defers_one_published_read_waiter_and_preserves_the_drain_exclusion() {
+    for running in ["", "seat_boot"] {
+        let f = Fixture::new("published-boot-waiter", &[]);
+        write_exec(&f.root.join("stubs/boss"), "#!/usr/bin/env bash\nexit 3\n");
+        let (rc, out) = collect(
+            f.cmd(
+                running,
+                &[
+                    ("BOSS_DEV_SEATS", ""),
+                    ("BOSS_DEV_BOOT_IDENTITY_WAIT", "0"),
+                    ("BOSS_ACTOR", "fixture-boot-agent"),
+                ],
+            )
+            .args(["--boot", "--except", "conductor"])
+            .output()
+            .unwrap(),
+        );
+        // Not 0: the hook reads 0 as "started the seats", and none has.
+        assert_eq!(rc, 75, "{out}");
+        assert!(out.contains("no published revision"), "{out}");
+        assert!(out.contains("no seat started yet"), "{out}");
+        let log = f.log();
+        if running.is_empty() {
+            assert!(out.contains("/ssh/postStart.log"), "{out}");
+            assert!(log.contains("new-session -d -s seat_boot"), "{log}");
+            assert!(
+                log.contains("-e BOSS_ACTOR= -e BOSS_ACTOR_FILE=/dev/null"),
+                "{log}"
+            );
+            assert!(log.contains("env BOSS_ACTOR=fixture-boot-agent"), "{log}");
+            assert!(log.contains("BOSS_DEV_SEAT_BOOT=1"), "{log}");
+            assert!(log.contains("--boot --except conductor"), "{log}");
+        } else {
+            assert!(out.contains("seat_boot already waits"), "{out}");
+            assert!(!log.contains("new-session"), "{log}");
+        }
+        assert!(!log.contains("factory-loop.sh"), "{log}");
+    }
+}
+
+/// The deferred run outlives the hook's shell and tmux drops its output
+/// when it ends, so what became of each seat goes to the boot's own log
+/// (review of car 715b859f, F1): a refused seat and a started one.
+#[test]
+fn the_deferred_boot_leaves_each_seats_outcome_in_the_boot_log() {
+    for (login, said, sessions) in [(1, "not started", 0), (0, "seat special: ", 1)] {
+        let f = Fixture::new(&format!("published-deferred-log-{login}"), &["codex"]);
+        login_stub(&f, "codex", login);
+        write_exec(
+            &f.root.join("stubs/boss"),
+            r#"#!/usr/bin/env bash
+if [ ! -e "$STUB_LOG.unread" ]; then
+  echo unread > "$STUB_LOG.unread"
+  exit 1
+fi
+echo '# Factory seat revision 2'
+echo 'special codex agent-codex infra/dev/factory-drain.md 60 - -'
+"#,
+        );
+        let log = f.root.join("ssh/postStart.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "the boot's earlier line\n").unwrap();
+        let (rc, out) = collect(
+            f.cmd(
+                "",
+                &[
+                    ("BOSS_DEV_SEATS", ""),
+                    ("BOSS_DEV_SEAT_BOOT", "1"),
+                    ("BOSS_DEV_BOOT_IDENTITY_WAIT", "0"),
+                    ("BOSS_DEV_BOOT_IDENTITY_PAUSE", "0"),
+                ],
+            )
+            .arg("--boot")
+            .output()
+            .unwrap(),
+        );
+        assert_eq!(rc, 0, "{out}");
+        let kept = std::fs::read_to_string(&log).unwrap();
+        assert!(kept.starts_with("the boot's earlier line\n"), "{kept}");
+        assert!(kept.contains("seat special: "), "{kept}");
+        assert!(kept.contains(said), "{kept}");
+        // The wait itself stays in the session: it can last hours.
+        assert!(!kept.contains("read failed"), "{kept}");
+        assert!(out.contains("read failed"), "{out}");
+        assert_eq!(f.log().matches("ATTACHED ").count(), sessions, "{kept}");
+    }
+}
+
+/// A seat's loop signed as nobody can never read the published list, and
+/// would hold the seat's name, so option 6 refuses it on the menu and
+/// detached alike (review of car 715b859f, F2).
+#[test]
+fn option_six_never_starts_the_loop_unsigned() {
+    let f = Fixture::new("opt6-unsigned", &["codex"]);
+    let (_, menu) = f.run("", "6\n4\n", &[("STUB_API_DOWN", "1")]);
+    let (rc, detached) = collect(
+        f.cmd("dev", &[("STUB_API_DOWN", "1")])
+            .args(["--detached", "6"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 1, "{detached}");
+    for out in [menu, detached] {
+        assert!(
+            out.contains("`codex-factory` not started - identity unconfirmed"),
+            "{out}"
+        );
+    }
+    assert!(!f.log().contains("-s codex-factory "), "{}", f.log());
+}
+
+#[test]
+fn the_deferred_boot_still_applies_its_exclusion_to_the_published_table() {
+    let f = Fixture::new("published-deferred-exclusion", &["claude"]);
+    write_exec(
+        &f.root.join("stubs/boss"),
+        r#"#!/usr/bin/env bash
+echo 'claude-factory claude agent-claude infra/dev/drain.md 600 - -'
+"#,
+    );
+    let (rc, out) = collect(
+        f.cmd(
+            "",
+            &[
+                ("BOSS_DEV_SEATS", ""),
+                ("BOSS_DEV_SEAT_BOOT", "1"),
+                ("BOSS_DEV_BOOT_IDENTITY_WAIT", "0"),
+            ],
+        )
+        .args(["--boot", "--except", "conductor"])
+        .output()
+        .unwrap(),
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("the boot left the drain in tmux dev"), "{out}");
+    assert!(!f.log().contains("new-session"), "{}", f.log());
+}
+
+#[test]
+fn a_published_seat_with_no_twin_keeps_its_registered_git_address() {
+    let f = Fixture::new("published-author", &["codex"]);
+    write_exec(
+        &f.root.join("stubs/boss"),
+        r#"#!/usr/bin/env bash
+echo '# Factory seat revision 4'
+echo 'special codex agent-codex infra/dev/factory-drain.md 60 - -'
+"#,
+    );
+    let registry: serde_json::Value = serde_json::from_str(AGENTS_ALL).unwrap();
+    let address = registry["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "agent-codex")
+        .unwrap()["aliases"][0]
+        .as_str()
+        .unwrap();
+    let (rc, out) = boot(&f, &[("BOSS_DEV_SEATS", "")]);
+    assert_eq!(rc, 0, "{out}");
+    let started = f.attached();
+    assert!(started.contains("BOSS_ACTOR=agent-codex"), "{started}");
+    assert!(
+        started.contains(&format!("GIT_AUTHOR_EMAIL={address}")),
+        "{started}"
+    );
+    assert!(
+        started.contains(&format!("GIT_COMMITTER_EMAIL={address}")),
+        "{started}"
+    );
+}
+
+#[test]
+fn a_refused_supervised_start_does_not_leave_rows_for_the_manual_menu() {
+    let f = Fixture::new("published-menu-scope", &["codex", "gemini"]);
+    write_exec(
+        &f.root.join("stubs/boss"),
+        r#"#!/usr/bin/env bash
+[ "$*" = "factory seats" ] || exit 9
+echo "boss factory seats" >> "$STUB_LOG"
+echo '# Factory seat revision 3'
+echo 'codex-factory codex agent-codex infra/dev/factory-drain.md 60 codex -'
+echo 'gemini-factory codex agent-gemini infra/dev/factory-drain.md 60 - -'
+"#,
+    );
+    let (rc, out) = f.run(
+        "codex gemini-factory",
+        "6\n3\n",
+        &[
+            ("BOSS_DEV_SEATS", ""),
+            (
+                "seat_table",
+                "gemini-factory codex agent-gemini infra/dev/factory-drain.md 60 - -",
+            ),
+        ],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(
+        out.contains("quit it before starting `codex-factory`"),
+        "{out}"
+    );
+    assert!(f.attached().contains(" -s gemini "), "{out}\n{}", f.log());
+    assert_eq!(f.log().matches("boss factory seats").count(), 1);
+}
+
 /// The TUI and the loop sign as one agent, so neither is CREATED while
 /// the other runs — two CLIs on one identity would race for one queue.
 /// The refusal names the other session and goes back to the menu.
@@ -1219,6 +1486,49 @@ fn detached_six_starts_option_six_without_a_terminal() {
             f.home()
         )
     );
+}
+
+/// The menu and detached factory start respect the same off switch as boot.
+#[test]
+fn an_off_switch_refuses_both_option_six_starts() {
+    for detached in [false, true] {
+        let fixture = Fixture::new(&format!("option-six-off-{detached}"), &["codex"]);
+        let off = Path::new(&fixture.home()).join(".config/boss/seat-off");
+        create_dir(&off);
+        let switch = off.join("codex-factory");
+        std::fs::write(&switch, "").expect("write the legacy off switch");
+        let (rc, out) = if detached {
+            collect(
+                fixture
+                    .cmd("", &[])
+                    .args(["--detached", "6"])
+                    .stdin(Stdio::null())
+                    .output()
+                    .expect("run detached option six"),
+            )
+        } else {
+            fixture.run("", "6\n4\n", &[])
+        };
+
+        assert_eq!(rc, i32::from(detached), "{out}");
+        assert!(
+            out.contains(&format!("seat codex-factory: off - {}", switch.display())),
+            "{out}"
+        );
+        assert!(
+            !fixture.log().contains("-s codex-factory "),
+            "{}",
+            fixture.log()
+        );
+        if !detached {
+            assert!(
+                fixture
+                    .attached()
+                    .starts_with("tmux new-session -A -s shell ")
+            );
+        }
+        assert_eq!(std::fs::read(&switch).expect("read the switch"), b"");
+    }
 }
 
 /// `--detached 2` and `--detached 5` (backlog 2a2d11b2, David
@@ -1290,28 +1600,28 @@ fn detached_refuses_anything_but_a_fresh_session() {
             vec!["--detached", "3"],
             "",
             vec!["codex", "gemini"],
-            "takes only 2, 5 or 6",
+            "takes 2, 5, 6 or --only",
         ),
         (
             "dev",
             vec!["--detached", "1"],
             "",
             vec!["claude"],
-            "takes only 2, 5 or 6",
+            "takes 2, 5, 6 or --only",
         ),
         (
             "shell",
             vec!["--detached", "4"],
             "",
             vec![],
-            "takes only 2, 5 or 6",
+            "takes 2, 5, 6 or --only",
         ),
         (
             "none",
             vec!["--detached"],
             "",
             vec!["codex"],
-            "takes only 2, 5 or 6",
+            "takes 2, 5, 6 or --only",
         ),
         (
             "tui-running",
@@ -1387,16 +1697,18 @@ fn detached_refuses_anything_but_a_fresh_session() {
     }
 }
 
-/// The seats of infra/dev/seats.tsv, as `(seat, cli, twin)`, in order.
+/// The fixture seats as `(seat, cli, twin)`, in order.
 fn seats() -> Vec<(String, String, String)> {
-    std::fs::read_to_string(repo_root().join("infra/dev/seats.tsv"))
-        .expect("infra/dev/seats.tsv")
+    include_str!("fixtures/factory-seat-table.txt")
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
         .map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            // The seventh is the loop's `pull` (35f828cf), not read here.
-            assert_eq!(f.len(), 7, "a seat row has seven columns: {l}");
+            // Like dev-session.sh, read the identity and twin columns only.
+            assert!(
+                f.len() >= 6,
+                "a seat row declares its twin in column six: {l}"
+            );
             (f[0].to_string(), f[1].to_string(), f[5].to_string())
         })
         .collect()
@@ -1464,7 +1776,7 @@ fn seat_login_home(f: &Fixture, seat: &str, cli: &str, said: &str) -> Option<Str
 
 /// Every seat the tree ships and the login home it starts in, None being
 /// the CLI's own default (`$HOME/.codex`, `$HOME/.claude`). A home is an
-/// ACCOUNT, so a change to seats.tsv or to a harness's `home_default`
+/// ACCOUNT, so a change to the fixture or to a harness's `home_default`
 /// that moves one is written here too.
 const SEAT_HOMES: [(&str, Option<&str>); 3] = [
     ("codex-factory", None),
@@ -1604,16 +1916,18 @@ fn a_seat_whose_agents_login_home_is_unknown_does_not_start() {
     }
 }
 
-/// Option 6 with the registry dark starts unsigned, as it always has: its
-/// row names the agent by id, which needs no registry to find its home.
-/// A row naming it by alias cannot be resolved there, so it does not
-/// start; a loop already running is still joined, never created.
+/// Option 6 with the registry dark starts nothing, however its row names
+/// the agent: the loop would be signed as nobody (review of car 715b859f,
+/// F2; until then a row naming it by id started so). The identity is
+/// judged before the login home, whose own refusal is held by the test
+/// above. A loop already running is still joined, never created.
 #[test]
-fn option_six_needs_its_agents_home_and_still_joins_a_running_loop() {
-    for (actor, running, starts) in [
-        ("agent-codex", "", "-A -s codex-factory"),
-        ("codex@algedonic.dev", "", "-A -s shell"),
-        ("codex@algedonic.dev", "codex-factory", ""),
+fn option_six_with_the_registry_dark_starts_nothing_and_still_joins_a_running_loop() {
+    let unsigned = "`codex-factory` not started - identity unconfirmed";
+    for (actor, running) in [
+        ("agent-codex", ""),
+        ("codex@algedonic.dev", ""),
+        ("codex@algedonic.dev", "codex-factory"),
     ] {
         let f = Fixture::new("opt6-dark", &["codex"]);
         let rows = f.root.join("seats.tsv");
@@ -1629,20 +1943,17 @@ fn option_six_needs_its_agents_home_and_still_joins_a_running_loop() {
         let (rc, out) = f.run(running, "6\n4\n", &env);
         assert_eq!(rc, 0, "{out}");
         let log = f.log();
-        if starts.is_empty() {
+        assert_eq!(out.contains(unsigned), running.is_empty(), "{actor}: {out}");
+        if running.is_empty() {
+            let started = f.attached();
+            assert!(started.contains("-A -s shell"), "{actor}: {out}\n{log}");
+        } else {
             assert!(
                 log.contains("tmux attach-session -t =codex-factory"),
                 "{out}\n{log}"
             );
             assert!(!log.contains("new-session"), "{log}");
-        } else {
-            assert!(f.attached().contains(starts), "{actor}: {out}\n{log}");
         }
-        assert_eq!(
-            out.contains("no one login home for codex@algedonic.dev"),
-            starts.contains("shell"),
-            "{actor}: {out}"
-        );
     }
 }
 
@@ -1725,19 +2036,25 @@ fn coordinator_actor_is_confirmed_instead_of_inherited_from_the_server() {
 #[test]
 fn an_interactive_alias_cannot_start_beside_its_canonical_coordinator() {
     let f = Fixture::new("interactive-beside-coordinator", &["codex"]);
-    let rows = f.root.join("seats.tsv");
-    std::fs::write(
-        &rows,
-        "conductor codex agent-codex infra/dev/drain.md 600 - -\n",
-    )
-    .unwrap();
+    write_exec(
+        &f.root.join("stubs/boss"),
+        "#!/usr/bin/env bash\necho 'unexpected seat read' >> \"$STUB_LOG\"\nexit 1\n",
+    );
     let (_, out) = collect(
-        f.cmd("conductor", &[("BOSS_DEV_SEATS", rows.to_str().unwrap())])
-            .args(["--detached", "2"])
-            .output()
-            .unwrap(),
+        f.cmd(
+            "conductor",
+            &[
+                ("BOSS_DEV_SEATS", ""),
+                ("STUB_SESSION_NAME", "conductor"),
+                ("STUB_SESSION_ACTOR", "agent-codex"),
+            ],
+        )
+        .args(["--detached", "2"])
+        .output()
+        .unwrap(),
     );
     assert!(out.contains("same agent"), "{out}");
+    assert!(!f.log().contains("unexpected seat read"), "{}", f.log());
     assert!(!f.log().contains("ATTACHED "), "{}", f.log());
 }
 
@@ -1757,7 +2074,7 @@ fn a_seat_never_uses_its_twins_login_with_another_declared_actor() {
 }
 
 /// `--boot` (backlog b513514c, David's morning plan 2026-11-17 item 3):
-/// a pod roll brings back EVERY seat of infra/dev/seats.tsv, not only
+/// a pod roll brings back every published seat, including
 /// Codex's factory — on 2026-11-17 the conductor and Claude B stood idle
 /// 7.5 h with nothing supervising them (5627a4e1). Each seat is started
 /// detached through join(), as its interactive twin's identity, running
@@ -1815,12 +2132,9 @@ fn boot_starts_every_seat_of_the_list_supervised() {
             .to_string()
     };
     assert!(
-        session("claude-b-factory").contains(&identity(
-            "claude-b@algedonic.dev",
-            "Claude (engineering, account B)",
-            true
-        )) && session("claude-b-factory")
-            .contains(&format!("-e CLAUDE_CONFIG_DIR={}/.claude-b ", f.home())),
+        session("claude-b-factory").contains(&claude_b_factory_identity())
+            && session("claude-b-factory")
+                .contains(&format!("-e CLAUDE_CONFIG_DIR={}/.claude-b ", f.home())),
         "Claude B's seat signs as Claude B, in its own login home: {log}"
     );
     assert!(
@@ -1828,7 +2142,7 @@ fn boot_starts_every_seat_of_the_list_supervised() {
         "{log}"
     );
     assert!(
-        session("conductor").contains("-e BOSS_ACTOR=claude@algedonic.dev "),
+        session("conductor").contains("-e BOSS_ACTOR=agent-claude "),
         "the conductor signs as its verified row actor: {log}"
     );
     assert!(
@@ -2017,7 +2331,7 @@ fn the_boots_excepted_seat() -> String {
         std::fs::read_to_string(repo_root().join("infra/cluster/manifests/boss-dev.yaml"))
             .expect("infra/cluster/manifests/boss-dev.yaml");
     let (_, rest) = manifest
-        .split_once("|| boot+=(--except ")
+        .split_once("boot+=(--except ")
         .expect("dev-factory.sh excepts a seat when the drain is in dev");
     rest.split(')')
         .next()
@@ -2115,6 +2429,101 @@ fn boot(f: &Fixture, env: &[(&str, &str)]) -> (i32, String) {
         .output()
         .expect("run dev-session.sh");
     collect(out)
+}
+
+/// Both one-seat forms use the boot's own checks (design d7d6420a D3,
+/// backlog 318bd6d1). The CLI uses the form old launchers reject.
+#[test]
+fn a_boot_of_one_seat_starts_that_seat_alone_and_still_checks_it() {
+    let run = |f: &Fixture, env: &[(&str, &str)], args: &[&str]| {
+        login_stub(f, "codex", 0);
+        login_stub(f, "claude", 0);
+        let out = f
+            .cmd("dev", env)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run dev-session.sh");
+        collect(out)
+    };
+    let created = |f: &Fixture| {
+        f.log()
+            .lines()
+            .filter(|l| l.starts_with("ATTACHED ") && l.contains(" new-session "))
+            .count()
+    };
+    let only = ["--boot", "--only", "claude-b-factory"];
+
+    let f = Fixture::new("boot-only", &["codex", "claude"]);
+    let (rc, out) = run(&f, &[], &only);
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("seat claude-b-factory: started"), "{out}");
+    assert_eq!(out.matches("seat ").count(), 1, "one seat line: {out}");
+    assert_eq!(created(&f), 1, "{}", f.log());
+
+    let f = Fixture::new("detached-only", &["codex", "claude"]);
+    let (rc, out) = run(&f, &[], &["--detached", "--seat-start-check"]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(out.trim(), "boss-seat-start-v1");
+    assert_eq!(created(&f), 0, "{}", f.log());
+    let (rc, out) = run(&f, &[], &["--detached", "--only", "claude-b-factory"]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(out.matches("seat ").count(), 1, "{out}");
+    assert!(out.contains("seat claude-b-factory: started"), "{out}");
+    assert_eq!(created(&f), 1, "{}", f.log());
+
+    let f = Fixture::new("boot-only-off", &["codex", "claude"]);
+    let off = Path::new(&f.home()).join(".config/boss/seat-off");
+    boss_testing::create_dir(&off);
+    std::fs::write(off.join("claude-b-factory"), "").expect("the off switch");
+    let (_, out) = run(&f, &[], &only);
+    assert!(out.contains("seat claude-b-factory: off"), "{out}");
+    assert_eq!(created(&f), 0, "{}", f.log());
+
+    let f = Fixture::new("boot-only-unsigned", &["codex", "claude"]);
+    let dark = [("STUB_AGENTS", ""), ("BOSS_DEV_BOOT_IDENTITY_WAIT", "0")];
+    let (_, out) = run(&f, &dark, &only);
+    assert!(out.contains("not started - identity unconfirmed"), "{out}");
+    assert_eq!(created(&f), 0, "{}", f.log());
+
+    // An unread seat list ends it (backlog cfc3be96). A start by name
+    // leaves no waiter behind: one would start every seat later, long
+    // after the caller was told that nothing started.
+    for args in [&only[..], &["--detached", "--only", "claude-b-factory"]] {
+        let f = Fixture::new("boot-only-unread-list", &["codex", "claude"]);
+        write_exec(&f.root.join("stubs/boss"), "#!/usr/bin/env bash\nexit 3\n");
+        let dark = [("BOSS_DEV_SEATS", ""), ("BOSS_DEV_BOOT_IDENTITY_WAIT", "0")];
+        let (rc, out) = run(&f, &dark, args);
+        assert_eq!(rc, 1, "{args:?}: {out}");
+        assert!(
+            out.contains("published list unavailable"),
+            "{args:?}: {out}"
+        );
+        assert!(!f.log().contains("new-session"), "{args:?}: {}", f.log());
+    }
+
+    for (args, says) in [
+        (&["--boot", "--only", "nobody"][..], "no published seat"),
+        (&["--boot", "--only", ""], "names no seat"),
+        (&["--boot", "--only"], "nothing started"),
+        (
+            &["--boot", "--only", "conductor", "--except", "conductor"],
+            "nothing started",
+        ),
+        (&["--boot", "conductor"], "nothing started"),
+        (&["--detached", "--only"], "nothing started"),
+        (&["--detached", "--only", ""], "nothing started"),
+        (
+            &["--detached", "--only", "conductor", "--except", "conductor"],
+            "nothing started",
+        ),
+    ] {
+        let f = Fixture::new("boot-only-refused", &["codex", "claude"]);
+        let (rc, out) = run(&f, &[], args);
+        assert_eq!(rc, 64, "{args:?}: {out}");
+        assert!(out.contains(says), "{args:?}: {out}");
+        assert_eq!(created(&f), 0, "{args:?}: {}", f.log());
+    }
 }
 
 /// Every seat, including the coordinator, confirms its row's actor.
@@ -2228,11 +2637,7 @@ fn a_boot_retries_an_unreadable_registry_and_starts_the_seat_signed() {
         "{log}"
     );
     assert!(
-        session("claude-b-factory").contains(&identity(
-            "claude-b@algedonic.dev",
-            "Claude (engineering, account B)",
-            true
-        )),
+        session("claude-b-factory").contains(&claude_b_factory_identity()),
         "{log}"
     );
     for seat in ["codex-factory", "claude-b-factory"] {
@@ -2263,18 +2668,21 @@ fn a_boot_retries_an_unreadable_registry_and_starts_the_seat_signed() {
 #[test]
 fn a_boot_bounds_the_retry_and_never_retries_an_answer() {
     let f = Fixture::new("boot-bound", &["codex", "claude"]);
+    // The first pass over every signed seat spends the wait too, and on a
+    // busy node it took more than the one second this used to allow, so
+    // nothing was retried (backlog 84d28673).
     let started = std::time::Instant::now();
     let (rc, out) = boot(
         &f,
         &[
             ("STUB_API_DOWN", "1"),
-            ("BOSS_DEV_BOOT_IDENTITY_WAIT", "1"),
+            ("BOSS_DEV_BOOT_IDENTITY_WAIT", "5"),
             ("BOSS_DEV_BOOT_IDENTITY_PAUSE", "0.2"),
         ],
     );
     assert_eq!(rc, 0, "{out}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
+        started.elapsed() < std::time::Duration::from_secs(60),
         "bounded: {out}"
     );
     let log = f.log();

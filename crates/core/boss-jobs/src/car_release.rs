@@ -116,7 +116,9 @@ fn str_at<'a>(v: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn review_run_actors(run: &Value) -> Vec<&str> {
+/// The recorded actors who answer for this review, including its filer
+/// when it was opened by hand or the run names no agent.
+pub fn review_run_actors(run: &Value) -> Vec<&str> {
     let agent = str_at(run, "/metadata/agent");
     let filer = str_at(
         run,
@@ -479,6 +481,7 @@ pub fn recorded_release(car: &Value) -> Option<&Value> {
 
 /// PURE: every car declaring a separate Release must complete Review and
 /// have a standing release at `head` (design e35dc601 Q3, backlog 74515a2c).
+/// A car-level stop bars boarding even with a standing release (Q2).
 /// Cars without a separate Release step keep the legacy boarding judgment.
 ///
 /// NO REPLAY IS ACCEPTED IN ITS PLACE. Today's dock carries a release over
@@ -488,6 +491,9 @@ pub fn recorded_release(car: &Value) -> Option<&Value> {
 pub fn boards_on_its_release(car: &Value, head: &str) -> Result<(), String> {
     if car["kind"] != "ship-a-change" || separate_release_step(car).is_none() {
         return Ok(());
+    }
+    if let Some(stopped) = crate::car::car_stop(&car["metadata"]) {
+        return Err(stopped);
     }
     let step = release_phase(car).ok_or_else(|| {
         "its separate Release requires a completed Review before boarding (backlog 74515a2c)"
@@ -520,6 +526,40 @@ pub fn boards_on_its_release(car: &Value, head: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// PURE: does `car`'s own record still owe it a release, whatever its hold
+/// marker says (backlog 9d7a6b57)? A cleared marker is no release: a bare
+/// one or a metadata merge takes it off a car the dock will hold again. The
+/// two rules are the dock's own. A car whose protocol declares a Release
+/// step waits for that step's ([`boards_on_its_release`]). On any other, an
+/// open review that was held at a head, or ever released, waits for a
+/// release at the head the car's gate vouches for.
+///
+/// The gated head, not `hold_sha`: a release the dock's replay carried
+/// moves to the new head and leaves `hold_sha` at the old one. A car with
+/// neither record owes nothing here; whether its diff needs a hold is read
+/// by the gate and the dock, which hold the diff.
+pub(crate) fn owes_a_release(car: &Value) -> bool {
+    if car["kind"] != crate::regions::CAR_KIND {
+        return false;
+    }
+    let receipt = crate::car::select_receipt(car).unwrap_or_default();
+    let head = str_at(&receipt, "/head");
+    if separate_release_step(car).is_some() {
+        return boards_on_its_release(car, head).is_err();
+    }
+    let open = review_step(car)
+        .is_some_and(|review| !matches!(str_at(review, "/status"), "completed" | "skipped"));
+    let release = recorded_release(car);
+    let judged = hold_sha(car).is_some() || release.is_some();
+    let stands = release.is_some_and(|release| {
+        release["verdict"] == RELEASE
+            && !str_at(release, "/review").is_empty()
+            && full_head(head)
+            && str_at(release, "/sha") == head
+    });
+    open && judged && !stands
+}
+
 /// The car's open review step when its hold is still marked.
 pub fn held_review(car: &Value) -> Option<&Value> {
     let step = review_step(car)?;
@@ -533,6 +573,20 @@ pub fn hold_sha(car: &Value) -> Option<&str> {
     review_step(car)
         .map(|s| str_at(s, &format!("/metadata/{}", crate::car::HOLD_SHA)))
         .filter(|s| !s.is_empty())
+}
+
+/// The head a verdict on `car` is read at: the one its hold binds, else, for
+/// a hold bound to none (an operator's own hold), the one its current green
+/// vouches for ([`crate::car::select_receipt`]). Every door that asks
+/// whether a review is decided reads this one (backlogs 6b7ce015,
+/// d13c6642); the release door binds only [`hold_sha`].
+pub fn standing_head(car: &Value) -> Option<String> {
+    if let Some(held_at) = hold_sha(car) {
+        return Some(held_at.to_string());
+    }
+    let receipt = crate::car::select_receipt(car)?;
+    let head = receipt["head"].as_str().map(str::trim)?;
+    (!head.is_empty()).then(|| head.to_string())
 }
 
 /// Compare the recorded heads for a CHANGES verdict. An absent or abbreviated
@@ -582,6 +636,79 @@ pub fn reviewer_of_record(car: &Value) -> Option<&str> {
     crate::step_release::last_run(review_step(car)?.get("metadata")?)
 }
 
+/// PURE: was `run` opened by a dispatch onto `car_id`'s review step?
+pub fn opened_on_review(run: &Value, car_id: &str) -> bool {
+    !car_id.is_empty()
+        && str_at(run, "/metadata/packet") == car_id
+        && str_at(run, "/metadata/step") == crate::car::REVIEW_SLUG
+}
+
+/// PURE: the review run a car is judged on when its step names one with no
+/// verdict: the newest by `opened_at` of the runs opened on `car_id`'s
+/// review step that CARRY a verdict (backlog 6ba6bb80). Measured
+/// 2026-10-21: seven held cars had a newer review run that closed
+/// `refused` with no verdict, and reading only the newest run let that
+/// refusal mask the standing `changes` at the same head. The repair door
+/// and the yard's owed state both read this one (backlog 44e257f0).
+///
+/// A run with no review key is skipped however new it is; `None` when no
+/// run carries one. A run whose key is PRESENT counts whatever its shape,
+/// so a malformed record is the one judged, and refused, rather than
+/// skipped for an older verdict (review 3335b3aa B1: skipping it failed
+/// open where main refused). Ordered by the run's `opened_at`, not the
+/// record's own `at`: the step is claimed by one run at a time, so
+/// overlapping runs are rare (review 3335b3aa N1).
+pub fn newest_verdict_run<'a>(car_id: &str, runs: &'a [Value]) -> Option<&'a Value> {
+    let at = |r: &Value| {
+        r.get("opened_at")
+            .and_then(Value::as_str)
+            .and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok())
+    };
+    runs.iter()
+        .filter(|r| {
+            opened_on_review(r, car_id) && r.pointer(&format!("/metadata/{REVIEW_KEY}")).is_some()
+        })
+        .max_by_key(|r| at(r))
+}
+
+/// PURE: has `run` ended with no verdict recorded? Such a run answers
+/// nothing, so an earlier verdict still stands behind it. A run still
+/// open is a review at work, and is waited for.
+pub fn ended_without_verdict(run: &Value) -> bool {
+    matches!(str_at(run, "/status"), "closed" | "cancelled")
+        && run.pointer(&format!("/metadata/{REVIEW_KEY}")).is_none()
+}
+
+/// PURE: the run whose verdict stands on `car_id`'s review, given its
+/// reviewer of record and the car's review `history`: that run, unless it
+/// ended without a verdict, and then the newest run that carries one, or
+/// that run again when none does. The yard and the claim door's kept slot
+/// both read it (backlog c39bfeae, review 7e559d27).
+pub(crate) fn standing_run<'a>(
+    car_id: &str,
+    of_record: &'a Value,
+    history: &'a [Value],
+) -> &'a Value {
+    if !ended_without_verdict(of_record) {
+        return of_record;
+    }
+    newest_verdict_run(car_id, history).unwrap_or(of_record)
+}
+
+/// PURE: the sentence a held car's refusal adds when the run its review
+/// step stands on ended without a verdict and `standing` is the run whose
+/// verdict it hid.
+pub fn hidden_verdict_note(ended: &Value, standing: &Value) -> String {
+    let verdict = |key: &str| str_at(standing, &format!("/metadata/{REVIEW_KEY}/{key}"));
+    format!(
+        "Run {} ended without a verdict. The latest recorded verdict is run {}'s {:?} at {}.",
+        short(str_at(ended, "/id")),
+        short(str_at(standing, "/id")),
+        verdict("verdict"),
+        short(verdict("reviewed_sha")),
+    )
+}
+
 /// PURE: does `verdict`, recorded by `run`, still stand on `car`'s review
 /// step, so that no fresh review is owed there? One definition for every
 /// reader that counts a held car as reviewed: the dispatch door, the
@@ -616,13 +743,43 @@ pub fn review_reserved(review_md: &Value) -> bool {
     crate::car::has_operator_stop(review_md) || review_md.get(crate::car::RELEASER).is_some()
 }
 
+/// PURE: did `run` already give the release `car` records, with a hold
+/// standing over it now? That release is SPENT: the hold came after it,
+/// and the release door never grants the same review twice at one head
+/// ([`released_already`]), so the review decides nothing any more
+/// (backlog 8493ca22, bundle member e72a2609).
+///
+/// ONLY WHILE A HOLD STANDS. A release leaves `hold_sha` on the step and
+/// clears `hold` (read on car 5309c91e, 2026-12-25). Counted as spent, a
+/// car on its way to a train would be offered another review.
+///
+/// The id compares without case, as that door's does.
+pub fn release_spent(car: &Value, run: &str) -> bool {
+    held_review(car).is_some()
+        && recorded_release(car).is_some_and(|release| {
+            let gave = str_at(release, "/review");
+            !gave.is_empty() && gave.eq_ignore_ascii_case(run)
+        })
+}
+
+/// The release door spends the same review at either head named by the
+/// release record. A head outside that record needs its own judgment.
+pub fn release_record_spent_at(release: &Value, head: &str, review: &str) -> bool {
+    let recorded_review = str_at(release, "/review");
+    let read = str_at(release, "/reviewed_sha");
+    // The door accepts UUIDs written with upper-case hex.
+    !recorded_review.is_empty()
+        && recorded_review.eq_ignore_ascii_case(review)
+        && (str_at(release, "/sha") == head || (!read.is_empty() && read == head))
+}
+
 /// PURE: has `run`, the car's reviewer of record as read, decided `car`
 /// at `head` — a RELEASE or CHANGES verdict ([`VERDICTS`]) on this car,
-/// read at exactly that head, that still stands ([`verdict_stands`])? A
-/// decided review is owed its release or its repair, never another
-/// reviewer. One reading for the held-review age watch and the review
-/// nominator (backlog bf4fb1bd); a verdict at an earlier head decides
-/// nothing here.
+/// read at exactly that head, that still stands ([`verdict_stands`]) and
+/// is not a RELEASE already spent ([`release_spent`])? A decided review is
+/// owed its release or its repair, never another reviewer. One reading for
+/// the held-review age watch, the review nominator and the detach door
+/// (backlog bf4fb1bd); a verdict at an earlier head decides nothing here.
 pub fn decided_at(car: &Value, run: &Value, head: &str) -> bool {
     let Some(review) = run.get("metadata").and_then(|m| m.get(REVIEW_KEY)) else {
         return false;
@@ -632,6 +789,7 @@ pub fn decided_at(car: &Value, run: &Value, head: &str) -> bool {
     str_at(run, "/kind") == "agent-run"
         && VERDICTS.contains(&verdict)
         && verdict_stands(car, str_at(run, "/id"), verdict)
+        && !(verdict == RELEASE && release_spent(car, str_at(run, "/id")))
         && !car_id.is_empty()
         && str_at(review, "/car") == car_id
         && !head.is_empty()
@@ -671,7 +829,8 @@ pub fn holdable(car: &Value) -> Result<&Value, String> {
 /// too (review 2e203f89 F3).
 fn release_step_brake(md: &Value) -> &'static str {
     if records_a_release(md) {
-        ", and its release step records a release and takes no hold after it"
+        ", and its release step records a release and takes no hold after it: \
+         `boss hold <car> --car-stop --reason <why>` stops the car itself"
     } else if crate::stranded::marked(md, "hold").is_some() {
         ", and its release step keeps its own hold until its release"
     } else if crate::car::has_operator_stop(md) {
@@ -693,6 +852,13 @@ fn release_step_brake(md: &Value) -> &'static str {
 pub fn vouches(run: &Value, car: &Value, head: &str) -> Result<(), String> {
     executor_review_eligibility(car)?;
     vouches_inner(run, car, head, &BuilderActor::recorded(car))
+}
+
+fn verdict_refusal(run_id: &str, verdict: &str) -> String {
+    format!(
+        "run {}'s verdict is {verdict:?}, not {RELEASE:?}",
+        short(run_id)
+    )
 }
 
 fn vouches_inner(
@@ -766,11 +932,7 @@ fn vouches_inner(
     }
     let verdict = str_at(review, "/verdict");
     if verdict != RELEASE {
-        return Err(format!(
-            "run {}'s verdict is {:?}, not {RELEASE:?}",
-            short(run_id),
-            verdict
-        ));
+        return Err(verdict_refusal(run_id, verdict));
     }
     let sha = str_at(review, "/reviewed_sha");
     if head.is_empty() || sha != head {
@@ -835,6 +997,39 @@ pub fn review_history_member(metadata: &Value, car: &str) -> bool {
     } else {
         packet == car && str_at(metadata, "/step") == crate::car::REVIEW_SLUG
     }
+}
+
+pub(crate) fn review_history_building(
+    steps: &[boss_core::job::Step],
+) -> Option<&boss_core::job::Step> {
+    steps
+        .iter()
+        .filter(|step| step.spec_slug.as_deref() == Some(BUILDING_SLUG))
+        .min_by_key(|step| (step.sort_order, *step.id.inner().as_uuid()))
+}
+
+pub(crate) fn review_history_row(
+    job: &boss_core::job::Job,
+    steps: &[boss_core::job::Step],
+) -> Value {
+    let metadata = [
+        "packet",
+        "step",
+        "agent",
+        crate::opened_by::OPENED_BY_KEY,
+        REVIEW_KEY,
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        job.metadata
+            .get(key)
+            .map(|value| (key.into(), value.clone()))
+    })
+    .collect::<serde_json::Map<_, _>>();
+    let building = review_history_building(steps)
+        .map(|step| json!({"id": step.id, "spec_slug": BUILDING_SLUG}));
+    json!({"id": job.id, "kind": job.kind, "metadata": metadata,
+        "steps": building.into_iter().collect::<Vec<_>>()})
 }
 
 pub fn review_history_path(car: &str) -> String {
@@ -952,10 +1147,17 @@ pub async fn judge_prior_findings(
         .review_runs(car_id)
         .await
         .context("reading the car's review history")?;
-    let candidate_at = recorded_at.or_else(|| crate::review_findings::judgment_at(candidate).ok());
+    let candidate_at = prior_candidate_at(candidate, recorded_at);
     read_blockers(reader, car_id, &rows, Some(run_id), builder, candidate_at)
         .await?
         .judge(candidate, candidate_at)
+}
+
+fn prior_candidate_at(
+    candidate: &Value,
+    recorded_at: Option<crate::review_findings::When>,
+) -> Option<crate::review_findings::When> {
+    recorded_at.or_else(|| crate::review_findings::judgment_at(candidate).ok())
 }
 
 /// The findings a review of `car` recorded at `at` would answer, from the
@@ -983,19 +1185,38 @@ async fn read_blockers(
     builder: &BuilderActor,
     candidate_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<crate::review_findings::Blockers> {
+    ensure_review_history(car_id, rows, Some(rows.len() as u64))?;
+    let mut history = Vec::with_capacity(rows.len());
+    for run in rows {
+        let id = str_at(run, "/id").parse()?;
+        if Some(id) != candidate {
+            let verdict = read_historical_verdict(reader, run, id)
+                .await
+                .with_context(|| {
+                    format!("reading original verdict evidence for review run {id}")
+                })?;
+            history.push((id, run, verdict));
+        }
+    }
+    Ok(blockers_from_history(
+        car_id,
+        history,
+        builder,
+        candidate_at,
+    ))
+}
+
+fn blockers_from_history<'a>(
+    car_id: &str,
+    history: impl IntoIterator<Item = (uuid::Uuid, &'a Value, HistoricalVerdict<'a>)>,
+    builder: &BuilderActor,
+    candidate_at: Option<crate::review_findings::When>,
+) -> crate::review_findings::Blockers {
     use crate::review_findings::{self, Blockers, PROTOCOL, PROTOCOL_KEY};
 
-    ensure_review_history(car_id, rows, Some(rows.len() as u64))?;
     let mut blockers = Blockers::default();
     let mut ordered = Vec::new();
-    for run in rows {
-        let id: uuid::Uuid = str_at(run, "/id").parse()?;
-        if Some(id) == candidate {
-            continue;
-        }
-        let historical = read_historical_verdict(reader, run, id)
-            .await
-            .with_context(|| format!("reading original verdict evidence for review run {id}"))?;
+    for (id, run, historical) in history {
         let (review, recorded_at) = match historical {
             HistoricalVerdict::Missing => continue,
             HistoricalVerdict::Recorded(review, at) => (std::borrow::Cow::Borrowed(review), at),
@@ -1070,7 +1291,7 @@ async fn read_blockers(
             blockers.unreadable(id, start, &why);
         }
     }
-    Ok(blockers)
+    blockers
 }
 
 #[derive(Debug)]
@@ -1118,36 +1339,56 @@ async fn read_historical_verdict<'a>(
     run: &'a Value,
     id: uuid::Uuid,
 ) -> Result<HistoricalVerdict<'a>> {
+    let building = historical_building(run)?;
+    let original = match building {
+        Some(building) => {
+            reader
+                .executor_original(id, building, ORIGINAL_VERDICT_KEY)
+                .await?
+        }
+        None => None,
+    };
+    Ok(historical_verdict(run, building, original))
+}
+
+fn historical_building(run: &Value) -> Result<Option<uuid::Uuid>> {
+    steps(run)
+        .into_iter()
+        .find(|step| step["spec_slug"] == BUILDING_SLUG)
+        .map(|step| {
+            str_at(step, "/id")
+                .parse()
+                .context("the historical Building id is invalid")
+        })
+        .transpose()
+}
+
+fn historical_verdict(
+    run: &Value,
+    building: Option<uuid::Uuid>,
+    original: Option<crate::first_record::FirstRecord>,
+) -> HistoricalVerdict<'_> {
     let metadata = &run["metadata"];
     let review = metadata.get(REVIEW_KEY);
     let claims_binding = review
         .and_then(|review| review.get("executor_binding"))
         .is_some();
-    let building = steps(run)
-        .into_iter()
-        .find(|step| step["spec_slug"] == BUILDING_SLUG);
-    let Some(building) = building else {
-        return Ok(missing_historical_verdict(
+    if building.is_none() {
+        return missing_historical_verdict(
             review,
             claims_binding.then_some("the review binding has no Building identity"),
-        ));
-    };
-    let building: uuid::Uuid = str_at(building, "/id")
-        .parse()
-        .context("the historical Building id is invalid")?;
-    let original = reader
-        .executor_original(id, building, ORIGINAL_VERDICT_KEY)
-        .await?;
+        );
+    }
     let Some(original) = original else {
         // No immutable verdict: whatever the projection or the run's
         // filer-written dispatch edge claims, there is nothing to
         // mismatch, so the record stands as one answerable blocker
         // (review ae3bd1e8 F1). A failed read of the original above still
         // fails the whole judgment: that is the store, not the record.
-        return Ok(missing_historical_verdict(
+        return missing_historical_verdict(
             review,
             claims_binding.then_some("the review binding has no immutable verdict"),
-        ));
+        );
     };
     // AN ORIGINAL IS JUDGED, NEVER A REFUSAL OF THE WHOLE JUDGMENT (review
     // bb8b447d F1). Its receipt, order and projection used to be required
@@ -1162,14 +1403,9 @@ async fn read_historical_verdict<'a>(
     // projection can neither wedge the car nor drop the findings recorded
     // first. Who wrote it is judged as for every run (`builder.independent`).
     if !original.value.is_object() {
-        return Ok(HistoricalVerdict::Unreadable(
-            "the immutable verdict is not a record",
-        ));
+        return HistoricalVerdict::Unreadable("the immutable verdict is not a record");
     }
-    Ok(HistoricalVerdict::Original(
-        original.value,
-        original.recorded_at,
-    ))
+    HistoricalVerdict::Original(original.value, original.recorded_at)
 }
 
 pub fn immutable_record_resource(
@@ -1730,6 +1966,13 @@ pub(crate) fn judge_ordinary_write(
     };
     let held = marked(md, "hold").is_some();
     let stopped = crate::car::has_operator_stop(md);
+    let refuse = |what: &str| Err(only_the_release_door(car, step, what));
+    // Stored arrays and objects keep a car held. A patch cannot lay a
+    // structured hold, and a stored one cannot support a new stop (82bcff26).
+    let malformed_hold = |value: &Value| matches!(value, Value::Array(_) | Value::Object(_));
+    if patch.get("hold").is_some_and(malformed_hold) {
+        return refuse("hold cannot be an array or object");
+    }
     let clears_hold = patch
         .get("hold")
         .is_some_and(|value| marked_value(value).is_none());
@@ -1740,7 +1983,6 @@ pub(crate) fn judge_ordinary_write(
         || patch
             .get(OPERATOR_STOP)
             .is_some_and(|value| !value.is_null());
-    let refuse = |what: &str| Err(only_the_release_door(car, step, what));
     if separate {
         if patch.contains_key(crate::car::RELEASE) {
             return refuse("a release is recorded only by the judged release door");
@@ -1752,7 +1994,8 @@ pub(crate) fn judge_ordinary_write(
             return refuse("it already records a release, so it takes no new hold or stop");
         }
         let after = |key: &str| patch.get(key).or_else(|| md.get(key));
-        let whole = after("hold").is_some_and(|hold| marked_value(hold).is_some())
+        let whole = after("hold")
+            .is_some_and(|hold| !malformed_hold(hold) && marked_value(hold).is_some())
             && after(HOLD_SHA)
                 .and_then(Value::as_str)
                 .is_some_and(full_head);
@@ -1844,6 +2087,9 @@ fn carries_release(old: &Value, new: &Value) -> bool {
 pub(crate) struct RecordedGreen {
     pub at: Option<chrono::DateTime<chrono::Utc>>,
     pub head: Option<String>,
+    /// Why the gate-run cannot stand for the change, naming it: its record
+    /// does not say whether it gated the change (review ef4e3a03 F1).
+    pub unclear: Option<String>,
 }
 
 impl RecordedGreen {
@@ -1856,7 +2102,29 @@ impl RecordedGreen {
             head: crate::car::parse_receipt(&step.metadata["receipt"])
                 .map(|receipt| str_at(&receipt, "/head").to_string())
                 .filter(|head| full_head(head)),
+            unclear: None,
         })
+    }
+
+    /// The greens `steps` record for the gate-runs `runs`. A measurement's
+    /// is a reading and no word on the car (review a364d8bb F1).
+    pub fn of_runs(runs: &[boss_core::job::Job], steps: &[boss_core::job::Step]) -> Vec<Self> {
+        let unclear: std::collections::BTreeMap<String, Option<String>> = runs
+            .iter()
+            .filter(|run| !crate::stranded::is_measurement(&run.metadata))
+            .map(|run| {
+                let why = crate::stranded::delivery(&run.metadata).err();
+                let id = run.id.to_string();
+                (id.clone(), why.map(|why| format!("gate-run {id}: {why}")))
+            })
+            .collect();
+        steps
+            .iter()
+            .filter_map(|step| {
+                let unclear = unclear.get(&step.job_id.to_string())?.clone();
+                Self::of(step).map(|green| Self { unclear, ..green })
+            })
+            .collect()
     }
 }
 
@@ -1891,11 +2159,14 @@ pub(crate) fn moves_to_newest_green(
         );
     }
     let newest = greens.iter().filter_map(|g| g.at).max();
-    let heads: std::collections::BTreeSet<&str> = greens
-        .iter()
-        .filter(|g| g.at == newest)
-        .filter_map(|g| g.head.as_deref())
-        .collect();
+    let of_newest = || greens.iter().filter(|g| g.at == newest);
+    if let Some(why) = of_newest().find_map(|g| g.unclear.as_deref()) {
+        return refuse(&format!(
+            "the newest green of its branch cannot move it: {why}"
+        ));
+    }
+    let heads: std::collections::BTreeSet<&str> =
+        of_newest().filter_map(|g| g.head.as_deref()).collect();
     if heads.len() == 1 && heads.contains(head) {
         return Ok(());
     }
@@ -2119,6 +2390,21 @@ pub async fn may_unfold_as(
     actor_authority(reader, car, review_step(car), by, false)
         .await
         .map(|_| ())
+}
+
+/// May `by` retire `car`, asked before the first write? A retirement ends
+/// a car's fold and hold with the car, so a standing fold is no refusal
+/// here as it is to [`may_release_as`]; everything else a hold's lift is
+/// judged on is (backlog 36845335).
+pub async fn may_retire_as(
+    reader: &impl ExecutorRecordReader,
+    car: &Value,
+    by: &str,
+) -> Result<(), String> {
+    if crate::car_retire::withdrawal_recorded(car) {
+        return Err("a recorded withdrawal owns this car's next step".into());
+    }
+    may_unfold_as(reader, car, by).await
 }
 
 async fn actor_authority(
@@ -2586,6 +2872,8 @@ pub struct ReviewTransferWrites {
 pub struct ReviewTransfer<'a> {
     car: &'a Value,
     run: &'a Value,
+    builder: BuilderActor,
+    recorded_at: Option<crate::review_findings::When>,
     writes: ReviewTransferWrites,
 }
 
@@ -2696,9 +2984,14 @@ async fn prepare_transfer<'a>(
     // Review keeps its historical head and run as the Release judge's
     // source. Release owns the current binding and live brakes.
     release_metadata.insert(crate::car::HOLD_SHA.into(), json!(head));
+    let recorded_at = eligibility
+        .original_verdict()
+        .map(|record| record.recorded_at);
     Ok(ReviewTransfer {
         car,
         run,
+        builder: eligibility.builder,
+        recorded_at,
         writes: ReviewTransferWrites {
             review_metadata: Value::Object(review_metadata),
             release_metadata: Value::Object(release_metadata),
@@ -3035,14 +3328,10 @@ fn released_already(car: &Value, step: &Value, head: &str, review: &str) -> Resu
     let Some(release) = md.get(crate::car::RELEASE).filter(|r| r.is_object()) else {
         return Ok(());
     };
-    let at = str_at(release, "/sha");
-    let read = str_at(release, "/reviewed_sha");
-    let at_head = at == head || (!read.is_empty() && read == head);
-    // The id compares without case: `looks_like_uuid` admits upper-case
-    // hex, and the same run typed in upper case is the same review.
-    if !at_head || !str_at(release, "/review").eq_ignore_ascii_case(review) {
+    if !release_record_spent_at(release, head, review) {
         return Ok(());
     }
+    let at = str_at(release, "/sha");
     let id = str_at(car, "/id");
     let branch = str_at(car, "/metadata/branch");
     let target = if branch.is_empty() { short(id) } else { branch };
@@ -3078,9 +3367,9 @@ fn released_already(car: &Value, step: &Value, head: &str, review: &str) -> Resu
 /// What a held car's release rests on, for the yard's row: the review,
 /// its verdict, the head it read against the head the hold was placed
 /// at, the reviewer's SAFE line, the models, and the door's own answer.
-/// `releasable` and `refusal` come from [`judge`] itself, asked as a
-/// person with no run, so the row can never promise what the door
-/// refuses.
+/// `releasable` comes from [`judge`] itself, asked as a person with no
+/// run. The row explains the judge's refusal with the work the car is
+/// owed when an older CHANGES verdict is the reason.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     /// The reviewer's agent-run the release would name: the run the
@@ -3105,12 +3394,15 @@ pub struct Decision {
     pub reviewer_model: Value,
     /// The door would grant a release asked now.
     pub releasable: bool,
-    /// Why it would not, in the door's own words.
+    /// Why it would not, including advice when an older CHANGES verdict
+    /// calls for a new review.
     pub refusal: Option<String>,
 }
 
-/// [`Decision`] for `car`. `run` is the reviewer's packet, read by the
-/// caller, or `Err` with why it could not be read.
+/// [`Decision`] for `car`. `run` is the packet of the car's reviewer of
+/// record ([`reviewer_of_record`]), read by the caller, or `Err` with why it
+/// could not be read. A run only its step release still names releases
+/// nothing here: it says which verdict was detached (backlog d13c6642).
 pub async fn decision(
     reader: &impl ExecutorRecordReader,
     car: &Value,
@@ -3136,12 +3428,16 @@ pub async fn decision_for(
         .zip(run.as_ref().ok())
         .is_some_and(|(head, run)| decided_at(car, run, head));
     let (verdict, reviewed_sha, safe, model, outcome) = match (&review, run) {
-        (None, _) => (
+        (None, run) => (
             None,
             None,
             None,
             Value::Null,
-            Err("no reviewer has been dispatched to its review step yet".to_string()),
+            Err(
+                crate::detached_verdict::said(car, run.ok()).unwrap_or_else(|| {
+                    "no reviewer has been dispatched to its review step yet".to_string()
+                }),
+            ),
         ),
         (Some(_), Err(why)) => (None, None, None, Value::Null, Err(why)),
         (Some(id), Ok(run)) => {
@@ -3153,10 +3449,31 @@ pub async fn decision_for(
                 hold: JudgedHold::of(car),
                 ..ReleaseAsk::default()
             };
-            let outcome = judge(reader, car, run, &ask, by, at).await.map(|_| ());
+            let reviewed_sha = str_at(run, &format!("/metadata/{REVIEW_KEY}/reviewed_sha"));
+            let outcome = judge(reader, car, run, &ask, by, at)
+                .await
+                .map(|_| ())
+                .map_err(|why| {
+                    // The verdict stays on the row as history. Change only
+                    // the verdict refusal, so stronger reasons still read
+                    // as the door gives them (backlog 8493ca22).
+                    if let Some(held) = head.as_deref()
+                        && why == verdict_refusal(id, "changes")
+                        && crate::yard::held_car_owed(car, Some(run))
+                            == Some(crate::yard::HeldCarOwed::ReReview)
+                    {
+                        return format!(
+                            "Run {} recorded CHANGES at {}. The held head {} requires a new review.",
+                            short(id),
+                            short(reviewed_sha),
+                            short(held)
+                        );
+                    }
+                    why
+                });
             (
                 opt(str_at(run, &format!("/metadata/{REVIEW_KEY}/verdict"))),
-                opt(str_at(run, &format!("/metadata/{REVIEW_KEY}/reviewed_sha"))),
+                opt(reviewed_sha),
                 safe_line(run),
                 reviewer_model(run, &launch_record(reader, run).await),
                 outcome,
@@ -3188,6 +3505,64 @@ pub async fn decision_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Newer than the branch's green, a measurement's does not keep the
+    /// hold from that head, and alone it moves the hold nowhere.
+    #[test]
+    fn a_measurements_green_is_no_green_of_the_branch() {
+        use boss_core::job::{Job, Priority, Step, StepStatus, Subject};
+        let (car, held) = (serde_json::json!({}), serde_json::json!({}));
+        let head = |c: &str| c.repeat(40);
+        let green = |head: &str, at: &str, measured: bool| {
+            let mut run = Job::new(
+                "gate-run",
+                Subject::new("custom", "s"),
+                "gate",
+                "agent-test",
+                Priority::Standard,
+                chrono::NaiveDate::from_ymd_opt(2026, 10, 18).unwrap(),
+            );
+            let mut source = serde_json::json!({"branch": "fix/a"});
+            if measured {
+                source[crate::stranded::MEASUREMENT_ONLY] =
+                    crate::stranded::measurement_declaration("Time it").unwrap();
+            }
+            run.metadata = crate::stranded::tests::resident_green(source);
+            let mut step = Step::new(run.id, "task", "Record the gate verdict", 0);
+            step.spec_slug = Some("record-verdict".into());
+            step.status = StepStatus::Completed;
+            step.completed_at = Some(at.parse().unwrap());
+            step.metadata = serde_json::json!({"verdict": "green",
+                "receipt": serde_json::json!({"head": head, "verdict": "green"}).to_string()});
+            (run, step)
+        };
+        let moves = |rows: &[(Job, Step)], to: &str| {
+            let (runs, steps): (Vec<_>, Vec<_>) = rows.iter().cloned().unzip();
+            moves_to_newest_green(&car, &held, to, &RecordedGreen::of_runs(&runs, &steps))
+        };
+        let change = green(&head("2"), "2026-10-18T10:00:00Z", false);
+        for (measured, moved) in [(true, true), (false, false)] {
+            let later = green(&head("1"), "2026-10-18T11:30:00Z", measured);
+            let both = [change.clone(), later.clone()];
+            assert_eq!(moves(&both, &head("2")).is_ok(), moved, "{measured}");
+            assert_eq!(moves(&[later], &head("1")).is_ok(), !moved, "{measured}");
+        }
+
+        // Its outer annotation moved off the frozen word (review ef4e3a03
+        // F1), the newest green does not say what it tested: the hold
+        // moves to no head and names it. Behind a newer green of the
+        // change it decides nothing.
+        let mut unclear = green(&head("1"), "2026-10-18T11:30:00Z", true);
+        unclear.0.metadata[crate::stranded::MEASUREMENT_ONLY] =
+            serde_json::json!({"version": 1, "reason": "Another reason"});
+        for to in ["1", "2"] {
+            let why = moves(&[change.clone(), unclear.clone()], &head(to))
+                .expect_err("an unclear green moves no hold");
+            assert!(why.contains(&unclear.0.id.to_string()), "{why}");
+        }
+        let regated = green(&head("3"), "2026-10-18T12:30:00Z", false);
+        assert!(moves(&[unclear, regated], &head("3")).is_ok());
+    }
 
     const CAR: &str = "c0ffee00-0000-4000-8000-000000000000";
     const BUILDER: &str = "b0b0b0b0-0000-4000-8000-000000000000";
@@ -3252,6 +3627,44 @@ mod tests {
             assert_eq!(verdict_stands(car, REVIEWER, RELEASE), release, "{case}");
             assert_eq!(verdict_stands(car, REVIEWER, "changes"), changes, "{case}");
             assert!(!verdict_stands(car, "", RELEASE), "{case}: no run");
+        }
+    }
+
+    /// A release already given decides nothing while a LATER hold stands
+    /// (backlog 8493ca22). A released car keeps its `hold_sha` and has no
+    /// hold: its review stays decided, so nobody is asked to review it
+    /// again on its way to a train.
+    #[test]
+    fn a_release_already_given_decides_nothing_under_a_later_hold() {
+        let run = |verdict: &str| {
+            json!({"id": REVIEWER, "kind": "agent-run",
+                   "metadata": {"review": {"car": CAR, "reviewed_sha": H1, "verdict": verdict}}})
+        };
+        let given = |review: &str| {
+            let mut car = held_car();
+            car["steps"][0]["metadata"][crate::car::RELEASE] =
+                json!({"sha": H1, "review": review, "by": "rule", "at": "t"});
+            car
+        };
+        let released = |mut car: Value| {
+            car["steps"][0]["metadata"]["hold"] = Value::Null;
+            car
+        };
+        let upper = REVIEWER.to_uppercase();
+        for (case, car, verdict, decided) in [
+            ("never released", held_car(), RELEASE, true),
+            (
+                "released, on its way",
+                released(given(REVIEWER)),
+                RELEASE,
+                true,
+            ),
+            ("held again after it", given(REVIEWER), RELEASE, false),
+            ("the same run in upper case", given(&upper), RELEASE, false),
+            ("another review's release", given(BUILDER), RELEASE, true),
+            ("changes", given(REVIEWER), "changes", true),
+        ] {
+            assert_eq!(decided_at(&car, &run(verdict), H1), decided, "{case}");
         }
     }
 
@@ -3353,6 +3766,31 @@ mod tests {
         }
         car["steps"].as_array_mut().unwrap().remove(0);
         assert!(boards_on_its_release(&car, H1).is_err());
+    }
+
+    #[test]
+    fn a_car_level_stop_blocks_boarding_after_release() {
+        let mut car = separate_release_car();
+        car["steps"][1]["metadata"]["hold"] = Value::Null;
+        let release = json!({"sha": H1, "verdict": RELEASE, "review": REVIEWER});
+        car["steps"][1]["metadata"]["release"] = release.clone();
+        assert_eq!(boards_on_its_release(&car, H1), Ok(()));
+
+        for marker in [json!(true), Value::Null] {
+            car["metadata"][crate::car::OPERATOR_STOP] = marker;
+            let refusal = boards_on_its_release(&car, H1)
+                .expect_err("a car-level stop bars a released car at its own head");
+            assert!(
+                refusal.contains("car is stopped by an operator"),
+                "{refusal}"
+            );
+            assert_eq!(recorded_release(&car), Some(&release));
+        }
+        car["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::car::OPERATOR_STOP);
+        assert_eq!(boards_on_its_release(&car, H1), Ok(()));
     }
 
     #[test]
@@ -3547,6 +3985,13 @@ mod tests {
             assert_eq!(
                 why.contains("its own hold"),
                 says.contains("its own hold"),
+                "{why}"
+            );
+            // The one brake that works after a release is named, and only
+            // there (review f2a36c58 F4).
+            assert_eq!(
+                why.contains("boss hold <car> --car-stop --reason <why>"),
+                says == "records a release",
                 "{why}"
             );
         }

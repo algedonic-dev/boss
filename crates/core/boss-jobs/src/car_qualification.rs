@@ -48,6 +48,39 @@ pub fn event_bound(car: &Value) -> Option<&str> {
     }
 }
 
+/// The commands a proof event may not depend on, each with what it reads.
+/// A qualification run judges in a dev worker, which holds the converged
+/// tree and neither of these places.
+const OUTSIDE_A_WORKER: [(&str, &str); 4] = [
+    ("kubectl", "the cluster"),
+    ("talosctl", "the cluster"),
+    ("boss-api", "the system of record"),
+    ("boss-sor-read", "the system of record"),
+];
+
+/// PURE: the first command in `event` that no qualification can run, and
+/// what it reads. Such an event is refused where it can be read and
+/// unreadable where it is allowed: car ef74fcf6 told its reader to run
+/// `kubectl` from the dev pod, and the hand door refuses everyone there
+/// (backlog 5e88f096, 97170a36).
+pub fn reads_outside_a_worker(event: &str) -> Option<(&'static str, &'static str)> {
+    OUTSIDE_A_WORKER
+        .into_iter()
+        .find(|(command, _)| crate::probe::has_word(event, command))
+}
+
+/// Where a landed car's proof can be read, by what the claim is about:
+/// said by every refusal that turns a proof away from the wrong place.
+pub const PROOF_ROADS: &str = "\
+Where a proof can be read:\n  \
+- WHAT THE CODE DOES: --park-proof-event, naming the event. Once the car lands, an agent that \
+did not build it judges the event in a worker at the converged commit \
+(boss dispatch <car> --qualify). That worker reads neither the cluster nor the system of record.\n  \
+- A FACT ON THE RECORD: --park-probe, reading it with boss-sor-read. While the fact is still to \
+come the probe prints `not yet: ...` and exits 75, and the forge asks again.\n  \
+- SOMETHING ONLY THE CLUSTER SHOWS: a published read puts it on the record \
+(boss ops forge pod-logs ...), and the probe reads that request's recorded answer.";
+
 /// PURE: why `car`, which a packet names, is no longer in the set a
 /// qualification may be opened on; `None` while it is. Only what does not
 /// pass by itself: a `proven` the probe shed holds for a moment is the
@@ -130,6 +163,37 @@ mod tests {
             "metadata": { "merged": "true", "proof_event": "a browser over the served bytes" },
             "steps": [{ "spec_slug": "proven", "status": "ready" }],
         })
+    }
+
+    /// Car ef74fcf6's own event, cut to its first reads; a gate-log
+    /// presence claim (97170a36); and events a worker can judge, which
+    /// name the same places without asking anyone to read them there.
+    #[test]
+    fn an_event_that_needs_the_cluster_or_the_record_is_named() {
+        for (event, found) in [
+            (
+                "Only the cluster can show it, so run this from the dev pod:\n\
+                 want=$(kubectl get deploy -n boss factory-observer -o json | jq -r .x)",
+                ("kubectl", "the cluster"),
+            ),
+            (
+                "the gate stated this caller: boss-api GET '/api/events/gate-window?hours=24'",
+                ("boss-api", "the system of record"),
+            ),
+            (
+                "job=$(boss-sor-read \"/api/jobs/$id\")",
+                ("boss-sor-read", "the system of record"),
+            ),
+        ] {
+            assert_eq!(reads_outside_a_worker(event), Some(found), "{event}");
+        }
+        for event in [
+            "event-bound — the next yard-button cancel",
+            "The next cluster converge that restarts production Postgres",
+            "a browser over the served bytes",
+        ] {
+            assert_eq!(reads_outside_a_worker(event), None, "{event}");
+        }
     }
 
     #[test]

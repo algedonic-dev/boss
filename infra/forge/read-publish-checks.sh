@@ -74,7 +74,8 @@
 #   3c. reads each failing Actions check's JOB LOG with the read-only
 #      token the credential broker mints (backlog b7a74610; THE CHECKS
 #      TOKEN below), and records as `failing_logs` every test the log
-#      says FAILED, with its binary and cargo's rerun selector, and the
+#      says FAILED, with its binary, cargo's rerun selector and what the
+#      test itself said (its panic on, bounded), and the
 #      gate's receipt off the `cat .gate-receipt.json` step — so a
 #      GitHub-only red names its failing test without a person. No
 #      token, a refused read, or a log with no receipt is stated on the
@@ -597,7 +598,9 @@ done < <(jq -r --arg n "$SCAN_CHECK" --arg p "$SCAN_JOBS" "$FAILING_CHECKS | .id
 #         order, with the binary cargo was `Running` and the selector of
 #         the `error: test failed, to rerun pass` line infra/cargo-test-
 #         wide.sh prints after a failed binary — `cargo test <rerun>
-#         <test>` reproduces it;
+#         <test>` reproduces it — and `said`, that test's own words
+#         from its panic on, bounded (backlog 317074a4: five tests of PR
+#         273 were named here and why they failed was not);
 #       - `receipt`: the gate's receipt as the `cat .gate-receipt.json`
 #         step printed it, parsed, and `receipt_failed_checks`, the checks
 #         it names `fail`.
@@ -708,11 +711,12 @@ jq -n -c --slurpfile checks "$checks" --slurpfile ann "$ann" --slurpfile gann "$
     | ([$runs[] | select(.name == $scan)] | .[0]) as $s
     # A check that ran and did not pass. `neutral` and `skipped` are
     # GitHub saying the check had nothing to object to. The tests its job
-    # log names failed (3c) ride its entry, so the judge reads them here.
+    # log names failed (3c) ride its entry, so the judge reads them here;
+    # what each said stays on failing_logs, once.
     | [$runs[] | select(.status == "completed"
                         and ((.conclusion // "none") | IN("success", "neutral", "skipped") | not))
                | {name, conclusion: (.conclusion // "none")} + gate_reading($g[(.id | tostring)])
-               + (($l[(.id | tostring)].failed_tests // []) as $ft
+               + (([($l[(.id | tostring)].failed_tests // [])[] | del(.said, .said_cut, .said_unread)]) as $ft
                   | if $ft != [] then {failed_tests: $ft} else {} end)] as $failing
     | ([$runs[] | select(.status != "completed") | .name]) as $running
     # Exactly the checks 3b handled (its loop chose them: failing, and
@@ -807,9 +811,9 @@ write_reading() {
         *) fail "writing $what onto ${job_id:0:8} (PATCH /api/jobs/$job_id/metadata) answered ${code:-nothing} — $(head -c 300 "$workdir/answer" | tr '\n' ' ')" ;;
     esac
     why="not recorded: the jobs API refused the reading with them (413: $(head -c 300 "$workdir/answer" | tr '\n' ' ')), so it was written without them"
-    # A receipt is the other sizable thing the reading carries (3c): it
-    # goes the same way, and the failed tests — the point of the read,
-    # and small — stay.
+    # A receipt is the other sizable thing the reading carries (3c), and
+    # the failed tests' own words the next: they go the same way, and the
+    # tests' names — the point of the read, and small — stay.
     jq -c --arg why "$why" --arg slug "$MIRROR_SLUG" '
         .failing_annotations |= map(if has("annotations")
             then del(.annotations)
@@ -818,7 +822,12 @@ write_reading() {
         | .failing_logs |= map(if has("receipt")
             then del(.receipt)
                  + {receipt_unrecorded: "\($why) — GET /repos/\($slug)/actions/jobs/\(.id)/logs holds it"}
-            else . end)' "$workdir/reading" > "$workdir/reading.new" && mv "$workdir/reading.new" "$workdir/reading"
+            else . end
+            | .id as $id
+            | if has("failed_tests") then .failed_tests |= map(if has("said")
+                then del(.said, .said_cut)
+                     + {said_unread: "\($why) — GET /repos/\($slug)/actions/jobs/\($id)/logs holds them"}
+                else . end) else . end)' "$workdir/reading" > "$workdir/reading.new" && mv "$workdir/reading.new" "$workdir/reading"
     say "the jobs API refused $what with failing_annotations (413); re-sending it without them, each check saying why"
     : > "$workdir/answer"
     code=$(curl -q -sS -o "$workdir/answer" -w '%{http_code}' -X PATCH \

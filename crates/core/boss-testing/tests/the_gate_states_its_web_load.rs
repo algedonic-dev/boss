@@ -92,6 +92,53 @@ fn the_runner_declares_the_load_the_web_tree_reads_before_it_runs_the_gate() {
     );
 }
 
+/// The builder pre-flight's web step, lifted out of gate.sh and run with
+/// a `bun` that says what load it was handed (backlog d58b1b29).
+fn preflight_load(tag: &str, stated: Option<&str>) -> String {
+    let src = read("infra/gate.sh");
+    let open = "\npreflight_web_unit() {\n";
+    let at = src.find(open).expect("gate.sh has preflight_web_unit") + 1;
+    let end = at + src[at..].find("\n}\n").expect("its closing brace") + 3;
+    let env = web_const("GATE_LOAD_ENV");
+    let tree = boss_testing::scratch_dir(&format!("preflight-web-load-{tag}"));
+    std::fs::create_dir_all(tree.join("apps/web")).expect("apps/web");
+    // The function reads the gate's install line off its own file; the
+    // line stands after `exit`, where nothing runs it.
+    let script = tree.join("run.sh");
+    boss_testing::write_file(
+        &script,
+        &format!(
+            "bun() {{ echo \"$* load=${{{env}-unset}}\"; }}\n{}\npreflight_web_unit\nexit $?\n\
+             check \"web install\" bash -c 'true'\n",
+            &src[at..end]
+        ),
+    );
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script).current_dir(&tree).env_remove(&env);
+    if let Some(load) = stated {
+        cmd.env(&env, load);
+    }
+    let out = cmd.output().expect("bash runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn the_builder_preflight_runs_the_web_units_on_the_loaded_budget() {
+    assert_eq!(preflight_load("unsaid", None), "run test:unit load=1");
+    assert_eq!(
+        preflight_load("quiet", Some("0")),
+        "run test:unit load=0",
+        "a caller that says the machine is quiet is taken at its word"
+    );
+    // dev-load.ts reads an empty value as quiet too (review F1).
+    assert_eq!(preflight_load("empty", Some("")), "run test:unit load=");
+}
+
 #[test]
 fn the_gate_names_the_timings_file_the_web_tree_writes_before_its_first_web_check() {
     let env = web_const("TIMINGS_ENV");

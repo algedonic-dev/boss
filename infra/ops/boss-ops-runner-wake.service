@@ -21,7 +21,7 @@ Wants=network-online.target
 After=network-online.target
 PartOf=boss-ops-runner.timer
 # A dark record is the script's backoff, never a restart: it reconnects
-# inside one process, and the lifetime exits once an hour. So five starts
+# inside one process, and the lifetime restarts it once an hour. So five starts
 # in ten minutes is a unit dying before or outside the script (a missing
 # ExecStart, a killed process), and systemd stops there, failed, rather
 # than restarting every 5 s with nothing readable (backlog 0e9a446a). The
@@ -43,7 +43,9 @@ Type=simple
 # tree; the path below is only what a host whose checkout is /opt/boss
 # would get.
 ExecStart=/opt/boss/infra/ops/ops-runner-wake.sh
-# Exits 0 hourly to pick up the current tree, and on any death; never
+# For a death. The hourly fresh start is one `systemctl restart` the
+# script asks for itself: an exit left these 5 s open, and a converge that
+# started the unit inside them left it failed (backlog fb5bd095). Never
 # after a configuration refusal (78), which should stay red.
 Restart=always
 RestartSec=5

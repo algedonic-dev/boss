@@ -150,6 +150,50 @@ fn fixture(case: &str) -> PathBuf {
 }
 
 #[test]
+fn the_collector_read_role_is_exact_and_stays_out_of_converge() {
+    let tree = repo_root();
+    let proposal = std::fs::read_to_string(tree.join("docs/managed-collector-read-permissions.md"))
+        .expect("the reviewed Role is staged in documentation");
+    let (_, fragment) = proposal
+        .split_once("```json\n")
+        .expect("the Role is a JSON block");
+    let (role, _) = fragment
+        .split_once("\n```")
+        .expect("the Role block has an end");
+    let role: serde_json::Value = serde_json::from_str(role).expect("one Kubernetes Role object");
+    let name = "credential-broker-collector-identity-read";
+    assert_eq!(
+        role,
+        serde_json::json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": name, "namespace": "boss-dev"},
+            "rules": [
+                {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+                {"apiGroups": [""], "resources": ["serviceaccounts"],
+                 "resourceNames": ["boss-managed-cache-collector"], "verbs": ["get"]}
+            ]
+        })
+    );
+
+    let out = scratch_dir("render-instance-collector-read-role").join("out");
+    let (rc, _, err) = run(&tree, &["--all", out.to_str().unwrap()]);
+    assert_eq!(rc, 0, "--all: {err}");
+    for namespace in std::fs::read_dir(out).unwrap() {
+        let namespace = namespace.unwrap().path();
+        for file in yaml_names(&namespace) {
+            let manifest = namespace.join(file);
+            let body = std::fs::read_to_string(&manifest).unwrap();
+            assert!(
+                !body.contains(name),
+                "{} contains the staged Role name or a reference to it",
+                manifest.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn the_roster_classifies_every_manifest_exactly_once() {
     let roster = roster_of(&repo_root());
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();

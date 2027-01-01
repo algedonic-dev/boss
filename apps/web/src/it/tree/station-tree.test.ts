@@ -50,7 +50,7 @@ describe('the tree read', () => {
     expect(gates?.machines).toEqual(['automation:gate-runner']);
     expect(gates?.allocation).toEqual({ 'host:w-1': 8 });
     expect(gates?.edges).toEqual(['loading-dock']);
-    expect(t.byName.get('engineering')?.children).toEqual(['design', 'forge', 'gates', 'loading-dock', 'probe-shed']);
+    expect(t.byName.get('engineering')?.children).toEqual(['architecture', 'forge', 'gates', 'loading-dock', 'probe-shed']);
     expect(t.pools.map((p) => p.name)).toEqual(POOLS.map((p) => p.pool.name));
   });
 

@@ -305,3 +305,33 @@ async fn the_baseline_is_untouchable() {
     assert!(left.contains(&baseline));
     assert!(!left.contains(&after));
 }
+
+/// The trim takes rows from the middle of the log, so the kept count of
+/// its rows (backlog aad6c5db) is wrong from that moment, and the last
+/// counted row can be one that stays: the trim forgets the count.
+#[tokio::test]
+async fn the_trim_forgets_the_count_of_the_rows_it_removes() {
+    let db = TestDb::new().await;
+    let baseline = seed_event(&db, "seed.marker", serde_json::json!({})).await;
+    let brew = "66666666-6666-6666-6666-666666666666";
+    seed_job(&db, brew, "morning-brew", "simulated").await;
+    job_event(&db, brew, true).await;
+    seed_event(&db, "real.last", serde_json::json!({})).await;
+    let count =
+        || boss_events::log_counts::catch_up(&db.pool, 10, u32::MAX, std::time::Duration::ZERO);
+    count().await.expect("count");
+
+    assert_eq!(
+        trim_epoch_audit_log(&db.pool, baseline)
+            .await
+            .expect("trim"),
+        1
+    );
+    let read = boss_events::tail_http::audit_stats(&db.pool).await.unwrap();
+    assert_eq!(read.total_rows, 2, "the read counts what is left");
+    assert_eq!(count().await.expect("count again").events_processed, 2);
+    let wrong = boss_events::log_counts::differences(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(wrong, []);
+}

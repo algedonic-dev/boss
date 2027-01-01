@@ -22,8 +22,10 @@
 // infra/gate-runner/run.sh exports GATE_LOAD_ENV=1, and every web
 // budget — the mocked config's four, the unit runner's per-test
 // timeout, and each hand-written budget that goes through `scaled` —
-// is multiplied by GATE_LOAD_SCALE. Nothing else sets it: a developer
-// run, `wt-web`, and forge CI's web job are unscaled.
+// is multiplied by GATE_LOAD_SCALE. The builder pre-flight's unit suite
+// (infra/gate.sh --lint) says the same, because a worker shares its node
+// too (backlog d58b1b29). Nothing else sets it: a developer run,
+// `wt-web`, and forge CI's web job are unscaled.
 //
 // It is NOT a retry and it hides nothing: a surface that never renders
 // still fails, with the same message, later. And because a larger budget
@@ -37,8 +39,8 @@
 
 import { appendFileSync } from 'node:fs';
 
-/// Set to `1` by the gate-runner, and by nothing else. Pinned equal to
-/// infra/gate-runner/run.sh by boss-testing's
+/// Set to `1` by the gate-runner and by the builder pre-flight. Pinned
+/// equal to infra/gate-runner/run.sh and infra/gate.sh by boss-testing's
 /// `the_gate_states_its_web_load.rs`.
 export const GATE_LOAD_ENV = 'BOSS_WEB_GATE_LOAD';
 

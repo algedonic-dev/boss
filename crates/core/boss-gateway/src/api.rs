@@ -114,6 +114,26 @@ pub struct TenantManifest {
     pub labels: std::collections::BTreeMap<String, String>,
 }
 
+/// The apps this instance's manifest lets ask for its passkeys. `Err` is a
+/// declaration that names something else, or a manifest that cannot be read.
+pub(crate) fn passkey_apps() -> Result<Vec<String>, String> {
+    let declared = load_tenant_toml()?.map(|t| t.gateway.passkey_apps);
+    boss_core::tenant_manifest::resolve_passkey_apps(&declared.unwrap_or_default())
+}
+
+/// `GET /.well-known/apple-app-site-association`, Apple's own path: the
+/// declared apps and nothing else, or
+/// 404 when none is declared or the declaration does not hold. The boot
+/// says which (`main.rs`); a stranger is not told, and cannot fill a log.
+pub fn app_site_association() -> Response {
+    match passkey_apps() {
+        Ok(apps) if !apps.is_empty() => {
+            Json(serde_json::json!({ "webcredentials": { "apps": apps } })).into_response()
+        }
+        _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 /// `GET /api/tenant/manifest` — read the active tenant's tenant.toml
 /// and return its `[modules]` + `[labels]` blocks.
 ///
@@ -510,6 +530,47 @@ shop = true
         );
         let rows = revenue_categories_now();
         assert!(rows.is_empty());
+    }
+
+    /// The association file is there only when the tenant names an app, and
+    /// says the app ids and nothing else (backlog 3d42567d). A wrong id
+    /// leaves the file out whole, and what the boot logs names it.
+    #[tokio::test]
+    async fn the_association_file_names_the_declared_apps_or_is_not_there() {
+        let _serial = TENANT_TOML_LOCK.lock().await;
+        for (toml, wrong) in [
+            ("[meta]\ntenant_id = \"a\"\n", None),
+            ("[gateway]\npasskey_apps = []\n", None),
+            (
+                "[gateway]\npasskey_apps = [\"ABCDE12345.a\", \"*\"]\n",
+                Some("`*`"),
+            ),
+        ] {
+            let _tmp = write_tenant_toml(toml);
+            assert_eq!(
+                app_site_association().status(),
+                StatusCode::NOT_FOUND,
+                "{toml}"
+            );
+            match (passkey_apps(), wrong) {
+                (Ok(apps), None) => assert!(apps.is_empty()),
+                (Err(why), Some(id)) => assert!(why.contains(id), "{why}"),
+                (said, _) => panic!("{toml}: {said:?}"),
+            }
+        }
+        let _tmp = write_tenant_toml(
+            "[meta]\ntenant_id = \"a\"\n[gateway]\npublic_reads = [\"/api/jobs/live\"]\n\
+             passkey_apps = [\"ABCDE12345.test.a.app\", \"ABCDE12345.test.b\"]\n",
+        );
+        let resp = app_site_association();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"webcredentials": {"apps":
+                ["ABCDE12345.test.a.app", "ABCDE12345.test.b"]}})
+        );
     }
 
     /// A manifest that EXISTS but does not parse is a refusal that

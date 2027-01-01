@@ -1011,7 +1011,7 @@ mod tests {
                                 reqwest::Method::PUT,
                                 &format!("/api/jobs/{}/priority", i.packet),
                                 Some(json!({
-                                    "priority": boss_jobs::priority::word(i.to),
+                                    "priority": i.to,
                                     "why": "another writer, mid-approval",
                                 })),
                             )
@@ -2035,7 +2035,7 @@ mod tests {
             .call(
                 reqwest::Method::PUT,
                 &format!("/api/jobs/{A}/priority"),
-                Some(json!({"priority": "emergency", "why": "an operator, after approval"})),
+                Some(json!({"priority": 900, "why": "an operator, after approval"})),
             )
             .await
             .unwrap()

@@ -36,7 +36,8 @@
     phaseLabel,
     redsCell,
     releasableHeld,
-    releaseBody,
+    postCloseTwin,
+    postRelease,
     safeSaysNo,
     shortSha,
     trainTone,
@@ -46,6 +47,7 @@
     type UnfoldAsk,
     type YardStatus,
   } from './yard-status';
+  import { entityHref } from '@boss/web-kit/ui/entity-href';
   import { safeLinkHref } from '@boss/web-kit/links';
   import { session } from '@boss/web-kit/session/session.svelte';
 
@@ -113,30 +115,12 @@
   let releasing = $state(false);
   let released = $state<Readonly<Record<string, Readonly<{ ok: boolean; text: string }>>>>({});
 
-  async function postRelease(h: HeldCar): Promise<Readonly<{ ok: boolean; text: string }>> {
-    const body = releaseBody(h);
-    if (body === null) return { ok: false, text: 'no review run to release on' };
-    try {
-      const r = await fetch(`/api/jobs/${encodeURIComponent(h.id)}/release`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const text = (await r.text()).trim();
-      return r.ok
-        ? { ok: true, text: 'released — it boards at the next tick' }
-        : { ok: false, text: `HTTP ${r.status}${text ? ` — ${text}` : ''}` };
-    } catch (e) {
-      return { ok: false, text: e instanceof Error ? e.message : String(e) };
-    }
-  }
-
   /** One at a time, in the order listed, so each answer is recorded
    *  against its car before the next is asked. */
   async function releaseCars(cars: readonly HeldCar[]): Promise<void> {
     releasing = true;
     for (const h of cars) {
-      const answer = await postRelease(h);
+      const answer = h.landed_in ? await postCloseTwin(h) : await postRelease(h);
       released = { ...released, [h.id]: answer };
     }
     releasing = false;
@@ -191,6 +175,13 @@
   const takeFocus = (el: HTMLElement): void => el.focus();
 </script>
 
+<!-- EVERY PACKET A LANE LISTS LINKS TO ITS PAGE, where its steps' own
+     doors are (design ad3989ff, feedback 2b713c5d). A row whose packet the
+     server did not name says so, rather than linking to nothing. -->
+{#snippet packetLink(id: string, text: string)}
+  {#if id}<a class="ys-packet" href={safeLinkHref(entityHref('job', id))}>{text}</a>{:else}{text} <span class="ys-dim">(no packet named)</span>{/if}
+{/snippet}
+
 {#snippet undoAnswer(id: string, a: UndoAnswer)}
   <div class="ys-undo-answer">
     <div class={a.ok ? 'ys-match' : 'ys-mismatch'}>{a.text}</div>
@@ -230,7 +221,7 @@
           {@const eta = etaReading(t.eta)}
           <div class="ys-train" class:blocked={!!t.block}>
             <div class="ys-train-head">
-              <span class="ys-train-title">{t.title}</span>
+              <span class="ys-train-title">{@render packetLink(t.id, t.title)}</span>
               <StatusChip value={phaseLabel(t.phase)} tone={trainTone(t)} />
               {#if t.car_count > 0}
                 <span class="ys-cars">{t.car_count} car{t.car_count === 1 ? '' : 's'}</span>
@@ -297,7 +288,7 @@
         <tbody>
           {#each s.dock as c (c.id)}
             <tr>
-              <td>{c.title}</td>
+              <td>{@render packetLink(c.id, c.title)}</td>
               <td class="ys-mono">{c.branch ?? '—'}</td>
               <td class="ys-mono ys-dim">{c.parked_since}</td>
               <!-- Strikes: one red behind a car is the state in which the
@@ -320,7 +311,7 @@
           {#each s.release_phase as car (car.id)}
             <tr>
               <td>
-                <div>{car.title}</div>
+                <div>{@render packetLink(car.id, car.title)}</div>
                 {#if car.branch}<div class="ys-mono ys-dim">{car.branch}</div>{/if}
               </td>
               <td>
@@ -394,7 +385,7 @@
             {@const into = h.folded_into ?? null}
             <tr tabindex={h.id === heldCar ? -1 : undefined} use:focusHeldRow={h.id === heldCar}>
               <td>
-                <div>{h.title}</div>
+                <div>{@render packetLink(h.id, h.title)}</div>
                 {#if h.branch}<div class="ys-mono ys-dim">{h.branch}</div>{/if}
               </td>
               <td>
@@ -464,6 +455,15 @@
               <td class="ys-act">
                 {#if answer}
                   <span class={answer.ok ? 'ys-match' : 'ys-mismatch'}>{answer.text}</span>
+                {:else if h.landed_in && !h.landed_in.refusal}
+                  {#if confirming === h.id}
+                    <button type="button" class="ys-btn ys-btn-go" disabled={releasing} onclick={() => void releaseCars([h])}>
+                      {releasing ? 'Closing…' : 'Confirm'}
+                    </button>
+                    <button type="button" class="ys-btn" disabled={releasing} onclick={() => (confirming = null)}>Cancel</button>
+                  {:else}
+                    <button type="button" class="ys-btn ys-btn-go" onclick={() => (confirming = h.id)}>Close: its work landed</button>
+                  {/if}
                 {:else if privileged && d?.releasable}
                   {#if confirming === h.id}
                     <button type="button" class="ys-btn ys-btn-go" disabled={releasing} onclick={() => void releaseCars([h])}>
@@ -495,7 +495,7 @@
         <tbody>
           {#each s.recent as r (r.id)}
             <tr>
-              <td>{r.title}</td>
+              <td>{@render packetLink(r.id, r.title)}</td>
               <td><StatusChip value={r.outcome} tone={outcomeTone(r.outcome)} /></td>
               <td class="ys-mono ys-dim">{journeyText(r.journey_seconds)}</td>
             </tr>
@@ -539,7 +539,7 @@
       </p>
       <ul class="ys-stranded">
         {#each s.stranded as g (g.branch)}
-          <li class="ys-mono">{g.branch}</li>
+          <li class="ys-mono">{@render packetLink(g.packet_id, g.branch)} <span class="ys-dim">{shortSha(g.sha)}</span></li>
         {/each}
       </ul>
     {/if}
@@ -554,7 +554,7 @@
       </p>
       <ul class="ys-held">
         {#each s.held as h (h.branch)}
-          <li><span class="ys-mono">{h.branch}</span> — held: {h.reason} <span class="ys-dim">(since {h.since})</span></li>
+          <li><span class="ys-mono">{@render packetLink(h.packet_id, h.branch)} <span class="ys-dim">{shortSha(h.sha)}</span></span> — held: {h.reason} <span class="ys-dim">(since {h.since})</span></li>
         {/each}
       </ul>
     {/if}
@@ -563,6 +563,7 @@
 </div>
 
 <style>
+  .ys-packet { color: inherit; }
   .ys-root { padding: 0 0 8px; }
   .ys-section {
     font-family: var(--font-mono);

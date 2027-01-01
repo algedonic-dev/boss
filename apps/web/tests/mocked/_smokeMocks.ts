@@ -351,6 +351,22 @@ export async function servePeopleRows(
   }
 }
 
+/// Answer the check a step page makes before it asks for a passkey
+/// (backlog 4aac7fa7): `refused` is what the step's completion contract
+/// says, null when nothing refuses it. The floor's `[]` is no judgement,
+/// so a spec that completes a step on a passkey says which.
+export async function serveCompletionCheck(
+  page: Page,
+  refused: string | null = null,
+): Promise<{ asked: number }> {
+  const seen = { asked: 0 };
+  await page.route(/\/api\/jobs\/[^/]+\/steps\/[^/]+\/completion-check$/, (r) => {
+    seen.asked += 1;
+    return json(r, { contract: refused === null ? null : 'ledger-accepts-v1', refused });
+  });
+  return seen;
+}
+
 /// A policy answer as a spec states it: a decision, or a status the
 /// check refuses with.
 export type PolicyAnswer = 'allow' | 'deny' | number;
@@ -400,7 +416,7 @@ export const EVENTS_STREAM = /\/api\/events\/stream(\?|$)/;
 /// .toLocaleString()` and every statement's `revenue.length` throw.
 export const COMMERCE_SUMMARY = /\/api\/commerce\/summary$/;
 export const AP_AGING = /\/api\/inventory\/ap-aging$/;
-/// The `{ data: [...] }` envelopes the marshalling board and /engineering/design
+/// The `{ data: [...] }` envelopes the marshalling board and /engineering/architecture
 /// read through the shared envelope reader (src/data/shape.ts,
 /// backlog 67825067): a bare `[]` there is a malformed read the page
 /// paints as its failure line, which is right for a broken backend and

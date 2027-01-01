@@ -67,11 +67,12 @@
 //! stranger may make of a service is a tenant's choice, and belongs in
 //! [`PUBLISHABLE`] behind a declaration.
 //!
-//! AND THE TWO THE GATEWAY ANSWERS ITSELF, with
+//! AND THE THREE THE GATEWAY ANSWERS ITSELF, with
 //! [`Served::ByTheGatewayItself`]: `/health`, its own liveness, asked for
 //! by readers that have no session to hold (backlog bf1f5ad2,
-//! 2026-09-19), and the tenant manifest, which the sign-in page is drawn
-//! from (backlog 5adaf31f, 2026-11-30).
+//! 2026-09-19), the tenant manifest, which the sign-in page is drawn
+//! from (backlog 5adaf31f, 2026-11-30), and the apps that may ask for a
+//! passkey, which Apple reads (backlog 3d42567d, 2026-12-30).
 //!
 //! WHAT THIS SAID AND WAS NOT SO (front door row B2, design 8b43be21
 //! finding F6; backlog 5adaf31f). From 2026-09-19 this comment claimed
@@ -99,6 +100,7 @@
 use std::sync::Arc;
 
 use axum::response::{IntoResponse, Response};
+use boss_core::tenant_manifest::resolve_public_reads;
 
 use crate::AppState;
 use crate::api;
@@ -208,6 +210,16 @@ pub static PUBLIC_BY_DESIGN: &[PublicByDesign] = &[
               loopback. It answers four fields of tenant.toml and no other: display_name, \
               tenant_id, modules (which surfaces are on) and labels (display strings). A \
               tenant that puts something private in [labels] publishes it",
+    },
+    PublicByDesign {
+        // Spelled here, as every matcher is: tests in other crates read them.
+        matcher: "/.well-known/apple-app-site-association",
+        served: Served::ByTheGatewayItself(api::app_site_association),
+        why: "which native apps may ask for a passkey of this name: Apple's servers read it, \
+              for every device, and hold no session. It answers the app ids of tenant.toml's \
+              [gateway] passkey_apps and nothing else, and 404 where none is declared, which \
+              is the default. It lets an app ASK: the passkey itself is still checked by the \
+              ceremonies, against the person's own key",
     },
 ];
 
@@ -403,30 +415,9 @@ impl PublicReads {
     /// duplicate declaration is not an error; it declares the same
     /// door twice.
     pub fn resolve(declared: &[String]) -> Result<Self, String> {
-        let mut out: Vec<&'static str> = Vec::new();
-        for path in declared {
-            match PUBLISHABLE.iter().find(|p| p.path == path.trim()) {
-                Some(p) => {
-                    if !out.contains(&p.path) {
-                        out.push(p.path);
-                    }
-                }
-                None => {
-                    let allowed = PUBLISHABLE
-                        .iter()
-                        .map(|p| p.path)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(format!(
-                        "[gateway] public_reads names `{path}`, which is not a read the gateway \
-                         can answer without a session; the declarable reads are: {allowed}. A \
-                         declaration chooses among these; it cannot open a new door or make a \
-                         write public."
-                    ));
-                }
-            }
-        }
-        Ok(Self { declared: out })
+        Ok(Self {
+            declared: resolve_public_reads(declared)?,
+        })
     }
 
     /// Is this [`PUBLISHABLE`] entry declared public here?
@@ -500,9 +491,30 @@ fn mount_publishable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_core::tenant_manifest::DECLARABLE_PUBLIC_READS;
 
     fn strings(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_manifest_roster_matches_the_gateway_route_table() {
+        let gateway_paths: Vec<_> = PUBLISHABLE.iter().map(|read| read.path).collect();
+        assert_eq!(gateway_paths, DECLARABLE_PUBLIC_READS);
+    }
+
+    #[test]
+    fn trimmed_duplicate_paths_resolve_in_first_occurrence_order() {
+        let reads = PublicReads::resolve(&strings(&[
+            " /api/events/public-tail ",
+            "/api/jobs/live",
+            "/api/events/public-tail",
+        ]))
+        .unwrap();
+        assert_eq!(
+            reads.declared,
+            vec!["/api/events/public-tail", "/api/jobs/live"]
+        );
     }
 
     /// The default when the key is absent: NONE. A company's instance

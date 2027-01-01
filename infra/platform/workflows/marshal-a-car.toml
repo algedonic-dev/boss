@@ -3,31 +3,37 @@
 # design ac03ddee position 4; the station once called marshalling, named
 # `admission` by 187ab077). The first station protocol: a packet routed
 # to the admission station is admitted with this protocol as a FRAME
-# (074cb7c8), runs these steps, and pops one of four outcomes, each with
+# (074cb7c8), runs these steps, and pops one of five outcomes, each with
 # the fields the return contract (dbcc0fed) names. The pop writes those
 # fields onto the packet as `return_output.<name>`.
 #
-# THE FOUR WAYS OUT, as 00fa31bf names them:
+# THE FIVE WAYS OUT, four of them as 00fa31bf names them:
 #   car-formed {car, items}  — this item forms a car with the items named
 #   joined     {car}         — this item rides a car another item formed
 #   data-only  {registry, publish-door} — no code car: the change is
 #                              registry data, published through its door
 #   refused    {reason}      — not buildable as it stands, or a default
 #                              duty returned it before the sort
+#   ready      {}            — buildable, and nobody has started it, so
+#                              no car exists to name (11557efa)
 #
 # IT EXTENDS THE DEFAULT ADMISSION PROTOCOL (design 187ab077 D1 and D4,
 # backlog 631e65d8): the first five steps are the default's duties, by
 # the default's own titles, kinds, fields and order
-# (infra/platform/station-protocols/default-station-admission.toml), and
+# (infra/platform/workflows/default-station-admission.toml), and
 # this station's own steps follow. A duty that stops the item skips the
 # duties after it, `record-return` records the decision, and the item
-# leaves `refused` with its reason, so a parent still routes four
-# outcomes. The cluster pass, once part of `sort`, is `consider-bundle`.
+# leaves `refused` with its reason, so a parent routes no outcome of its
+# own for a duty. The cluster pass, once part of `sort`, is `consider-bundle`.
 #
 # `record-return` HOLDS THE INTAKE'S REASON ON THE FRAME, for an item it
 # admits as well. Only `refuse` writes `return_output.reason`: that key on
 # an admitted item would stop a later station returning a reason of its
 # own (4d416279).
+#
+# FIVE OF THE SIX TAG KINDS ARE REQUIRED. `trust-area` is left out: an item
+# that crosses no trust boundary has no mark, and no word in that list says
+# so (11557efa). Its absence is recorded on the duty as advisory.
 #
 # D1: the protocol is namespaced to its station, so `metadata.owner` is
 # the admission station's id, and its steps draw only from Engineering.
@@ -54,8 +60,8 @@ label = "Marshal a car"
 category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
-description = "Engineering's admission protocol: run the default admission duties, then sort an incoming backlog item into a car (forming one, or joining one another item formed), a data-only change published through its registry's door, or a refusal, and return that outcome with the fields the parent routes on."
-metadata = { owner = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", department = "it", owner_role = "platform-admin", returns = { version = 1, outcomes = [{ outcome = "car-formed", required_fields = ["return_output.car", "return_output.items"] }, { outcome = "joined", required_fields = ["return_output.car"] }, { outcome = "data-only", required_fields = ["return_output.registry", "return_output.publish-door"] }, { outcome = "refused", required_fields = ["return_output.reason"] }] }, packet_outputs = [{ step = "assemble", field = "car", packet_field = "return_output.car" }, { step = "form", field = "items", packet_field = "return_output.items" }, { step = "route-data", field = "registry", packet_field = "return_output.registry" }, { step = "route-data", field = "publish_door", packet_field = "return_output.publish-door" }, { step = "refuse", field = "reason", packet_field = "return_output.reason" }] }
+description = "Engineering's admission protocol: run the default admission duties, then sort an incoming backlog item into a car (forming one, or joining one another item formed), a data-only change published through its registry's door, a refusal, or ready to build with no car yet, and return that outcome with the fields the parent routes on."
+metadata = { owner = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", department = "it", owner_role = "platform-admin", required_admission_tag_kinds = ["area", "company-outcome", "source-lane", "defect-class", "size"], returns = { version = 2, outcomes = [{ outcome = "car-formed", required_fields = ["return_output.car", "return_output.items"] }, { outcome = "joined", required_fields = ["return_output.car"] }, { outcome = "data-only", required_fields = ["return_output.registry", "return_output.publish-door"] }, { outcome = "refused", required_fields = ["return_output.reason"] }, { outcome = "ready" }] }, packet_outputs = [{ step = "assemble", field = "car", packet_field = "return_output.car" }, { step = "form", field = "items", packet_field = "return_output.items" }, { step = "route-data", field = "registry", packet_field = "return_output.registry" }, { step = "route-data", field = "publish_door", packet_field = "return_output.publish-door" }, { step = "refuse", field = "reason", packet_field = "return_output.reason" }] }
 
 # Duty 1 of the default.
 [[workflow.step]]
@@ -93,7 +99,7 @@ ready_when = 'steps.find-duplicate.done AND steps.find-duplicate.metadata.dispos
 title_template = "Check priority and required tags"
 authority_role = "platform-admin"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 1, effort = "low" }
-metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. It holds the packet's priority, the declared tag kinds it lacks (`absent`) and those whose value is outside its registry (`unregistered`). It is a finding and returns nothing by itself. Record `disposition`, and in `evidence` name each kind you judge missing." }
+metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Read `measured_at_admission` on this step: BOSS writes it when the station admits the packet. In `tag_requirements`, `blocking` names the required tag kinds the packet lacks and `advisory` the others. For `missing`, record disposition missing and name the blocking kinds in `evidence`. For `present`, record present and name any advisory kinds. For `not-applicable`, record present and name the packet's kind. If the finding is unread, leave the duty open and say why." }
 fields = [
   { name = "disposition", field_type = "present|missing", required = true },
   { name = "evidence", field_type = "string", required = true },
@@ -139,12 +145,12 @@ fields = [
 title = "sort"
 kind = "task"
 ready_when = 'steps.record-return.done AND steps.consider-bundle.done AND steps.record-return.metadata.disposition = "admit"'
-title_template = "Sort into a car, data, or a refusal"
+title_template = "Sort: a car, data, ready to build, or a refusal"
 authority_role = "platform-admin"
 agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
-metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Measure the item on origin/main, and read the items `consider-bundle` names. Record `result`: car-formed when this item forms a car with others (or alone), joined when it rides a car another admitted item formed, data-only when the change is registry data with a publish door and no code, refused when it cannot be built as it stands." }
+metadata_defaults = { at = "f337ece7-8cb3-46b2-830b-14f9c0e079e9", procedure = "Measure the item on origin/main, and read the items `consider-bundle` names. Record `result`: ready when it can be built as it stands and no car carries it yet, car-formed when its car exists and carries this item with others (or alone), joined when it rides a car another admitted item formed, data-only when the change is registry data with a publish door and no code, refused when it cannot be built as it stands." }
 fields = [
-  { name = "result", field_type = "car-formed|joined|data-only|refused", required = true },
+  { name = "result", field_type = "car-formed|joined|data-only|ready|refused", required = true },
 ]
 
 # The car this item rides, whether it formed it or joined it.
@@ -226,6 +232,16 @@ ready_when = 'steps.route-data.done AND steps.sort.metadata.result = "data-only"
 title_template = "Data only"
 metadata_defaults = { outcome_kind = "completed" }
 terminal = { outcome = "data-only" }
+
+# No step between: there is nothing to name. The item's own `build` step
+# was ready throughout, and `boss dispatch` files the car when it starts.
+[[workflow.step]]
+title = "ready"
+kind = "outcome"
+ready_when = 'steps.sort.done AND steps.sort.metadata.result = "ready"'
+title_template = "Ready to build"
+metadata_defaults = { outcome_kind = "completed" }
+terminal = { outcome = "ready" }
 
 [[workflow.step]]
 title = "refused"

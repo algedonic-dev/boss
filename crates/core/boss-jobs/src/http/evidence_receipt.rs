@@ -18,7 +18,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use boss_core::job::{Job, JobId, StepId};
+use boss_core::job::{Job, JobId, Step, StepId};
 use boss_core::port::EventBus;
 use boss_policy_client::{CurrentUser, Decision, User, controls};
 use serde::Deserialize;
@@ -52,7 +52,7 @@ pub(super) struct EvidenceReceiptBody {
 
 /// One refusal: what is wrong, whether anything was written, and what to
 /// do next. `code` is for a machine, the sentences for whoever reads it.
-fn refusal(status: StatusCode, code: &str, error: String, next: &str) -> Response {
+pub(super) fn refusal(status: StatusCode, code: &str, error: String, next: &str) -> Response {
     (
         status,
         Json(json!({ "code": code, "error": error, "written": false, "next": next })),
@@ -68,13 +68,14 @@ pub(super) async fn accept<R: JobsRepository + 'static, B: EventBus + 'static>(
     Json(body): Json<EvidenceReceiptBody>,
 ) -> Response {
     let run_id = JobId::from_uuid(id);
-    let (run, agent) = match authorized_run(&state, &user, caller.as_deref(), &run_id).await {
-        Ok(authorized) => authorized,
+    let owned = authorized_run(&state, &user, caller.as_deref(), &run_id, &ENDS_IT).await;
+    let (run, agent) = match owned {
+        Ok(OwnRun { run, agent, .. }) => (run, agent),
         Err(refused) => return refused,
     };
     // Recorded as the registered agent, whichever login it signed with.
     let Some(actor) = (User { id: agent, ..user }).ambient_actor() else {
-        return not_the_runs_agent("the request names no actor".into());
+        return not_the_runs_agent(&ENDS_IT, "the request names no actor".into());
     };
     let stamp = state
         .publisher
@@ -117,21 +118,54 @@ pub(super) async fn accept<R: JobsRepository + 'static, B: EventBus + 'static>(
     Json(json!({ "outcome": outcome, "run": run_id, "receipt": receipt })).into_response()
 }
 
-/// The run and its agent's registered id, once the caller is shown to be
-/// that agent.
+/// What a run's own agent asks a door to do, in the words its refusals
+/// use.
+pub(super) struct Act {
+    /// "only a run's own agent …"
+    does: &'static str,
+    /// "… so the … not judged"
+    judged: &'static str,
+    /// "no other door …"
+    no_other: &'static str,
+}
+
+const ENDS_IT: Act = Act {
+    does: "ends it on recorded evidence",
+    judged: "receipt was",
+    no_other: "writes this receipt",
+};
+
+/// The other thing only a run's own agent may do (`run_progress.rs`).
+pub(super) const SAYS_ITS_LINES: Act = Act {
+    does: "says what it is doing",
+    judged: "lines were",
+    no_other: "takes a run's lines",
+};
+
+/// A run whose own agent is asking.
+pub(super) struct OwnRun {
+    pub run: Job,
+    pub steps: Vec<Step>,
+    /// The agent's registered id, whichever login it signed with.
+    pub agent: String,
+}
+
+/// The run, once the caller is shown to be its own agent. One judgement
+/// for every door that asks it.
 ///
 /// Policy first, as at every step write; then identity. The caller, the
 /// run's recorded `agent` and the holder of its `building` must be ONE
 /// registered agent, in whatever spelling each was recorded. A registry
 /// that cannot answer refuses, and a person is nobody's run.
-async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
+pub(super) async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
     state: &Arc<JobsApiState<R, B>>,
     user: &User,
     caller: Option<&crate::field_writer::CredentialedCaller>,
     run_id: &JobId,
-) -> Result<(Job, String), Response> {
+    act: &Act,
+) -> Result<OwnRun, Response> {
     if user.is_anonymous() {
-        return Err(not_the_runs_agent("the request names no actor".into()));
+        return Err(not_the_runs_agent(act, "the request names no actor".into()));
     }
     let scope = match state.policy.ask(user, controls::UPDATE_STEP).await {
         Ok(Decision::Allow { scope }) => scope,
@@ -140,7 +174,10 @@ async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
                 StatusCode::FORBIDDEN,
                 "policy-denied",
                 reason,
-                "ask for a role that may update steps; no other door writes this receipt",
+                &format!(
+                    "ask for a role that may update steps; no other door {}",
+                    act.no_other
+                ),
             ));
         }
         Err(error) => return Err(error.into_response()),
@@ -148,13 +185,13 @@ async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
     let run = match state.jobs.get_job(run_id).await {
         Ok(Some(run)) if run.kind == crate::agent_budget::RUN_KIND => run,
         Ok(_) => return Err(packet_not_found()),
-        Err(error) => return Err(unread("the run", &error)),
+        Err(error) => return Err(unread(act, "the run", &error)),
     };
     let steps = state
         .jobs
         .list_steps(run_id)
         .await
-        .map_err(|error| unread("the run's steps", &error))?;
+        .map_err(|error| unread(act, "the run's steps", &error))?;
     let Some(building) = steps
         .iter()
         .find(|step| step.spec_slug.as_deref() == Some(BUILDING_SLUG))
@@ -166,12 +203,12 @@ async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
     }
 
     let Some(agents) = state.agents.as_ref() else {
-        return Err(unread("the agents registry", &"it is not configured"));
+        return Err(unread(act, "the agents registry", &"it is not configured"));
     };
     let rows = agents
         .list()
         .await
-        .map_err(|error| unread("the agents registry", &error))?;
+        .map_err(|error| unread(act, "the agents registry", &error))?;
     // The one row a spelling names; two rows claiming it name nobody, as
     // `BudgetDoor::caller_row` rules.
     let registered = |spelling: &str| {
@@ -184,10 +221,10 @@ async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
         }
     };
     let Some(asking) = registered(&user.id) else {
-        return Err(not_the_runs_agent(format!(
-            "{} is no registered agent",
-            user.id
-        )));
+        return Err(not_the_runs_agent(
+            act,
+            format!("{} is no registered agent", user.id),
+        ));
     };
     let agent = run.metadata["agent"].as_str().unwrap_or_default();
     let holder = building.assignee_id.as_deref().unwrap_or_default();
@@ -200,9 +237,10 @@ async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
                 "" => "nobody",
                 named => named,
             };
-            return Err(not_the_runs_agent(format!(
-                "run {run_id} {what} {recorded}, and the caller is {asking}"
-            )));
+            return Err(not_the_runs_agent(
+                act,
+                format!("run {run_id} {what} {recorded}, and the caller is {asking}"),
+            ));
         }
     }
     // The building step may reserve its execution to a proven credential,
@@ -224,25 +262,32 @@ async fn authorized_run<R: JobsRepository + 'static, B: EventBus + 'static>(
         )
             .into_response());
     }
-    Ok((run, asking))
+    Ok(OwnRun {
+        run,
+        steps,
+        agent: asking,
+    })
 }
 
-fn not_the_runs_agent(why: String) -> Response {
+fn not_the_runs_agent(act: &Act, why: String) -> Response {
     refusal(
         StatusCode::FORBIDDEN,
         "not-the-runs-agent",
-        format!("only a run's own agent ends it on recorded evidence: {why}"),
+        format!("only a run's own agent {}: {why}", act.does),
         "sign as the agent that holds the run's building step; a building step nobody holds is \
          claimed by `boss dispatch <run> --started`",
     )
 }
 
 /// A read this judgement needs did not answer: nothing was judged.
-fn unread(what: &str, error: &dyn std::fmt::Display) -> Response {
+fn unread(act: &Act, what: &str, error: &dyn std::fmt::Display) -> Response {
     refusal(
         StatusCode::SERVICE_UNAVAILABLE,
         "unread",
-        format!("{what} could not be read, so the receipt was not judged: {error}"),
+        format!(
+            "{what} could not be read, so the {} not judged: {error}",
+            act.judged
+        ),
         "send the same request again",
     )
 }

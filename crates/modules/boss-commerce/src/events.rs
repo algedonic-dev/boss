@@ -57,7 +57,7 @@ pub fn tax_lines_for(tax_cents: i64, tax_jurisdiction: Option<&str>) -> Option<s
 /// `commerce.invoice.created` event (`http.rs`) both build the payload
 /// from this, off the SAME enriched invoice, so the live fact and the
 /// fact rebuilt from the event are byte-identical (modulo the publisher
-/// envelope, which `rebuild_facts::strip_envelope` removes). The event
+/// envelope, which `boss_core::publisher::strip_envelope` removes). The event
 /// must carry the full struct because it ALSO rebuilds the `invoices`
 /// projection (`rebuild.rs` `from_value::<Invoice>`), so the fact grows
 /// to match it rather than the event shrinking.

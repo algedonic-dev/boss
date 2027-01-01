@@ -486,7 +486,8 @@ pub(crate) fn state_events(
                     key.starts_with('_')
                         || matches!(
                             key.as_str(),
-                            crate::events::STATION_RESOLUTION_KEY
+                            "step_id"
+                                | crate::events::STATION_RESOLUTION_KEY
                                 | crate::events::STATION_RESOLUTION_REASON_KEY
                         )
                 }) {
@@ -511,7 +512,17 @@ pub(crate) fn claim_state_events(
 ) -> Result<Vec<boss_core::event::Event>, crate::port::JobsError> {
     use crate::port::JobsError;
 
-    if !billed && intent.is_none() {
+    // THE LOG SAYS WHAT THE CLAIM WROTE (backlog ef44f52e). The caller
+    // builds its fact from a read taken before the row was locked, so a
+    // merge between the two was missing from an ordinary claim's fact and
+    // a rebuild ended on the older metadata. Every claim's fact is the
+    // written row now, as a billed one's was. A caller that sends no
+    // state fact is still given none unless the claim is billed or
+    // declares an intent.
+    let states = events
+        .iter()
+        .any(|event| event.kind == crate::events::STEP_UPDATED);
+    if !billed && intent.is_none() && !states {
         return Ok(events.to_vec());
     }
     let mut facts = state_events(events, step, stamp)?;
@@ -1502,6 +1513,71 @@ pub(crate) fn waive_workerless(
     }
 }
 
+/// THE SLOT IS KEPT ONLY WHILE A REVIEW WAITS FOR IT (backlog c39bfeae;
+/// David 2026-12-29, replacing his option B of 2026-12-08). Measured that
+/// day: review runs were open about 0.2 of the time, a builder waited
+/// 815 s for a place that stood empty, and one of five test lanes was in
+/// use. `waits` is [`waits_for_kept_slot`] over the open packets, read in
+/// the claim's own transaction; when nothing waits the list is dropped and
+/// any run may take the last place. While one does, [`resolve_host`]
+/// refuses every other profile the last place, so the next one that frees
+/// goes to the review.
+pub(crate) fn keep_while_awaited(
+    bill: &crate::resources::ResourceBill,
+    waits: bool,
+) -> crate::resources::ResourceBill {
+    crate::resources::ResourceBill {
+        kept_slot_profiles: if waits {
+            bill.kept_slot_profiles.clone()
+        } else {
+            Vec::new()
+        },
+        ..bill.clone()
+    }
+}
+
+/// PURE: does `packet` (its `id`, `kind`, `metadata` and `steps`) hold
+/// ready, unclaimed work for one of the `kept` run profiles? `run` is the
+/// run whose verdict stands on a car's review, when its step names a
+/// reviewer ([`crate::car_release::standing_run`], as the yard reads it).
+///
+/// A CAR asks only while its review step is held and it is owed a first
+/// review or a re-review, by the one judgement the yard draws
+/// ([`crate::yard::held_car_owed`]). An unheld car boards without a review
+/// and a landed one is reviewed afterwards; neither blocks a delivery. A
+/// held car whose CHANGES stands waits for a repair, and that is a build.
+/// A review handed back WITHOUT A VERDICT, with none standing behind it,
+/// asks again: the return leaves the step ready and still naming the run
+/// that ended, which that judgement reads as nothing owed (review
+/// ae30b8b0).
+/// Any other packet asks by its ready step alone.
+pub(crate) fn waits_for_kept_slot(
+    kept: &[String],
+    packet: &serde_json::Value,
+    run: Option<&serde_json::Value>,
+) -> bool {
+    let ready = |step: &serde_json::Value| {
+        step["status"] == "ready"
+            && step["metadata"][crate::agent_spec::PROFILE_KEY]
+                .as_str()
+                .is_some_and(|profile| kept.iter().any(|k| k == profile))
+    };
+    if packet["kind"] == crate::regions::CAR_KIND {
+        use crate::yard::HeldCarOwed::{FirstReview, ReReview};
+        return crate::car_release::held_review(packet).is_some_and(ready)
+            && match crate::yard::held_car_owed(packet, run) {
+                Some(owed) => matches!(owed, FirstReview | ReReview),
+                None => {
+                    crate::car_release::reserved_for(packet).is_none()
+                        && run.is_some_and(crate::car_release::ended_without_verdict)
+                }
+            };
+    }
+    packet["steps"]
+        .as_array()
+        .is_some_and(|steps| steps.iter().any(ready))
+}
+
 /// Whether the claim must place `bill` on a host before it plans: a
 /// from-run bill billing vCPU that names no host yet. Only then does an
 /// adapter read the station rows.
@@ -1578,8 +1654,8 @@ pub(crate) fn resolve_host(
         observed: Vec::new(),
         kept: None,
     })?;
-    // ONE SLOT IS KEPT ON THE LINE (backlog e88ca65c; David 2026-12-08,
-    // option B). Measured 2026-12-05 19:13-19:58Z: four build runs held
+    // ONE SLOT IS KEPT ON THE LINE while a review waits for it (backlogs
+    // e88ca65c, c39bfeae; [`keep_while_awaited`]). Measured 2026-12-05 19:13-19:58Z: four build runs held
     // all 10 of engineering's floating w-1 while a reviewer's re-review
     // was refused 'host:w-1 exhausted' 16 times and 16 cars waited for
     // review. So a claim that must leave the slot is admitted only if,
@@ -2080,8 +2156,9 @@ mod host_tests {
     //! tests/flow_resource_claims.rs.
     use super::{
         Allocation, Amount, CAPACITY_EXHAUSTED, Capacity, Claim, Demand, Draw, Level,
-        NAMED_RESERVATIONS, SLOT_KEPT, Share, books, draws_a_host, host_candidates, line_levels,
-        plan, resolve_host, room, waive_workerless,
+        NAMED_RESERVATIONS, SLOT_KEPT, Share, books, draws_a_host, host_candidates,
+        keep_while_awaited, line_levels, plan, resolve_host, room, waits_for_kept_slot,
+        waive_workerless,
     };
     use crate::resources::ResourceBill;
     use crate::stations::StationSpec;
@@ -2722,6 +2799,96 @@ mod host_tests {
             waive_workerless(&run_bill(Some("2.5")), Some(&json!({"profile":"analyst"}))),
             run_bill(Some("2.5"))
         );
+    }
+
+    // THE SLOT IS KEPT ONLY WHILE A REVIEW WAITS (backlog c39bfeae). With
+    // none waiting a builder takes the last place; with one it is refused.
+    #[test]
+    fn a_builder_takes_the_last_place_unless_a_review_waits() {
+        let tree = tree();
+        let bill = ResourceBill {
+            kept_slot_profiles: vec!["reviewer".into()],
+            ..run_bill(Some("2.5"))
+        };
+        let bill = waive_workerless(&bill, Some(&json!({"profile":"builder"})));
+        let draws = [at("build", "12.5")];
+        let levels = line_levels(&tree, Some("bld"), "host:w-1", &a("32"), &draws).unwrap();
+        let line = [("host:w-1".to_string(), levels)];
+        let placed = resolve_host(&keep_while_awaited(&bill, false), &line).unwrap();
+        assert_eq!(placed.host.map(|h| h.node), Some("w-1".to_string()));
+        let refused = resolve_host(&keep_while_awaited(&bill, true), &line).unwrap_err();
+        assert_eq!(refused.reason, SLOT_KEPT);
+    }
+
+    #[test]
+    fn only_a_ready_review_that_blocks_a_delivery_asks_for_the_slot() {
+        const H1: &str = "1111111111111111111111111111111111111111";
+        const H2: &str = "2222222222222222222222222222222222222222";
+        const CAR: &str = "c0ffee00-0000-4000-8000-000000000000";
+        const RUN: &str = "5eed5eed-0000-4000-8000-000000000000";
+        let kept = vec!["reviewer".to_string(), "tenant-reviewer".to_string()];
+        let car = |status: &str, md: serde_json::Value| {
+            json!({"id": CAR, "kind": crate::regions::CAR_KIND, "metadata": {"branch": "feat/x"},
+                "steps": [{"title": crate::car::REVIEW, "spec_slug": crate::car::REVIEW_SLUG,
+                           "status": status, "metadata": md}]})
+        };
+        let held = |run: Option<&str>| {
+            json!({"agent_profile": "reviewer", "hold": "review required",
+                   "hold_sha": H1, "agent_run": run})
+        };
+        let verdict = |head: &str| {
+            json!({"id": RUN, "kind": "agent-run",
+                "metadata": {"review": {"car": CAR, "verdict": "changes", "reviewed_sha": head}}})
+        };
+        let asks = |packet: &serde_json::Value, run: Option<&serde_json::Value>| {
+            waits_for_kept_slot(&kept, packet, run)
+        };
+        assert!(asks(&car("ready", held(None)), None), "a first review");
+        let again = car("ready", held(Some(RUN)));
+        assert!(
+            asks(&again, Some(&verdict(H2))),
+            "a re-review of a new head"
+        );
+        assert!(
+            !asks(&again, Some(&verdict(H1))),
+            "CHANGES here owes a repair"
+        );
+        assert!(!asks(&again, None), "an unread run is not a review owed");
+        // Handed back without a verdict (review ae30b8b0): the step is ready
+        // and still names the run, which ended and wrote no review.
+        let undecided = ["closed", "cancelled"].map(
+            |status| json!({"id": RUN, "kind": "agent-run", "status": status, "metadata": {}}),
+        );
+        let claimed_again = car("active", held(Some(RUN)));
+        let mut reserved = again.clone();
+        reserved["steps"][0]["metadata"]["releaser"] = json!("agent-codex");
+        for run in &undecided {
+            assert!(asks(&again, Some(run)), "returned unread: {run}");
+            assert!(!asks(&claimed_again, Some(run)), "it is held: {run}");
+            assert!(!asks(&reserved, Some(run)), "it waits on its releaser");
+        }
+        // A run still open is a review at work, and a record that names no
+        // verdict is one the yard cannot judge (review 7e559d27).
+        for run in [
+            json!({"id": RUN, "kind": "agent-run", "status": "open", "metadata": {}}),
+            json!({"id": RUN, "kind": "agent-run", "status": "closed",
+                "metadata": {"review": {"car": CAR}}}),
+        ] {
+            assert!(!asks(&again, Some(&run)), "no review is owed: {run}");
+        }
+        let mut foreign = verdict(H1);
+        foreign["metadata"]["review"]["car"] = json!("another");
+        assert!(!asks(&again, Some(&foreign)), "a verdict on another car");
+        assert!(!asks(&car("active", held(None)), None), "a claimed review");
+        let unheld = car("ready", json!({"agent_profile": "reviewer"}));
+        assert!(!asks(&unheld, None), "an unheld car boards without one");
+        let other = |profile: &str, status: &str| {
+            json!({"id": CAR, "kind": "ops-request", "steps": [{"title": "Review", "status": status,
+                "metadata": {"agent_profile": profile}}]})
+        };
+        assert!(asks(&other("tenant-reviewer", "ready"), None));
+        assert!(!asks(&other("tenant-reviewer", "completed"), None));
+        assert!(!asks(&other("builder", "ready"), None));
     }
 
     // A REVIEW NEVER WAITS BEHIND A BUILD (backlog e88ca65c; David

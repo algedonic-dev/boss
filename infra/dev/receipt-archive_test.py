@@ -1414,6 +1414,181 @@ class ReceiptArchive(unittest.TestCase):
         roster = Path(__file__).with_name("control-files.txt").read_text().splitlines()
         self.assertEqual(roster.count("infra/dev/receipt-archive.py"), 1)
 
+    # --- the pass over the store (`dev-build roll-up`, ca0349c1) ----------
+
+    OTHER = ("7bfdc63f-47ee-45be-bfec-a37d3d04a8c3", "dev-build-00000000000000bb")
+
+    def other_run(self, root, opened):
+        """A second run's session with one exec pair, copied from the first's records."""
+        run, session = self.OTHER
+        for path in [p for p in root.iterdir() if ".exec-" in p.name]:
+            raw = path.read_bytes().replace(self.RUN.encode(), run.encode()).replace(
+                self.SESSION.encode(), session.encode())
+            self.replace_new(root / path.name.replace(self.SESSION, session), raw)
+        self.mod.save_record(root / (session + ".run-owner.json"),
+                             {"run": run, "session": session, "local_root": "/work/tree"})
+        self.age(root, session, opened)
+
+    def replace_new(self, path, raw):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+
+    def age(self, root, session, at):
+        when = datetime.datetime.fromisoformat(at).timestamp()
+        os.utime(root / (session + ".run-owner.json"), (when, when))
+
+    def pass_over(self, root, read, act="release", argv=(), now="2026-12-07T00:00:00Z"):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(self.mod, "jobs_get", read), \
+                mock.patch.object(self.mod, "utc_clock", lambda: datetime.datetime.fromisoformat(now)):
+            try:
+                code = self.mod.main(["roll-up", act, *argv], root=root)
+            except (ValueError, RuntimeError, OSError) as error:
+                return 75, [], str(error)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        return code, rows, err.getvalue()
+
+    def pass_fixture(self):
+        root, packet = self.roll_up_fixture()
+        self.exec_in(root, stdout=b"kept output\n")
+        self.retire(root)
+        self.age(root, self.SESSION, "2026-11-29T00:00:00Z")
+        return root, packet
+
+    def test_a_pass_plans_without_writing_and_releases_only_when_told_to(self):
+        root, packet = self.pass_fixture()
+        before = {path.name: path.read_bytes() for path in root.iterdir() if path.is_file()}
+        code, rows, _ = self.pass_over(root, self.jobs(packet), "plan")
+        self.assertEqual(code, 0)
+        self.assertEqual([(row["run"], row["files"]) for row in rows[:-1]], [(self.RUN, 2)])
+        self.assertEqual((rows[-1]["candidates"], rows[-1]["tried"], rows[-1]["next"]), (1, 1, None))
+        self.assertEqual({path.name: path.read_bytes() for path in root.iterdir() if path.is_file()}, before)
+        self.assertFalse((root / "archive").exists())
+
+        code, rows, _ = self.pass_over(root, self.jobs(packet))
+        self.assertEqual(code, 0)
+        self.assertEqual((rows[0]["action"], rows[0]["released"], rows[0]["retained"]), ("released", 2, {}))
+        self.assertEqual((rows[-1]["released"], rows[-1]["refused"]), (2, 0))
+        self.assertEqual(self.flat(root), {})
+        # A run whose receipts have all left is no candidate of a later pass.
+        self.assertEqual(self.pass_over(root, self.jobs(packet))[1][-1]["candidates"], 0)
+
+    def test_a_pass_names_each_refusal_and_goes_on_to_the_next_run(self):
+        root, packet = self.pass_fixture()
+        self.other_run(root, "2026-11-28T00:00:00Z")
+        mine = self.jobs(packet)
+
+        def read(path):
+            if self.OTHER[0] in path:
+                return 404, None
+            return mine(path)
+        code, rows, _ = self.pass_over(root, read)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["run"] for row in rows[:-1]], [self.OTHER[0], self.RUN], "oldest first")
+        self.assertIn("HTTP 404", rows[0]["refused"])
+        self.assertEqual((rows[-1]["refused"], rows[-1]["released"]), (1, 2))
+        self.assertEqual({name.partition(".exec-")[0] for name in self.flat(root)}, {self.OTHER[1]})
+
+    def test_a_pass_stops_at_its_bound_and_says_where_the_next_begins(self):
+        root, packet = self.pass_fixture()
+        self.other_run(root, "2026-11-30T00:00:00Z")
+        code, rows, _ = self.pass_over(root, self.jobs(packet), argv=["--runs", "1"])
+        self.assertEqual((code, [row["run"] for row in rows[:-1]]), (0, [self.RUN]))
+        self.assertEqual((rows[-1]["candidates"], rows[-1]["next"]), (2, self.OTHER[0]))
+        seen = []
+
+        def read(path):
+            seen.append(path)
+            return 404, None
+        code, rows, _ = self.pass_over(root, read, argv=["--from", self.OTHER[0]])
+        self.assertEqual([row["run"] for row in rows[:-1]], [self.OTHER[0]])
+        self.assertFalse([path for path in seen if self.RUN in path])
+        self.assertIsNone(rows[-1]["next"])
+        self.assertIn("no candidate now", self.pass_over(root, read, argv=["--from", self.RUN])[2])
+        # No time left is a pass that tries nothing and starts there again.
+        code, rows, _ = self.pass_over(root, read, argv=["--seconds", "0"])
+        self.assertEqual((code, len(rows), rows[-1]["tried"], rows[-1]["next"]), (0, 1, 0, self.OTHER[0]))
+
+    def test_a_pass_asks_nothing_of_a_session_too_young_to_have_closed_a_week_ago(self):
+        root, packet = self.pass_fixture()
+        self.age(root, self.SESSION, "2026-12-01T00:00:01Z")
+        code, rows, _ = self.pass_over(root, mock.Mock(side_effect=AssertionError("read")))
+        self.assertEqual((code, rows[-1]["candidates"], rows[-1]["too_young"]), (0, 0, 1))
+
+    def test_a_pass_ends_when_boss_does_not_answer(self):
+        """An outage is not a verdict on each run: nothing is judged after it."""
+        root, packet = self.pass_fixture()
+        self.other_run(root, "2026-11-30T00:00:00Z")
+        originals = self.flat(root)
+        for status in (0, 401, 403, 502, 503):
+            with self.subTest(status):
+                seen = []
+
+                def read(path):
+                    seen.append(path)
+                    return status, None
+                code, rows, err = self.pass_over(root, read)
+                self.assertEqual((code, len(seen)), (75, 1))
+                self.assertIn("HTTP %s" % status, err)
+                self.assertEqual(self.flat(root), originals)
+
+    def test_a_pass_ends_when_its_read_never_comes_back(self):
+        """Review 7db3b6bb F1: a door that times out or cannot start is silence too."""
+        root, packet = self.pass_fixture()
+        self.other_run(root, "2026-11-30T00:00:00Z")
+        originals = self.flat(root)
+        self.assertEqual(len(originals), 4)
+        through_the_door = self.mod.jobs_get
+        for silence in (subprocess.TimeoutExpired("boss-api", 120), OSError("no shell")):
+            with self.subTest(type(silence).__name__):
+                door = mock.Mock(side_effect=silence)
+                with mock.patch.object(self.mod, "door_read", door):
+                    code, rows, err = self.pass_over(root, through_the_door)
+                self.assertEqual((code, door.call_count, rows), (75, 1, []))
+                self.assertIn("the pass ends, 0 run(s) tried", err)
+                self.assertEqual(self.flat(root), originals)
+
+    def test_an_interrupted_pass_says_so_and_the_next_one_finishes_the_run(self):
+        root, packet = self.pass_fixture()
+        real, unlinked = self.mod.release_original, []
+
+        def one_then_stopped(*args):
+            if unlinked:
+                raise self.mod.Interrupted(signal.SIGTERM)
+            unlinked.append(args[1])
+            return real(*args)
+        with mock.patch.object(self.mod, "release_original", one_then_stopped):
+            code, rows, err = self.pass_over(root, self.jobs(packet))
+        self.assertEqual((code, rows), (128 + signal.SIGTERM, []))
+        self.assertIn("a later pass resumes there", err)
+        self.assertEqual(len(self.flat(root)), 1)
+        code, rows, _ = self.pass_over(root, self.jobs(packet))
+        self.assertEqual((rows[0]["resumed"], rows[0]["released"], rows[0]["absent"]), (True, 1, 1))
+        self.assertEqual(self.flat(root), {})
+
+    def test_a_session_without_an_owner_record_is_counted_and_kept(self):
+        root, packet = self.pass_fixture()
+        (root / (self.SESSION + ".run-owner.json")).unlink()
+        originals = self.flat(root)
+        code, rows, _ = self.pass_over(root, mock.Mock(side_effect=AssertionError("read")))
+        self.assertEqual((code, rows[-1]["candidates"], rows[-1]["unowned_sessions"]), (0, 0, 1))
+        self.assertEqual(self.flat(root), originals)
+
+    def test_the_jobs_port_reads_a_status_and_a_body_off_the_door(self):
+        def door(code, out, err=b""):
+            return lambda path: subprocess.CompletedProcess([path], code, out, err)
+        for said, expected in (
+                (door(0, b'{"id":"a"}', b"HTTP:200\n"), (200, {"id": "a"})),
+                (door(1, b"job not found", b"HTTP:404\n"), (404, None)),
+                (door(1, b'{"error":"no"}', b"boss-api: a warning\nHTTP:409\n"), (409, {"error": "no"})),
+                (door(7, b"", b"curl: (7)\n"), (0, None)),
+                (door(0, b'{"id":"a"}', b""), (0, None)),
+                (door(0, b"<html>", b"HTTP:200\n"), (200, None))):
+            with mock.patch.object(self.mod, "door_read", said):
+                self.assertEqual(self.mod.jobs_get("/api/jobs/x"), expected)
+
 
 def reshape(raw, change):
     record = json.loads(raw)

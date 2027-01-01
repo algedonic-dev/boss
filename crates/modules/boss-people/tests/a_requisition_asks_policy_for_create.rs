@@ -89,6 +89,14 @@ fn body(id: &str, department: &str, manager: &str, status: &str) -> serde_json::
 }
 
 async fn open(app: &Router, user: Option<&str>, body: &serde_json::Value) -> StatusCode {
+    answer(app, user, body).await.0
+}
+
+async fn answer(
+    app: &Router,
+    user: Option<&str>,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
     let mut req = Request::builder()
         .method("POST")
         .uri("/api/people/requisitions")
@@ -96,11 +104,16 @@ async fn open(app: &Router, user: Option<&str>, body: &serde_json::Value) -> Sta
     if let Some(user) = user {
         req = req.header("x-boss-user", user);
     }
-    app.clone()
+    let answered = app
+        .clone()
         .oneshot(req.body(Body::from(body.to_string())).unwrap())
         .await
-        .unwrap()
-        .status()
+        .unwrap();
+    let status = answered.status();
+    let said = axum::body::to_bytes(answered.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(said.to_vec()).unwrap())
 }
 
 async fn statuses(pool: &PgPool) -> Vec<(String, String)> {
@@ -421,4 +434,38 @@ async fn restating_an_existing_requisition_moves_only_its_status() {
     assert_eq!(events[1]["department"], "service");
     assert_eq!(events[1]["hiring_manager_id"], "emp-mgr-svc");
     assert_eq!(events[1]["status"], "interviewing");
+}
+
+/// A value the table refuses is the caller's mistake, named by its field
+/// and never by the database's own words (backlog 4d18fa73: a status
+/// outside the list answered 500 with the raw error).
+#[tokio::test]
+async fn a_value_the_table_refuses_is_a_400_that_names_its_field() {
+    let db = TestDb::new().await;
+    seed_hiring_managers(&db.pool).await;
+    let app = app(db.pool.clone(), defaults());
+    let admin = caller("emp-admin", "platform-admin");
+    let good = body("req-1", "hr", "emp-mgr-hr", "open");
+    for (field, value) in [("status", "pending"), ("location", "loc-nowhere")] {
+        let mut wrong = good.clone();
+        wrong[field] = value.into();
+        let (status, said) = answer(&app, Some(&admin), &wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {said}");
+        assert_eq!(
+            said,
+            format!("{field} is not a value a requisition can hold")
+        );
+    }
+    assert!(statuses(&db.pool).await.is_empty());
+    assert_eq!(open(&app, Some(&admin), &good).await, StatusCode::CREATED);
+
+    // The same on a requisition that is open already.
+    let mut wrong = good.clone();
+    wrong["status"] = "pending".into();
+    let (status, said) = answer(&app, Some(&admin), &wrong).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    assert_eq!(
+        statuses(&db.pool).await,
+        [("req-1".to_string(), "open".to_string())]
+    );
 }

@@ -14,7 +14,7 @@
 //! `<adapter>.<slot>` (`credential.rotate.lifecycle-observer`, which fills
 //! `current` on a first mint). The pod mounts that Secret whole and
 //! presents its adapter's [`PRESENTED_SLOT`]. Until the slot holds a value
-//! [`serve`] builds nothing and says so once. A slot that could not be read
+//! [`serve`] builds nothing and says so every period. A slot that could not be read
 //! is not an empty one: it ends [`serve`] with an error, and the pod's
 //! restart is the retry.
 //!
@@ -33,6 +33,16 @@
 //! the interval at which a watched root's evidence is due again, so a gap
 //! that long is one in which a new root could have gone a whole heartbeat
 //! with nothing filed for it.
+//!
+//! QUIET IS SAID (review 33812434 A2). A process that waits, and one whose
+//! lists are whole and whose roots are unchanged, each used to say nothing
+//! at all, so its log could not be told from a dead one's. Both now report
+//! every period: [`Pulse`] picks the reports worth a log line, one for each
+//! [`heartbeat`], and [`keep_beat`] dates a file on every one of them, which
+//! the pod's liveness probe reads. The file says the process still goes
+//! round; whether its reads succeed is what the log says. A list of many
+//! pages dates it at each page, since it can outlast the probe's patience
+//! while it does nothing wrong.
 //!
 //! WHAT IT DOES NOT DO, as of 2026-12-16. The overdue alarm reaches only
 //! the pod's log: the observer's credential opens three operations at the
@@ -104,8 +114,7 @@ impl CredentialSlot for MountedSlot {
 /// What [`serve`] tells its caller as it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Served {
-    /// The slot holds no value, so nothing is built. Said once for each
-    /// stretch of waiting, not every period.
+    /// The slot holds no value, so nothing is built. Said every period.
     Waiting,
     /// A program was built on the slot's value and is running.
     Started,
@@ -149,23 +158,18 @@ where
     F: FnMut(String, Until<'a>) -> Fut,
     Fut: Future<Output = Result<(), Unserved>>,
 {
-    let mut waiting = false;
     loop {
         if *stop.borrow() {
             return Ok(());
         }
         let Some(presented) = slot.read().await.map_err(Unserved::Unreadable)? else {
-            if !waiting {
-                say(Served::Waiting);
-                waiting = true;
-            }
+            say(Served::Waiting);
             let mut told = stop.clone();
             tokio::select! {
                 () = stopped(&mut told) => return Ok(()),
                 () = tokio::time::sleep(every) => continue,
             }
         };
-        waiting = false;
         let (seen, change) = oneshot::channel();
         let until: Until<'a> = Box::pin({
             let mut told = stop.clone();
@@ -218,6 +222,58 @@ async fn changed<S: CredentialSlot>(
     }
 }
 
+/// Which of a run of like reports is worth a log line: the first, and one
+/// again each time `every` has passed since the last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pulse {
+    every: Duration,
+    said: Option<DateTime<Utc>>,
+}
+
+impl Pulse {
+    /// Due at once, and then once for each [`heartbeat`] of `max_age`.
+    pub fn new(max_age: Duration) -> Self {
+        Self {
+            every: heartbeat(max_age),
+            said: None,
+        }
+    }
+
+    /// Whether a report told at `at` is to be said; if so, it counts as said.
+    pub fn due(&mut self, at: DateTime<Utc>) -> bool {
+        let due = self.said.is_none_or(|said| at - said >= self.every);
+        if due {
+            self.said = Some(at);
+        }
+        due
+    }
+
+    /// Something else was said, so the next like report is news again.
+    pub fn restart(&mut self) {
+        self.said = None;
+    }
+}
+
+/// Write `file` anew each time `beats` is told something, until its sender
+/// is gone. A write that fails is told to `failed` and tried again at the
+/// next beat: the file then grows old, which is what its reader looks for.
+pub async fn keep_beat(
+    file: &Path,
+    mut beats: watch::Receiver<()>,
+    failed: impl Fn(std::io::Error),
+) {
+    while beats.changed().await.is_ok() {
+        if let Err(e) = beat(file).await {
+            failed(e);
+        }
+    }
+}
+
+/// Date `file` now, creating it if it is not there.
+pub async fn beat(file: &Path) -> std::io::Result<()> {
+    tokio::fs::write(file, b"beat\n").await
+}
+
 /// How long the program has gone without a whole list of its unfinished
 /// launches (review b415f319 F1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +296,10 @@ pub enum ListNote {
         since: DateTime<Utc>,
         overdue: bool,
     },
+    /// A list is still arriving, page by page. Not whole yet, so it dates
+    /// nothing, and one that goes on past the same gap is as overdue as one
+    /// that failed.
+    Underway { since: DateTime<Utc>, overdue: bool },
 }
 
 impl Listing {
@@ -270,6 +330,10 @@ impl Listing {
                     overdue: at - self.whole_at >= self.overdue_after,
                 })
             }
+            Report::Paged => Some(ListNote::Underway {
+                since: self.whole_at,
+                overdue: at - self.whole_at >= self.overdue_after,
+            }),
             Report::Started(_) | Report::Round(..) | Report::Ended(_) => None,
         }
     }

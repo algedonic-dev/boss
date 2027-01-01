@@ -108,6 +108,23 @@ impl RegistryRoles {
 }
 
 impl RegistryRoles {
+    /// Every registered id whose row holds `role`, sorted: agents,
+    /// automations and active people. A family's members and an agent's
+    /// aliases answer through their one row, so only the row is named.
+    pub fn holders(&self, role: &str) -> Result<Vec<String>, RoleLookupError> {
+        let mut held = Vec::new();
+        for (row, aliases, people) in &self.rows {
+            let id = record(row)?.actor_id;
+            if matches_actor(row, &id, *aliases, *people)?
+                && record(row)?.role.as_deref() == Some(role)
+            {
+                held.push(id);
+            }
+        }
+        held.sort();
+        Ok(held)
+    }
+
     pub fn lookup(&self, actor: &str) -> Result<Option<RoleRecord>, RoleLookupError> {
         let mut found = Vec::new();
         for (row, aliases, people) in &self.rows {

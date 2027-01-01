@@ -593,6 +593,146 @@ fn bootstrap_kind(
         .to_string();
     info!(kind = %target.kind, %job_id, "Job opened");
 
+    let walked = walk_packet(client, api_base, headers, &job_id, target, dev, signer);
+    match walked {
+        Ok(()) => {
+            info!(kind = %target.kind, "publish complete");
+            Ok(())
+        }
+        // A walk that may not sign leaves its packet for the reviewer
+        // it names: there the open packet is the point.
+        Err(refusal) if !dev => Err(refusal),
+        Err(refusal) => Err(
+            match end_refused_walk(client, api_base, headers, &target.kind, &job_id, &refusal) {
+                Ok(WalkEnding::Cancelled) => {
+                    refusal.context(format!("workflow-design packet {job_id} cancelled"))
+                }
+                Ok(WalkEnding::AlreadyEnded(status)) => refusal.context(format!(
+                    "workflow-design packet {job_id} already ended with status {status}"
+                )),
+                Ok(WalkEnding::Published(version)) => refusal.context(format!(
+                    "workflow {} v{version} is live from workflow-design packet {job_id}; packet left untouched",
+                    target.kind
+                )),
+                Err(e) => refusal.context(format!(
+                    "could not confirm a safe end for workflow-design packet {job_id}: {e:#}"
+                )),
+            },
+        ),
+    }
+}
+
+/// The key an ended walk leaves on its packet: what refused it.
+const WALK_REFUSED_KEY: &str = "walk_refused";
+
+enum WalkEnding {
+    Cancelled,
+    AlreadyEnded(String),
+    Published(i64),
+}
+
+/// End the packet of a walk that was refused. Nobody else will: a retry
+/// opens a packet of its own, and completing this one's `publish` step
+/// later would publish an old spec over whatever is live by then. Two
+/// such packets stood open at `publish` (aa549596 for two weeks) before
+/// this (backlog 6c9e0a57).
+///
+/// The registry write can land before the packet write or its answer
+/// (review 8df28ce1 F1). Read the live row before touching the packet.
+/// If it names this job as its author, leave the packet for settlement.
+/// Otherwise a cancellation records its reason first and re-reads the
+/// packet before ending it.
+fn end_refused_walk(
+    client: &impl BlockingHttp,
+    api_base: &str,
+    headers: &reqwest::header::HeaderMap,
+    kind: &str,
+    job_id: &str,
+    refusal: &anyhow::Error,
+) -> Result<WalkEnding> {
+    let (provenance, live) = active_kind(client, api_base, headers, kind)
+        .with_context(|| format!("could not read live workflow {kind}; packet left untouched"))?;
+    if provenance != Provenance::Missing {
+        anyhow::ensure!(
+            live["kind"].as_str() == Some(kind),
+            "live workflow read did not identify {kind}; packet left untouched"
+        );
+        match live.get("authoring_job_id") {
+            Some(Value::String(author)) if author == job_id => {
+                let version = live["version"]
+                    .as_i64()
+                    .context("live authored workflow lacks its version; packet left untouched")?;
+                return Ok(WalkEnding::Published(version));
+            }
+            Some(Value::Null) => {}
+            Some(Value::String(author)) if uuid::Uuid::parse_str(author).is_ok() => {}
+            _ => anyhow::bail!(
+                "live workflow {kind} has unreadable provenance; packet left untouched"
+            ),
+        }
+    }
+    let url = jobs_url(api_base, &format!("/api/jobs/{job_id}"));
+    let read = || -> Result<Value> {
+        let resp = client.get(&url).headers(headers.clone()).send()?;
+        if !resp.status().is_success() {
+            anyhow::bail!("GET {url} → {}", resp.status());
+        }
+        Ok(resp.json()?)
+    };
+    let read_status = |job: &Value| -> Result<String> {
+        job["status"]
+            .as_str()
+            .map(str::to_owned)
+            .context("workflow-design packet read lacked a status")
+    };
+    let status = read_status(&read()?)?;
+    if status != "open" {
+        return Ok(WalkEnding::AlreadyEnded(status));
+    }
+    let md_url = format!("{url}/metadata");
+    let resp = client
+        .patch(&md_url)
+        .headers(headers.clone())
+        .json(&json!({ WALK_REFUSED_KEY: format!("{refusal:#}") }))
+        .send()?;
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "PATCH {md_url} → {} {}",
+            resp.status(),
+            resp.text().unwrap_or_default()
+        );
+    }
+    let mut job = read()?;
+    let status = read_status(&job)?;
+    if status != "open" {
+        return Ok(WalkEnding::AlreadyEnded(status));
+    }
+    job["status"] = json!("cancelled");
+    let resp = client
+        .put(&url)
+        .headers(headers.clone())
+        .json(&job)
+        .send()?;
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "PUT {url} → {} {}",
+            resp.status(),
+            resp.text().unwrap_or_default()
+        );
+    }
+    Ok(WalkEnding::Cancelled)
+}
+
+/// Walk an opened `workflow-design` packet's steps to its publish.
+fn walk_packet(
+    client: &impl BlockingHttp,
+    api_base: &str,
+    headers: &reqwest::header::HeaderMap,
+    job_id: &str,
+    target: &WorkflowSpec,
+    dev: bool,
+    signer: &str,
+) -> Result<()> {
     // 2. List the Job's steps. The materializer expanded the four
     //    tiers into four steps; we walk them in sort_order.
     let steps_url = jobs_url(api_base, &format!("/api/jobs/{job_id}/steps"));
@@ -634,7 +774,7 @@ fn bootstrap_kind(
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("step missing id"))?;
         let step_kind = step.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        let current = current_step(client, api_base, headers, &job_id, step_id)?;
+        let current = current_step(client, api_base, headers, job_id, step_id)?;
         let status = current
             .as_ref()
             .and_then(|s| s.get("status"))
@@ -652,12 +792,11 @@ fn bootstrap_kind(
         // validated against.
         let step = current.as_ref().unwrap_or(step);
         walk_step(
-            client, api_base, headers, &job_id, step_id, step_kind, step, target, dev, signer,
+            client, api_base, headers, job_id, step_id, step_kind, step, target, dev, signer,
         )
         .with_context(|| format!("walk_step `{step_kind}` ({step_id})"))?;
     }
 
-    info!(kind = %target.kind, "publish complete");
     Ok(())
 }
 

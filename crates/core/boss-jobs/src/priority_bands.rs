@@ -240,12 +240,18 @@ mod pg {
     }
 
     const COLUMNS: &str = "name, version, status, label, floor, \"default\", meaning, \
-         outranks_standard, triggers_escalation, first_dispatch_guard, migrates_from, created_at";
+         outranks_standard, triggers_escalation, first_dispatch_guard, migrates_from, created_at, \
+         expires_after_hours, max_open";
 
     fn row_of(row: &sqlx::postgres::PgRow) -> Result<PriorityBandSpec, PriorityBandError> {
         let number = |column: &str| -> Result<u16, PriorityBandError> {
             let n: i32 = row.try_get(column).map_err(storage)?;
             u16::try_from(n).map_err(|_| storage(format!("{column} {n} is not a priority")))
+        };
+        let optional = |column: &str| -> Result<Option<u16>, PriorityBandError> {
+            let n: Option<i32> = row.try_get(column).map_err(storage)?;
+            n.map(|n| u16::try_from(n).map_err(|_| storage(format!("{column} {n} is not a count"))))
+                .transpose()
         };
         let status: String = row.try_get("status").map_err(storage)?;
         let migrates: serde_json::Value = row.try_get("migrates_from").map_err(storage)?;
@@ -261,6 +267,8 @@ mod pg {
                 outranks_standard: row.try_get("outranks_standard").map_err(storage)?,
                 triggers_escalation: row.try_get("triggers_escalation").map_err(storage)?,
                 first_dispatch_guard: row.try_get("first_dispatch_guard").map_err(storage)?,
+                expires_after_hours: optional("expires_after_hours")?,
+                max_open: optional("max_open")?,
                 migrates_from: serde_json::from_value(migrates).map_err(storage)?,
             },
             created_at: row.try_get("created_at").map_err(storage)?,
@@ -349,7 +357,7 @@ mod pg {
             let b = &spec.band;
             sqlx::query(&format!(
                 "INSERT INTO priority_bands ({COLUMNS}) \
-                 VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+                 VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
             ))
             .bind(&b.name)
             .bind(b.version)
@@ -362,6 +370,8 @@ mod pg {
             .bind(b.first_dispatch_guard)
             .bind(serde_json::to_value(&b.migrates_from).map_err(storage)?)
             .bind(spec.created_at)
+            .bind(b.expires_after_hours.map(i32::from))
+            .bind(b.max_open.map(i32::from))
             .execute(&mut *tx)
             .await
             .map_err(storage)?;

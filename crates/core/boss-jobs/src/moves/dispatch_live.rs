@@ -35,6 +35,43 @@ impl DispatchContext {
     }
 }
 
+/// A RUN READ BETWEEN TWO WRITES OF ONE DISPATCH, whose move is not to be
+/// judged yet (backlog 05228b0a; 5 of the 11 moves the map could not vouch
+/// for in the day to 2026-12-31T17:19Z). `rows` are the reading's own rows
+/// of this run. Either it is closing: its ending is recorded and the packet
+/// is still open, or the open and the closed list both hold it. Or it is
+/// being filed: nobody has started it and its step does not name it yet. A
+/// run that HAS been started is never held here, so one whose step never
+/// named it is still judged, and refused.
+pub fn half_written(rows: &[&(Job, Vec<Step>)], named_by_its_step: Option<bool>) -> bool {
+    let done = |steps: &[Step], of: &dyn Fn(&Step) -> bool| {
+        steps
+            .iter()
+            .any(|s| of(s) && s.status == StepStatus::Completed)
+    };
+    let Some((_, steps)) = rows.iter().find(|(j, _)| j.status == JobStatus::Open) else {
+        return false;
+    };
+    let closing = rows.iter().any(|(j, _)| j.status != JobStatus::Open)
+        || done(steps, &|s| s.metadata.get("outcome_kind").is_some());
+    let started = steps.iter().any(|s| {
+        s.spec_slug.as_deref() == Some("building")
+            && matches!(s.status, StepStatus::Active | StepStatus::Completed)
+    });
+    closing || (named_by_its_step == Some(false) && !started)
+}
+
+/// Whether the step `run` was filed on names it; `None` when the run names
+/// no step of `parent`, which is not a write that is still to come.
+pub fn named_by_its_step(run: &Job, parent_steps: &[Step]) -> Option<bool> {
+    let slug = run.metadata.get("step")?.as_str()?;
+    let step = parent_steps
+        .iter()
+        .find(|s| s.spec_slug.as_deref() == Some(slug))?;
+    let named = step.metadata.get("agent_run").and_then(|v| v.as_str());
+    Some(named == Some(run.id.to_string().as_str()))
+}
+
 /// Judge complete original rows, using the existing agent-resolution
 /// contract. This records a claim already made; it grants no authority.
 pub fn dispatch_context(
@@ -89,11 +126,20 @@ pub fn dispatch_context(
     {
         return refused("the source agent contract is human-only or refused");
     }
+    // A builder step on a packet whose deliverable is in a tenant's
+    // repository runs as the tenant builder: the dispatch door's own rule.
+    let tenant = agent.profile == "builder"
+        && crate::agent_spec::declared_tenant_repo(&parent.metadata).is_some();
+    let contract = if tenant {
+        crate::agent_spec::TENANT_BUILDER_PROFILE
+    } else {
+        agent.profile.as_str()
+    };
     if run
         .metadata
         .get("profile")
         .and_then(serde_json::Value::as_str)
-        != Some(agent.profile.as_str())
+        != Some(contract)
     {
         return refused("the run profile does not match the original step contract");
     }

@@ -270,6 +270,20 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
         "suspend-a-chore",
         "suspend-a-chore: FAILED — the patch was accepted, and cronjob boss/boss-search-reindex reads back spec.suspend false, not true — NOT proven. Read it again with plan-a-chore-suspend",
     ),
+    // rebuild-a-damaged-index (backlog 8eb77136): the request it runs under,
+    // the program's own last line, and a rebuild whose read-back is missing.
+    (
+        "rebuild-a-damaged-index",
+        "rebuild-a-damaged-index: ops-request 0f0e0d0c-0000-4000-8000-000000000077 asks for public.event_outbox_pkey under plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ),
+    (
+        "rebuild-a-damaged-index",
+        "read-back passed: public.event_outbox_pkey",
+    ),
+    (
+        "rebuild-a-damaged-index",
+        "rebuild-a-damaged-index: FAILED: the rebuild of public.event_outbox_pkey answered 0 without its read-back, so it is NOT proven",
+    ),
     // set-longhorn-drain-policy (backlog 46584350), at the head so it
     // does not share the tail line with the volume-replicas car: the
     // plan-still-holds line, Longhorn's acceptance of the patch, and the
@@ -630,6 +644,24 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
     (
         "grant-lifecycle-observer",
         "grant-lifecycle-observer: FAILED — the grant door acknowledged CREATING the grant on this run's second POST (HTTP 201 granted, approved by emp-david), so it is recorded as created, but it is NOT proven: reading it back answered nothing, transport exit 7, where a standing grant of automation:observer:factory-loop for factory-loop answers HTTP 200 already-granted naming them. This run's first POST answered nothing, transport exit 7",
+    ),
+    // publish-factory-seats (backlog 37e71bb1): the plan-still-holds line, the
+    // door's own word that it published, and a read-back that found nothing.
+    (
+        "publish-factory-seats",
+        "publish-factory-seats: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — publishing",
+    ),
+    (
+        "publish-factory-seats",
+        "the door answered HTTP 200: revision 4 published",
+    ),
+    (
+        "publish-factory-seats",
+        "the door answered the second POST HTTP 200: the first did not land and this one published; reading it back",
+    ),
+    (
+        "publish-factory-seats",
+        "publish-factory-seats: FAILED — the publication is NOT proven: reading it back answered nothing, transport exit 7 (), where a published revision answers HTTP 409 naming a newest revision at or past 4. This run's POST answered HTTP 200",
     ),
     // reboot-node (backlog 1695feb6): the plan-still-holds line before the
     // reboot, talosctl's acceptance (what a verb reading its exit code
@@ -1057,6 +1089,16 @@ const NOT_EFFECTS: &[(&str, &str)] = &[
     (
         "set-volume-node-selector",
         "set-volume-node-selector: FAILED — the patch was ACKNOWLEDGED but its read-back is NOT proven — for 60s after the server accepted it, pvc-93e11a6e-6999-41a8-9df3-622f36b7ff56 read nodeSelector [\"dev-build\"], not the approved [\"durable\"] (another writer, or a read that lags); inspect the live selector by rendering plan-a-volume-node-selector before any fresh approval",
+    ),
+    // disable-volume-data-locality (backlog 8f4ddc51): its
+    // plan-still-holds line, and an accepted patch Longhorn did not follow.
+    (
+        "disable-volume-data-locality",
+        "disable-volume-data-locality: plan 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef still holds — setting dataLocality of pvc-dd7b5ac3-884e-485f-8c73-92b87ce77091 to disabled",
+    ),
+    (
+        "disable-volume-data-locality",
+        "disable-volume-data-locality: FAILED — the patch was ACKNOWLEDGED but its effect is NOT proven — 90s after the server accepted it, pvc-dd7b5ac3-884e-485f-8c73-92b87ce77091 read dataLocality disabled, state attached, robustness healthy, replicas pvc-dd7b5ac3-884e-485f-8c73-92b87ce77091-r-26284344 (healthy), pvc-dd7b5ac3-884e-485f-8c73-92b87ce77091-r-57afe3cd (unplaced), not its signed healthy replica(s) alone; nothing was deleted here; inspect the live volume by rendering plan-a-volume-data-locality before any fresh approval",
     ),
 ];
 

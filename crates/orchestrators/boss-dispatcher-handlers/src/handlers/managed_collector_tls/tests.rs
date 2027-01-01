@@ -892,6 +892,29 @@ async fn an_owner_whose_lock_file_is_gone_is_refused_at_its_next_use() {
         assert!(!root.join(format!("request-{request}.json")).exists());
     }
 }
+/// An installation bound to its original, for the CREATE journal's own tests.
+pub(super) async fn launch_group_fixture() -> installation::FileBoundStore {
+    file_fixture("birth:launch-group").await.0
+}
+/// An installation bound to its original, and its protected root, so a test
+/// of the retained launch admission can see every file it left (68e53553 S4).
+pub(super) async fn launch_admission_fixture() -> (installation::FileBoundStore, std::path::PathBuf)
+{
+    let (bound, _, _, _, root, _, _) = file_fixture("birth:launch-admission").await;
+    (bound, root)
+}
+/// An installation bound to its original, for the TLS Secret's swap journal:
+/// the store, its protected root, and the two ports it was opened with, so a
+/// test can reopen the root as a restarted broker would (68e53553 S4).
+pub(super) async fn mutation_fixture() -> (
+    installation::FileBoundStore,
+    std::path::PathBuf,
+    std::sync::Arc<dyn SecretStore>,
+    std::sync::Arc<dyn installation::PodReader>,
+) {
+    let (bound, store, _, reader, root, _, _) = file_fixture("birth:mutation").await;
+    (bound, root, store, reader)
+}
 async fn serving_owner_fixture() -> installation::ServingOwner {
     let (bound, _, _, _, _, _, _) = file_fixture("birth:collection-owner").await;
     bound.serving_owner().await.unwrap()
@@ -927,13 +950,13 @@ async fn metadata_custody_requires_the_actual_selected_installation_owner() {
         bound.metadata_directory(copied_owner).await.is_err(),
         "copied UUID/head/native originals do not supply the original OS lock"
     );
-    let (directory, uid, retained_owner) = bound.metadata_directory(owner.clone()).await.unwrap();
-    let metadata = directory.metadata().unwrap();
+    let directory = bound.metadata_directory(owner.clone()).await.unwrap();
+    let metadata = directory.read(|d| d.metadata().unwrap()).unwrap();
     assert!(metadata.is_dir());
-    assert_eq!(metadata.uid(), uid);
+    assert_eq!(metadata.uid(), directory.owner());
     assert_eq!(metadata.mode() & 0o777, 0o700);
     assert_eq!(
-        retained_owner.original().installation,
+        directory.serving_owner().original().installation,
         owner.original().installation
     );
     let replacement = boss_testing::scratch_dir("metadata-path-replacement");
@@ -956,7 +979,7 @@ async fn metadata_custody_requires_the_actual_selected_installation_owner() {
     std::fs::create_dir(&selected[0]).unwrap();
     // mode-bits-ok: this is a private fixture directory, never an executable.
     std::fs::set_permissions(&selected[0], std::fs::Permissions::from_mode(0o700)).unwrap();
-    let old = directory.metadata().unwrap();
+    let old = directory.read(|d| d.metadata().unwrap()).unwrap();
     assert_eq!(
         (old.dev(), old.ino()),
         (
@@ -971,13 +994,18 @@ async fn metadata_custody_requires_the_actual_selected_installation_owner() {
         bound.metadata_directory(owner.clone()).await.is_err(),
         "a held lock does not stand in for lost custody"
     );
+    assert!(
+        directory.read(|_| ()).is_err(),
+        "a directory already handed back is not read under lost custody"
+    );
     std::fs::rename(&moved_head, &head).unwrap();
+    directory.read(|_| ()).unwrap();
     drop(owner);
     assert!(
         bound.serving_owner().await.is_err(),
         "the owner handed back with the directory still holds the installation"
     );
-    drop(retained_owner);
+    drop(directory);
     bound.serving_owner().await.unwrap();
 }
 /// Ported from the saved ref feat/verify-managed-issuer-publication at
@@ -989,7 +1017,7 @@ async fn metadata_custody_requires_the_actual_selected_installation_owner() {
 #[tokio::test]
 async fn installed_metadata_reader_holds_selected_custody_and_original_descriptor() {
     use crate::launch_controller::managed_cache::scope::{self, BrokerRecords};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let (bound, _, _, _, root, _, _) = file_fixture("birth:installed-metadata").await;
     let owner = bound.serving_owner().await.unwrap();
     let foreign = serving_owner_fixture().await;
@@ -1002,28 +1030,13 @@ async fn installed_metadata_reader_holds_selected_custody_and_original_descripto
     let records = scope::FileRecords::from_installation(&bound, owner.clone())
         .await
         .unwrap();
-    let (mut record, _, _, _, request) = scope::tests::fixture();
+    let (record, _, _, _, request) = scope::tests::fixture();
     assert!(
         records.read(request.run).await.is_err(),
         "metadata custody cannot invent issuer installation"
     );
     let metadata_root = root.join("managed-metadata");
-    let uid = std::fs::metadata(&root).unwrap().uid();
-    record.store_root = root.join("existing-qualified-cache");
-    record.owner = uid;
-    let installation = serde_json::json!({"schema":1,"bindings":record.installed,"store_root":root.join("existing-qualified-cache"),"owner":uid});
-    for (name, value) in [
-        ("installation.json".to_owned(), installation),
-        (
-            format!("{}.json", request.run),
-            serde_json::to_value(&record).unwrap(),
-        ),
-    ] {
-        let path = metadata_root.join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        // mode-bits-ok: a private record of the fixture, never an executable.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    write_launch_records(&root, request.run);
     let read = records.read(request.run).await.unwrap();
     assert_eq!(read.prepared.run, request.run.to_string());
     assert_eq!(read.installed, record.installed);
@@ -1047,6 +1060,158 @@ async fn installed_metadata_reader_holds_selected_custody_and_original_descripto
     );
     drop(records);
     bound.serving_owner().await.unwrap();
+}
+/// One run's launch records, its collection plan and the installation they
+/// name, written privately into the installation's records directory.
+fn write_launch_records(root: &std::path::Path, run: uuid::Uuid) {
+    use crate::launch_controller::managed_cache::scope;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (mut record, _, _, _, request) = scope::tests::fixture();
+    assert_eq!(request.run, run);
+    let uid = std::fs::metadata(root).unwrap().uid();
+    record.store_root = root.join("existing-qualified-cache");
+    record.owner = uid;
+    let installation = serde_json::json!({"schema":1,"bindings":record.installed,"store_root":root.join("existing-qualified-cache"),"owner":uid});
+    for (name, value) in [
+        ("installation.json".to_owned(), installation),
+        (
+            format!("{run}.json"),
+            serde_json::to_value(&record).unwrap(),
+        ),
+        (
+            format!("collection-{run}.json"),
+            serde_json::json!({"plan": run}),
+        ),
+    ] {
+        let path = root.join("managed-metadata").join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        // mode-bits-ok: a private record of the fixture, never an executable.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+/// A held installation's launch-record reader, for the managed cache's own
+/// tests: the installation (to ask whether it is still served), the reader,
+/// which holds its serving owner, and the records directory's path
+/// (68e53553 S4, the stop proof's capture).
+pub(crate) async fn installed_records(
+    birth: &str,
+) -> (
+    installation::FileBoundStore,
+    crate::launch_controller::managed_cache::scope::FileRecords,
+    std::path::PathBuf,
+) {
+    let (bound, _, _, _, root, _, _) = file_fixture(birth).await;
+    let owner = bound.serving_owner().await.unwrap();
+    let records = crate::launch_controller::managed_cache::scope::FileRecords::from_installation(
+        &bound, owner,
+    )
+    .await
+    .unwrap();
+    (bound, records, root.join("managed-metadata"))
+}
+/// Review 87168992 F1 (68e53553): a reader of the launch records re-checked
+/// only its own directory, never whether the owner it held was still the
+/// installation's. After the serving lock was unlinked or replaced, or the
+/// custody head was lost, it went on reading; after a replacement a second
+/// broker took the installation and both read one run's record. A read is a
+/// use of the root like any other, and is refused like one.
+#[tokio::test]
+async fn a_launch_record_reader_is_refused_once_its_installation_is_lost() {
+    use crate::launch_controller::managed_cache::scope::{self, BrokerRecords};
+    use std::os::unix::fs::MetadataExt;
+    for loss in ["unlinked", "replaced", "custody-head"] {
+        let (bound, store, _, reader, root, _, _) = file_fixture("birth:lost-reader").await;
+        let owner = bound.serving_owner().await.unwrap();
+        let records = scope::FileRecords::from_installation(&bound, owner)
+            .await
+            .unwrap();
+        let (_, _, _, _, request) = scope::tests::fixture();
+        write_launch_records(&root, request.run);
+        records.read(request.run).await.unwrap();
+        records
+            .read_collection::<serde_json::Value>(request.run)
+            .await
+            .unwrap();
+        match loss {
+            "unlinked" => lose_serving_lock(&root, false),
+            "replaced" => lose_serving_lock(&root, true),
+            _ => std::fs::remove_file(root.join("custody-head.json")).unwrap(),
+        }
+        assert!(records.read(request.run).await.is_err(), "{loss}");
+        assert!(
+            records
+                .read_collection::<serde_json::Value>(request.run)
+                .await
+                .is_err(),
+            "{loss}"
+        );
+        if loss != "replaced" {
+            continue;
+        }
+        // A broker that opens the root now pins the replacement and serves
+        // the installation. Only one of the two may read the run's record.
+        let uid = std::fs::metadata(&root).unwrap().uid();
+        let second = installation::FileBoundStore::open(&root, uid, store, reader).unwrap();
+        let second_owner = second.serving_owner().await.unwrap();
+        let second_records = scope::FileRecords::from_installation(&second, second_owner)
+            .await
+            .unwrap();
+        assert_eq!(
+            second_records.read(request.run).await.unwrap().prepared.run,
+            request.run.to_string()
+        );
+        assert!(
+            records.read(request.run).await.is_err(),
+            "two brokers read one run's launch record"
+        );
+    }
+}
+/// Review 87168992 F3 (68e53553): two guards of the held reader had no test.
+/// The records directory is judged again at each read, so one opened to
+/// others after the reader took it is refused; and a nil run is refused
+/// before any file is opened.
+#[tokio::test]
+async fn a_held_launch_record_reader_refuses_an_opened_directory_and_a_nil_run() {
+    use crate::launch_controller::managed_cache::scope::{self, BrokerRecords};
+    use crate::launch_metadata::CacheError;
+    use std::os::unix::fs::PermissionsExt;
+    let (bound, _, _, _, root, _, _) = file_fixture("birth:opened-records").await;
+    let owner = bound.serving_owner().await.unwrap();
+    let records = scope::FileRecords::from_installation(&bound, owner)
+        .await
+        .unwrap();
+    let (_, _, _, _, request) = scope::tests::fixture();
+    write_launch_records(&root, request.run);
+    let (record, plan) = records
+        .read_collection::<serde_json::Value>(request.run)
+        .await
+        .unwrap();
+    assert_eq!(record.prepared.run, request.run.to_string());
+    assert_eq!(plan, serde_json::json!({"plan": request.run}));
+    assert_eq!(
+        records
+            .read_collection::<serde_json::Value>(uuid::Uuid::nil())
+            .await
+            .err(),
+        Some(CacheError::InvalidBinding)
+    );
+    assert_eq!(
+        records.read(uuid::Uuid::nil()).await.err(),
+        Some(CacheError::InvalidBinding)
+    );
+    let directory = root.join("managed-metadata");
+    // mode-bits-ok: deliberate permission drift of a private directory, never an executable.
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(records.read(request.run).await.is_err());
+    assert!(
+        records
+            .read_collection::<serde_json::Value>(request.run)
+            .await
+            .is_err()
+    );
+    // mode-bits-ok: the private mode restored, never an executable.
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    records.read(request.run).await.unwrap();
 }
 #[tokio::test]
 async fn missing_current_custody_never_falls_back_to_the_genesis_owner() {

@@ -1,0 +1,29 @@
+# An urgent item whose work has landed and owes only its proof in
+# production is lowered to standard, and goes back when the proof fails
+# or work returns (backlog 0e13e3b4, first part; decided by David
+# 2026-12-29).
+#
+# THE CASE. 740b25b2 stood urgent with nothing left to build: its one
+# car had landed, and its probe needed a build longer than four hours.
+# Urgent-first went on putting it ahead of work that could be done.
+#
+# THE ARGS ARE THE DECLARATION:
+#   - priorities: which bands are read. Nothing else is lowered.
+#   - to: 200, the standard band's own number.
+# What counts as "only its proof" is the handler's module doc.
+[[rule]]
+name = "an-urgent-item-owing-only-its-proof-is-lowered"
+why = """
+A CROSS-PROTOCOL TIMER: whether an item still owes work is read from its
+cars, their probes and its runs, and no one event says that the last of
+them came to rest. A Workflow definition can order an item's steps; it
+cannot see the packets that build it. It adds no routing: it moves one
+field through the priority door, once down and once back, and never over
+a move someone else made since.
+"""
+version = 2
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+schedule = { cadence = "hourly", anchor_date = "2026-12-30" }
+[[rule.do]]
+handler = "jobs.proof_only_priority"
+args = { priorities = "\"critical\"", to = "200" }

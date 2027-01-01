@@ -36,6 +36,7 @@ const ROLE: &str = "factory-observer-reads-seat-pods";
 const CREDENTIAL_SECRET: &str = "lifecycle-observer-credential";
 const MACHINE_TOKEN_SECRET: &str = "boss-machine-token";
 const BINARY: &str = "boss-factory-observer";
+const BEAT_ENV: &str = "BOSS_OBSERVER_BEAT_FILE";
 const LABEL: &str = "boss/boss-factory-observer.yaml";
 
 fn items<'a>(node: &'a Node, key: &str) -> Vec<&'a Node> {
@@ -161,6 +162,18 @@ fn findings(estate: &Estate) -> Vec<String> {
             return out;
         }
     };
+    // One observer, never two for the length of a roll: each would file
+    // every heartbeat for every root (review 33812434 A4).
+    let spec = |path: &[&str]| deployment.root.path(path).and_then(Node::str);
+    if spec(&["spec", "replicas"]) != Some("1")
+        || spec(&["spec", "strategy", "type"]) != Some("Recreate")
+    {
+        out.push(format!(
+            "{}: must declare replicas: 1 and strategy Recreate — a second observer files \
+             every heartbeat twice",
+            deployment.label()
+        ));
+    }
     let Some(pod) = deployment.pod_spec() else {
         out.push(format!("{}: no pod spec", deployment.label()));
         return out;
@@ -250,6 +263,19 @@ fn findings(estate: &Estate) -> Vec<String> {
             deployment.label()
         ));
     }
+    // A secretKeyRef names a Secret no volume shows (review 33812434 A3).
+    let referred: Vec<&str> = items(observer, "env")
+        .into_iter()
+        .filter(|e| e.get("valueFrom").is_some())
+        .map(|e| text(e, "name"))
+        .collect();
+    if !referred.is_empty() {
+        out.push(format!(
+            "{}: every env entry is a plain value, never a valueFrom, which could name a \
+             Secret this pod must not hold: {referred:?}",
+            deployment.label()
+        ));
+    }
     let command: Vec<&str> = items(observer, "command")
         .into_iter()
         .filter_map(Node::str)
@@ -279,6 +305,40 @@ fn findings(estate: &Estate) -> Vec<String> {
              from",
             deployment.label(),
             boss_jobs::observer_credential::DIR_ENV
+        ));
+    }
+    // The process dates the file the probe reads, in a volume it can write
+    // (review 33812434 A2): the root filesystem is read-only.
+    let beat = env(BEAT_ENV).unwrap_or_default();
+    let probe: Vec<&str> = observer
+        .path(&["livenessProbe", "exec"])
+        .map(|exec| items(exec, "command"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(Node::str)
+        .collect();
+    if !probe
+        .iter()
+        .any(|arg| arg.contains(&format!("${BEAT_ENV}")))
+    {
+        out.push(format!(
+            "{}: its livenessProbe must read ${BEAT_ENV}, the file the process dates every \
+             round — without it a hung observer reads as a healthy one: {probe:?}",
+            deployment.label()
+        ));
+    }
+    let writable = items(observer, "volumeMounts").into_iter().any(|m| {
+        m.get("readOnly").and_then(yaml_bool) != Some(true)
+            && beat.starts_with(&format!("{}/", text(m, "mountPath")))
+            && volumes
+                .iter()
+                .any(|v| text(v, "name") == text(m, "name") && v.get("emptyDir").is_some())
+    });
+    if !writable {
+        out.push(format!(
+            "{}: {BEAT_ENV} ({beat:?}) must lie in an emptyDir mounted writable — the process \
+             exits 1 where it cannot write it",
+            deployment.label()
         ));
     }
     let credential_mount = items(observer, "volumeMounts").into_iter().find(|m| {
@@ -356,6 +416,47 @@ fn a_wider_observer_is_refused_by_name() {
         ),
         "mounted WHOLE",
     );
+    // The estate token through the environment, which no volume shows.
+    refused(
+        estate.edited(
+            LABEL,
+            "            - {name: RUST_LOG, value: info}\n",
+            "            - name: RUST_LOG\n              valueFrom: {secretKeyRef: {name: \
+             boss-machine-token, key: current}}\n",
+        ),
+        "never a valueFrom",
+    );
+    // A second observer, standing or for the length of a roll.
+    refused(
+        estate.edited(LABEL, "  replicas: 1\n", "  replicas: 2\n"),
+        "a second observer",
+    );
+    refused(
+        estate.edited(
+            LABEL,
+            "  strategy: {type: Recreate}\n",
+            "  strategy: {type: RollingUpdate}\n",
+        ),
+        "a second observer",
+    );
+    // A probe that reads something else, and a beat nothing can write.
+    refused(
+        estate.edited(
+            LABEL,
+            "[ ! -e \"$BOSS_OBSERVER_BEAT_FILE\" ] || [ -n \"$(find \"$BOSS_OBSERVER_BEAT_FILE\" \
+             -mmin -2)\" ]",
+            "true",
+        ),
+        "reads as a healthy one",
+    );
+    refused(
+        estate.edited(
+            LABEL,
+            "value: /run/boss-factory-observer/beat}",
+            "value: /tmp/beat}",
+        ),
+        "mounted writable",
+    );
     // Another workload running as the observer's account.
     refused(
         estate.with_file(
@@ -367,6 +468,55 @@ fn a_wider_observer_is_refused_by_name() {
         ),
         "may run as",
     );
+}
+
+/// The probe's own command, run on a real file: fresh and missing pass, old
+/// fails.
+#[test]
+fn the_probe_fails_only_on_an_old_beat() {
+    let estate = rbac::estate();
+    let objects = estate.objects().expect("the estate parses");
+    let probe: Vec<String> = objects
+        .iter()
+        .find(|o| o.kind == "Deployment" && o.name == DEPLOYMENT)
+        .and_then(|d| d.pod_spec())
+        .map(|pod| items(pod, "containers"))
+        .and_then(|c| c.first().copied())
+        .and_then(|c| c.path(&["livenessProbe", "exec"]))
+        .map(|exec| items(exec, "command"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(Node::str)
+        .map(str::to_string)
+        .collect();
+    let (program, args) = probe.split_first().expect("the probe's command");
+    let beat = boss_testing::scratch_dir("factory-observer-beat").join("beat");
+    let passes = || {
+        std::process::Command::new(program)
+            .args(args)
+            .env(BEAT_ENV, &beat)
+            .status()
+            .expect("the probe runs")
+            .success()
+    };
+    assert!(passes(), "a build that writes no beat is not restarted");
+    boss_testing::write_file(&beat, "beat\n");
+    assert!(passes(), "a beat just written");
+    let dated = |seconds| {
+        std::fs::File::options()
+            .write(true)
+            .open(&beat)
+            .and_then(|f| {
+                f.set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(seconds),
+                )
+            })
+            .expect("date the beat");
+    };
+    dated(30);
+    assert!(passes(), "three rounds late is not stuck");
+    dated(400);
+    assert!(!passes(), "an old beat is a stuck process");
 }
 
 /// The binary the pod runs is one boss-jobs builds, under that name, and

@@ -1,4 +1,4 @@
-// /engineering/design — every control the page renders, pinned (page audit
+// /engineering/architecture — every control the page renders, pinned (page audit
 // 79db48ae, step `test`; backlog 6bef2baa asked for exactly this spec).
 //
 // design-in-working-out.mocked.spec.ts pins what the IN, WORKING and OUT
@@ -16,7 +16,7 @@
 //                        left the strip with car N3 of design e765b3fc:
 //                        each board is a station's panel on the
 //                        Department Map now)
-//                         (the design station's sidebar since backlog
+//                         (the Architecture station's sidebar since backlog
 //                         92bfcb04, each a catalogued route)
 //             1 per row of the decided panel, WORKING and OUT
 //                         (→ /jobs/{id}, the job detail route)
@@ -89,7 +89,7 @@ import { FALLBACK_HEADER } from '../../src/it/design/designLens';
 // (backlog 0bc2eb68); this spec reads it off the tree the floor serves.
 const parseRoute = (path: string, search = '') => parseRouteAt(path, search, ADDRESSES);
 
-const PATH = '/engineering/design';
+const PATH = '/engineering/architecture';
 const TITLE = { titleMatch: /Design review/ };
 
 const json = (r: Route, body: unknown, status = 200): Promise<void> =>
@@ -128,7 +128,7 @@ const fold = (id: string, status: string, metadata: Record<string, unknown> = {}
 
 /// The declared lens from infra/platform/stations/design-review.toml.
 const LENS = {
-  eyebrow: 'Design station',
+  eyebrow: 'Architecture station',
   title: 'Design review',
   subtitle: 'Design docs waiting on a decision — the packet is the doc',
   panels: ['queue', 'decided'],
@@ -168,7 +168,7 @@ const O_DONE = 'o-done';
 const decided = () => ({
   station: 'design-decided', kind: 'group', discipline: ['recency'],
   terminal_window_days: 7,
-  lens: { eyebrow: 'Design station', title: 'Decided designs', panels: [], with_steps: true },
+  lens: { eyebrow: 'Architecture station', title: 'Decided designs', panels: [], with_steps: true },
   total: 3,
   data: [
     packet(W_ACTIVE, 'A design being folded'),
@@ -249,20 +249,20 @@ const EMPTY_QUEUE_TEXT =
   'Nothing is waiting on a decision. A design doc reaches this queue as a design-doc packet carrying its own prose and questions — boss design files one. Settled material folds into docs/architecture-decisions.md, the one current-truth record.';
 
 const REVIEW_HREF = (id: string, stepId: string): RegExp =>
-  new RegExp(`/jobs/${id}/steps/${stepId}${esc('?from=%2Fengineering%2Fdesign&from_label=Design%20Review')}$`);
+  new RegExp(`/jobs/${id}/steps/${stepId}${esc('?from=%2Fengineering%2Farchitecture&from_label=Design%20Review')}$`);
 
 // ---------------------------------------------------------------------
 // The route, the chrome and the words
 // ---------------------------------------------------------------------
 
-test.describe('/engineering/design — the route and the words it says', () => {
+test.describe('/engineering/architecture — the route and the words it says', () => {
   test('the path is the catalogued Design route, headed by what the station row declares', async ({ page }) => {
     expect(pageAt('system-design')).toBe(PATH);
     expect(parseRoute(PATH)).toEqual({ kind: 'systemDesign' });
     await install(page);
     await mountPage(page, PATH, TITLE);
 
-    await expect(header(page).locator('.exec-eyebrow')).toHaveText('Design station');
+    await expect(header(page).locator('.exec-eyebrow')).toHaveText('Architecture station');
     await expect(header(page).locator('h1')).toHaveText('Design review');
     await expect(header(page).locator('p')).toHaveText('Design docs waiting on a decision — the packet is the doc');
     // Three sections, in the lens's panel order: IN, then WORKING and OUT.
@@ -404,20 +404,20 @@ test.describe('/engineering/design — the route and the words it says', () => {
 // The controls — each does what its label says, and back returns
 // ---------------------------------------------------------------------
 
-test.describe('/engineering/design — every control', () => {
+test.describe('/engineering/architecture — every control', () => {
   test('the one sidebar row is a catalogued route, Design, this page', async ({ page }) => {
     await install(page);
     // The sidebar draws rows for a signed-in role (AppShell `visible`).
     await signInWithPolicy(page);
     await mountPage(page, PATH, TITLE);
-    // The design station's sidebar: the IT tab strip's Design group (one
+    // The Architecture station's sidebar: the IT tab strip's Design group (one
     // tab, Reviews) until backlog 92bfcb04.
     const tabs = page.locator('.shell-sidebar a.shell-nav-item');
     // Feedback and Backlog left with car N3 of design e765b3fc: the
     // feedback board is the Receiving station's panel on the Department
     // Map, the backlog board Receiving's and Marshalling's. Experiments
     // left with step 1 of design 01fa5bdf.
-    await expect(tabs).toHaveText(['Design']);
+    await expect(tabs).toHaveText(['Architecture']);
     await expect(tabs.nth(0)).toHaveClass(/shell-nav-item-active/);
     await expect(page.locator('.shell-sidebar a.shell-nav-item-active')).toHaveCount(1);
 
@@ -453,7 +453,7 @@ test.describe('/engineering/design — every control', () => {
 
     await queueRow(page, 'Admit every packet').getByRole('button', { name: 'Review' }).click();
     await expect(page).toHaveURL(REVIEW_HREF(HIGH, 'rs-high'));
-    expect(parseRoute(`/jobs/${HIGH}/steps/rs-high`, '?from=%2Fengineering%2Fdesign&from_label=Design%20Review')).toMatchObject({
+    expect(parseRoute(`/jobs/${HIGH}/steps/rs-high`, '?from=%2Fengineering%2Farchitecture&from_label=Design%20Review')).toMatchObject({
       kind: 'stepFocus', jobId: HIGH, stepId: 'rs-high', from: PATH, fromLabel: 'Design Review',
     });
 
@@ -550,7 +550,7 @@ test.describe('/engineering/design — every control', () => {
 // the two are never the same paint
 // ---------------------------------------------------------------------
 
-test.describe('/engineering/design — empty, failed and malformed reads', () => {
+test.describe('/engineering/architecture — empty, failed and malformed reads', () => {
   test('an empty review queue paints the empty state and no failure', async ({ page }) => {
     await install(page, { queue: (r) => json(r, emptyQueue()) });
     await mountPage(page, PATH, TITLE);
@@ -599,14 +599,14 @@ test.describe('/engineering/design — empty, failed and malformed reads', () =>
     await expect(page.getByText('Nothing is waiting on a decision.', { exact: false })).toHaveCount(0);
   });
 
-  test('a failed read still names the Design station and describes the review queue', async ({ page }) => {
+  test('a failed read still names the Architecture station and describes the review queue', async ({ page }) => {
     await install(page, { queue: (r) => json(r, 'down', 503) });
     await mountPage(page, PATH, TITLE);
-    await expect(header(page).locator('.exec-eyebrow')).toHaveText('Design station');
+    await expect(header(page).locator('.exec-eyebrow')).toHaveText('Architecture station');
     await expect(header(page).locator('h1')).toHaveText('Design review');
     await expect(header(page).locator('p')).toHaveText('Design documents waiting for review');
     expect(FALLBACK_HEADER).toEqual({
-      eyebrow: 'Design station',
+      eyebrow: 'Architecture station',
       title: 'Design review',
       subtitle: 'Design documents waiting for review',
     });

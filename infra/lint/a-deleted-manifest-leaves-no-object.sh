@@ -46,7 +46,7 @@
 #      target, never on a set something computed a moment ago.
 #   3. The apply set contains the system of record's storage: the
 #      `postgres` and `nats` StatefulSets and the PVCs under them
-#      (`boss-auth`, `boss-backups`, `pgdata-postgres-0`,
+#      (`boss-auth`, `boss-backups-2`, `pgdata-postgres-0`,
 #      `jsdata-nats-0`). A mis-scoped prune there is not an outage, it is
 #      data loss on Longhorn volumes holding the audit log.
 #   4. The work being automated is rare. A manifest deletion has
@@ -456,6 +456,14 @@ EOF
 )
 
 deleted_objects=""
+cannot_read_deleted_manifest() { # <path> <what failed>
+    fail "CANNOT ANSWER — cannot read the DELETED manifest $1: $2"
+    sed 's/^/    /' "$PARSEERR" >&2
+    echo "  Property A needs its historical contents. Nothing is claimed about the cluster." >&2
+    findings+=("CANNOT ANSWER: the deleted manifest $1 could not be read ($2)")
+    record_orphans_check ""
+    exit 1
+}
 while IFS= read -r path; do
     [ -n "$path" ] || continue
     # Re-created since, or renamed back: not a deletion any more.
@@ -463,13 +471,20 @@ while IFS= read -r path; do
     # The content as of the last commit that had it. For a working-tree
     # deletion that is HEAD; for a historical one it is the parent of
     # the commit that removed it.
-    blob=""
-    if git cat-file -e "HEAD:$path" 2>/dev/null; then
-        blob=$(git show "HEAD:$path" 2>/dev/null)
+    # Look at the tree entry first. cat-file -e can fail for an entry
+    # whose blob is missing, which would select the wrong revision here.
+    head_entry=$(git --literal-pathspecs ls-tree --name-only HEAD -- "$path" 2>"$PARSEERR") \
+        || cannot_read_deleted_manifest "$path" "git ls-tree HEAD failed"
+    if [ -n "$head_entry" ]; then
+        revision=HEAD
     else
-        sha=$(git log -m --first-parent --diff-filter=D --format=%H -n 1 -- "$path" 2>/dev/null)
-        [ -n "$sha" ] && blob=$(git show "$sha^:$path" 2>/dev/null)
+        sha=$(git --literal-pathspecs log -m --first-parent --diff-filter=D --format=%H -n 1 -- "$path" 2>"$PARSEERR") \
+            || cannot_read_deleted_manifest "$path" "git log of the deletion failed"
+        [ -n "$sha" ] || cannot_read_deleted_manifest "$path" "git log found no deletion commit"
+        revision="$sha^"
     fi
+    blob=$(git show "$revision:$path" 2>"$PARSEERR") \
+        || cannot_read_deleted_manifest "$path" "git show $revision:$path failed"
     [ -n "$blob" ] || continue
     # THE PARSE, WITH ITS ERRORS KEPT. The derivation cannot do this one
     # — it reads files in the tree, and this content exists only in git

@@ -6,7 +6,7 @@ use boss_core::{
 };
 use boss_jobs::{
     JobsRepository,
-    conditional_metadata::{Command, EVENT, recorded_pair},
+    conditional_metadata::{Command, EVENT, StepExpectation, recorded_pair},
     packet_budget::{BOUND, BUDGET},
     port::JobsError,
 };
@@ -78,6 +78,64 @@ async fn step_expectation_contract(jobs: &dyn JobsRepository) {
         jobs.get_step(&step.id).await.unwrap().unwrap().metadata,
         step.metadata
     );
+
+    // The same read as one digest: every key the step holds, and no other.
+    let digest = |metadata: &serde_json::Value| -> Command {
+        serde_json::from_value(json!({
+            "contract_version": 2,
+            "idempotency_key": uuid::Uuid::new_v4(),
+            "expected": {"revision": {"present": true, "value": 2}},
+            "expected_step": {
+                "id": step.id,
+                "status": "active",
+                "metadata_sha256": StepExpectation::digest(metadata)
+            },
+            "patch": {"revision": 3}
+        }))
+        .unwrap()
+    };
+    let as_read = step.metadata.clone();
+    step.metadata["hold"] = json!("recorded since");
+    jobs.update_step(&step).await.unwrap();
+    assert!(matches!(
+        jobs.conditional_job_metadata_at(&job.id, &digest(&as_read), None, &stamp)
+            .await,
+        Err(JobsError::JobChanged { .. })
+    ));
+    let accepted = jobs
+        .conditional_job_metadata_at(&job.id, &digest(&step.metadata), None, &stamp)
+        .await
+        .unwrap();
+    assert_eq!(accepted.job.metadata["revision"], 3);
+}
+
+/// A step read that names neither a key nor a digest judges nothing, and a
+/// digest that is not one would refuse every write; both are refused.
+#[test]
+fn a_step_read_judges_something() {
+    let command = |step: serde_json::Value| -> Command {
+        let mut step = step;
+        step["id"] = json!(uuid::Uuid::new_v4());
+        step["status"] = json!("active");
+        let mut command = serde_json::to_value(revision(1)).unwrap();
+        command["expected_step"] = step;
+        serde_json::from_value(command).unwrap()
+    };
+    let digest = StepExpectation::digest(&json!({"hold": "x"}));
+    assert!(
+        command(json!({"metadata_sha256": digest}))
+            .validate()
+            .is_ok()
+    );
+    for refused in [
+        json!({}),
+        json!({"metadata": {}}),
+        json!({"metadata_sha256": ""}),
+        json!({"metadata_sha256": digest.to_uppercase()}),
+        json!({"metadata_sha256": &digest[1..]}),
+    ] {
+        assert!(command(refused.clone()).validate().is_err(), "{refused}");
+    }
 }
 
 #[tokio::test]

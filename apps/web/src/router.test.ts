@@ -186,7 +186,7 @@ describe('parseRoute — every specific path matches its specific case', () => {
     // the tree plus its slug since backlog 0bc2eb68 (the placement table
     // of design 01fa5bdf): Operate and the estate and vault pages under
     // Operations, the registry family, the codebase, the KB and the
-    // manual under Engineering, Design at the design station's own
+    // manual under Engineering, Design at the Architecture station's own
     // address, the alarms board at the root.
     ['/operations/perf', { kind: 'systemMonitoringPerf' }],
     ['/operations/audit', { kind: 'systemMonitoringEvents' }],
@@ -200,7 +200,7 @@ describe('parseRoute — every specific path matches its specific case', () => {
     ['/engineering/registry/agents', { kind: 'systemAgents' }],
     // The Credentials tab (851259b9, design 76155676), hosted at the vault.
     ['/operations/vault/credentials', { kind: 'systemCredentials' }],
-    ['/engineering/design', { kind: 'systemDesign' }],
+    ['/engineering/architecture', { kind: 'systemDesign' }],
     ['/engineering/codebase', { kind: 'systemCodebase' }],
     ['/alarms', { kind: 'systemYard' }],
     // IT's own address renders its landing in place: the IT tab links here.
@@ -292,7 +292,7 @@ describe('an unmatched path is notFound, naming the path', () => {
     expect(back('/dashboard/finance/no/such/')).toEqual({ href: '/finance', label: 'Back to Finance' });
     expect(back('/operations/no-such')).toEqual({ href: '/operations', label: 'Back to Operations' });
     // The nearest station, not its department.
-    expect(back('/engineering/design/no-such')).toEqual({ href: '/engineering/design', label: 'Back to Design' });
+    expect(back('/engineering/architecture/no-such')).toEqual({ href: '/engineering/architecture', label: 'Back to Architecture' });
     // A whole segment, never a prefix of one.
     expect(back('/finances/no-such')).toEqual({ href: '/me', label: 'Back to My Day' });
     // No station above it but the root, the person's own, or /ux: My Day.
@@ -304,9 +304,9 @@ describe('an unmatched path is notFound, naming the path', () => {
     // A department this instance does not have still leads Home.
     expect(back('/finance/no-such', 'sales')).toEqual({ href: '/me', label: 'Back to Home' });
     // Re-parented, the door moves with the station and nothing here does.
-    const moved = titled(TREE_ROWS.map((r) => (r.name === 'design' ? { ...r, parent: 'operations' } : r)));
-    expect(moved('/operations/design/no-such')).toEqual({ href: '/operations/design', label: 'Back to Design' });
-    expect(moved('/engineering/design/no-such')).toEqual({ href: '/engineering', label: 'Back to Engineering' });
+    const moved = titled(TREE_ROWS.map((r) => (r.name === 'architecture' ? { ...r, parent: 'operations' } : r)));
+    expect(moved('/operations/architecture/no-such')).toEqual({ href: '/operations/architecture', label: 'Back to Architecture' });
+    expect(moved('/engineering/architecture/no-such')).toEqual({ href: '/engineering', label: 'Back to Engineering' });
     // An unread tree places nothing.
     for (const at of [ADDRESSES_LOADING, { kind: 'failed', why: 'registry unavailable' }] as const) {
       expect(notFoundBack('/finance/no-such', undefined, at)).toEqual({ href: '/me', label: 'Back to My Day' });

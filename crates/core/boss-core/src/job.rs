@@ -107,9 +107,9 @@ pub enum JobStatus {
 /// SERVED AS THE NUMBER (D1/D5, 2026-12-13). Every value serialises as
 /// its number, the four a word migrated to included, so every read and
 /// every new event carries an integer with `priority_band` beside it on
-/// a job read. The wire still READS a word: the log spells one in every
-/// event before this, and an older caller sends one until the car that
-/// refuses them (D4). Since 2026-12-17 it reads a band's name too, as the
+/// a job read. The type still READS a word, because the log spells one in
+/// every event before this; the jobs API refuses one in a body
+/// (`crate::priority::refuse_old_word`, D4). Since 2026-12-17 it reads a band's name too, as the
 /// band's default, so a string writer can move to `critical` or `high`.
 /// Prose still spells a legacy const as its word. Since car 2b-2b-2c
 /// (2026-12-09) the jobs table stores the number in

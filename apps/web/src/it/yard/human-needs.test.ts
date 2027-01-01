@@ -53,6 +53,9 @@ describe('NEEDS YOU — canonical human-required IT jobs', () => {
   });
   it('one href rule for both boards: release to the held-car row, else the step page', () => {
     expect(needHref({ id: 'c /#' }, { id: 'rv', act: 'release' }, '?from=x')).toBe('/alarms?at=dock&car=c%20%2F%23');
+    // A reserved car whose work landed elsewhere is closed on that same row
+    // (backlog 36845335).
+    expect(needHref({ id: 'c' }, { id: 'rv', act: 'retire-twin' }, '?from=x')).toBe('/alarms?at=dock&car=c');
     expect(needHref({ id: 'j 1' }, { id: 's/1' })).toBe('/ux/jobs/j%201/steps/s%2F1');
     expect(needHref({ id: 'j' }, { id: 's' }, '?from=x')).toBe('/ux/jobs/j/steps/s?from=x');
   });

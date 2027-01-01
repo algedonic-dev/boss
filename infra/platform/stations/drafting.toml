@@ -1,12 +1,12 @@
 # ---------------------------------------------------------------------------
 # drafting — the backlog items waiting for a design that nobody had drafted
 # (backlog c4ab4e11; David, 2026-11-26, backlog burn-down initiative 4, the
-# design queue). Its address is /algedonic/engineering/design/drafting,
+# design queue). Its address is /algedonic/engineering/architecture/drafting,
 # derived from `parent` and stored nowhere.
 #
 # WHY. Measured 2026-11-26 23:10Z at origin/main 0f25659a: 128 open
 # backlog items stood at `draft-design`, ready and unassigned, the oldest
-# since 2026-09-21, and no station held one. `design` is a container,
+# since 2026-09-21, and no station held one. `architecture` is a container,
 # `design-review` and `design-decided` read design-doc packets, and `build`
 # reads the build step; the steps showed only in the platform-admin role
 # lenses, which no seat pulls. So triage routed items to design and nothing

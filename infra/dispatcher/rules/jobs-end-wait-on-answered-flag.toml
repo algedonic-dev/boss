@@ -1,0 +1,17 @@
+# A person's answer ends the step wait that asked for it (backlog
+# 0c41987b): a step's `waiting_on` may name the flag it waits for, and
+# `jobs.flag.cleared` says which flag was answered. The wait goes, and the
+# step keeps what it was and who answered. A wait that names no flag stays.
+[[rule]]
+name = "jobs-end-wait-on-answered-flag"
+why = """
+NOT A PROTOCOL STEP: a flag is raised on any job at any step, by hand, so no
+Workflow can declare the wait that names it. The answer door writes the job
+and leaves its steps alone; this ends the wait on the event it publishes, so
+a stop between the two is delivered again.
+"""
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+on_event = "jobs.flag.cleared"
+[[rule.do]]
+handler = "jobs.end_wait_on_flag"

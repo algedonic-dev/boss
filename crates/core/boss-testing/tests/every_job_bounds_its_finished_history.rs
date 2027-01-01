@@ -271,6 +271,32 @@ fn the_scan_reads_the_gate_job_and_the_cronjobs() {
     );
 }
 
+/// The nightly backup keeps ONE failed Job. A kept Job goes on naming the
+/// claims its pods mounted, and `infra/forge/retire-volume-claim.sh`
+/// refuses a claim any Job names, finished or not. At three, two failures
+/// from October 2026 still held `boss-backups` in December, a week after
+/// the backup had moved off it (backlog de244c79).
+#[test]
+fn the_nightly_backup_keeps_only_its_last_failed_job() {
+    let path = "infra/cluster/manifests/boss-backup.yaml";
+    let text = std::fs::read_to_string(repo_root().join(path)).expect("reading the backup");
+    let kept: Vec<_> = documents(&text)
+        .iter()
+        .filter(|d| top_level(d, "kind") == Some("CronJob"))
+        .map(|d| {
+            (
+                name(d),
+                field(d, "spec", "failedJobsHistoryLimit").map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [("boss-pg-backup".to_string(), Some("1".to_string()))],
+        "a failed backup Job holds the claims it mounted against retirement for as long as it is kept"
+    );
+}
+
 const BOUNDED_JOB: &str = "\
 apiVersion: batch/v1
 kind: Job

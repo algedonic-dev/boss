@@ -177,6 +177,13 @@ describe('the answer band', () => {
     const idle = answerBand(tree(), 'engineering', load(), claims(PLACED), NOW);
     expect(idle.stuck).toEqual({ kind: 'count', n: 1, floor: false, words: 'stuck: loading-dock: 30 not admitted, its seat idle' });
   });
+  // Live engineering read "1" beside "stuck: 9 claims at no station": the
+  // figure counted the list's lines, and one line holds them all.
+  test('the stuck figure counts what is stuck, not the lines that say it', () => {
+    const three = ['a', 'b', 'c'].map((j) => heldClaim(`j-${j}`, null, { since: '2026-11-01T07:00:00Z' }));
+    const b = answerBand(tree(), 'engineering', load(), claims([...PLACED, ...three]), NOW);
+    expect(b.stuck).toEqual({ kind: 'count', n: 3, floor: false, words: 'stuck: 3 claims at no station' });
+  });
   test('nothing working and nothing stuck are said, and a failed read is unread', () => {
     const b = answerBand(tree(), 'probe-shed', load(), claims([]), NOW);
     expect(b.working).toEqual({ kind: 'count', n: 0, floor: false, words: 'working: nothing claimed here' });

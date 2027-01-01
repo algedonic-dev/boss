@@ -6,9 +6,10 @@ use std::sync::{Mutex, MutexGuard};
 use async_trait::async_trait;
 
 use crate::port::{
-    Judge, PolicyError, PolicyRepository, PolicySelectionRows, ReconcileStats, id_taken,
+    Judge, JudgedWrite, PolicyError, PolicyRepository, PolicySelectionRows, ReconcileStats,
+    RestsOn, Written, id_taken,
 };
-use crate::types::{PolicyRule, UserOverride};
+use crate::types::{PolicyRule, Resource, UserOverride};
 
 #[derive(Default)]
 pub struct InMemoryPolicy {
@@ -23,6 +24,8 @@ struct State {
     /// uses, so reconcile semantics match across adapters in tests.
     bootstrap_owned: std::collections::HashSet<String>,
     overrides: HashMap<String, UserOverride>,
+    /// What each packet's one write left, by packet id.
+    for_packets: HashMap<String, Written>,
 }
 
 struct LockedPolicySelectionRows<'a> {
@@ -231,6 +234,93 @@ impl PolicyRepository for InMemoryPolicy {
             }
             None => Err(PolicyError::NotFound(id.to_string())),
         }
+    }
+
+    /// The write, its record and what it rests on take the lock one after
+    /// the other here, so a race is told apart only by the postgres store.
+    async fn write_for_packet(
+        &self,
+        packet: &str,
+        changed_by: &str,
+        rests_on: &[RestsOn],
+        write: JudgedWrite<'_>,
+    ) -> Result<Written, PolicyError> {
+        if let Some(done) = self.written_for_packet(packet).await? {
+            return Ok(done);
+        }
+        for fact in rests_on {
+            let holds = match fact {
+                RestsOn::Rule { id, row } => &self.rule_for(id).await? == row,
+                RestsOn::EveryKind {
+                    user_id,
+                    action,
+                    row,
+                } => {
+                    let own = self.list_user_overrides(user_id).await?;
+                    let every_kind =
+                        |o: &&UserOverride| o.resource == Resource::job() && o.action == *action;
+                    own.iter().find(every_kind) == row.as_ref()
+                }
+            };
+            if !holds {
+                return Err(fact.moved());
+            }
+        }
+        let seen = Mutex::new(serde_json::Value::Null);
+        let see = |row: Option<serde_json::Value>| {
+            *seen.lock().expect("poisoned lock") = row.unwrap_or_default();
+        };
+        let after = match write {
+            JudgedWrite::Rule(rule, judge) => {
+                let judge = |row: Option<&PolicyRule>| {
+                    see(row.map(|r| serde_json::json!(r)));
+                    judge(row)
+                };
+                self.upsert_rule_judged(rule, changed_by, &judge).await?;
+                serde_json::json!(rule)
+            }
+            JudgedWrite::RetireRule(id, judge) => {
+                let judge = |row: Option<&PolicyRule>| {
+                    see(row.map(|r| serde_json::json!(r)));
+                    judge(row)
+                };
+                self.deactivate_rule_judged(id, changed_by, &judge).await?;
+                serde_json::Value::Null
+            }
+            JudgedWrite::Override(ov, judge) => {
+                let judge = |row: Option<&UserOverride>| {
+                    see(row.map(|o| serde_json::json!(o)));
+                    judge(row)
+                };
+                self.upsert_user_override_judged(ov, changed_by, &judge)
+                    .await?;
+                serde_json::json!(ov)
+            }
+            JudgedWrite::RetireOverride(id, judge) => {
+                let judge = |row: Option<&UserOverride>| {
+                    see(row.map(|o| serde_json::json!(o)));
+                    judge(row)
+                };
+                self.deactivate_user_override_judged(id, changed_by, &judge)
+                    .await?;
+                serde_json::Value::Null
+            }
+        };
+        let before = seen.lock().expect("poisoned lock").clone();
+        let mut state = self.inner.lock().expect("poisoned lock");
+        let written = Written {
+            audit_row: state.for_packets.len() as i64 + 1,
+            changed_by: changed_by.to_string(),
+            before,
+            after,
+        };
+        state.for_packets.insert(packet.into(), written.clone());
+        Ok(written)
+    }
+
+    async fn written_for_packet(&self, packet: &str) -> Result<Option<Written>, PolicyError> {
+        let state = self.inner.lock().expect("poisoned lock");
+        Ok(state.for_packets.get(packet).cloned())
     }
 
     async fn bootstrap_reconcile(

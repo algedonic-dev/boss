@@ -150,7 +150,7 @@ async fn write_on(wire: &Wire, path: &str, body: Value, name: &str, version: i64
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::to_bytes;
     use axum::extract::Request;
@@ -159,9 +159,9 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    type Exchange = (Method, &'static str, Value, StatusCode, Value);
+    pub(crate) type Exchange = (Method, &'static str, Value, StatusCode, Value);
 
-    pub(super) async fn serve(
+    pub(crate) async fn serve(
         exchanges: impl Into<VecDeque<Exchange>>,
     ) -> (Wire, Arc<Mutex<VecDeque<Exchange>>>) {
         let exchanges = Arc::new(Mutex::new(exchanges.into()));
@@ -173,7 +173,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .pop_front()
-                    .expect("unexpected request to the rules door");
+                    .expect("unexpected request to the registry door");
                 assert_eq!(request.method(), &method);
                 if path.contains('?') {
                     assert_eq!(request.uri().path_and_query().unwrap().as_str(), path);

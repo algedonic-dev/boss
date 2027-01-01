@@ -1136,6 +1136,20 @@ async fn the_rate_card_is_each_published_page_as_read() {
             Some(5_000_000),
         ),
         (
+            "opus-5-6",
+            4_000_000,
+            20_000_000,
+            Some(200_000),
+            Some(5_000_000),
+        ),
+        (
+            "opus-5-6[1m]",
+            4_000_000,
+            20_000_000,
+            Some(200_000),
+            Some(5_000_000),
+        ),
+        (
             "opus-5[1m]",
             5_000_000,
             25_000_000,
@@ -1209,6 +1223,7 @@ async fn the_rate_card_is_each_published_page_as_read() {
             "gpt-6-sol" => "fetched 2026-10-04",
             "gpt-6.2-sol" => "read 2026-11-24",
             "gpt-6.1-sol" | "gemini-2.5-pro" => "read 2026-10-01",
+            "opus-5-6" | "opus-5-6[1m]" => "read 2026-12-31",
             _ => "read 2026-09-25",
         };
         if model == "gpt-6-sol" {

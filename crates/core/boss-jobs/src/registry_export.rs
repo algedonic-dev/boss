@@ -27,9 +27,25 @@
 //! serialized as the API serves them, so the file is readable by the
 //! same types that validate a publish.
 //!
+//! AND WHO WROTE EACH PROTOCOL ROW (backlog 3a46c89b, format 2).
+//! `workflows.created_by` is no part of a protocol's declaration, so
+//! the port's spec does not serve it, and format 1 dropped it. The next
+//! boot reads it: a row that says `bootstrap`, the column's default,
+//! has the code default published over it
+//! ([`crate::registry::WorkflowRegistry::bootstrap_reconcile`]). A
+//! restore from format 1 would have stamped every protocol an operator
+//! published that way, and the export would still have verified. So
+//! `workflow_authors` names every workflow row once, inside the digest
+//! and the comparison. The other three tables have no such column:
+//! their boot seed inserts only what is missing.
+//!
+//! IT HOLDS WHAT THE PORTS SERVE, NOT EVERY COLUMN. `stations.wip_limit`
+//! and `cadence_rules.regate_hold_minutes` are read by no build, so an
+//! old row's value there is not in an export.
+//!
 //! WHAT ITS DIGEST NAMES. `sha256:` over the canonical bytes
 //! (`boss_core::job::canonical_json_bytes`) of the format number and
-//! every row with `created_at` removed — the same "a row as a
+//! every row with `created_at` removed, and the workflow authors — the same "a row as a
 //! declaration" `crate::bundle_seed` compares, because `created_at` is
 //! when a deployment wrote the row, not what the row is. So two exports
 //! of an unchanged registry carry ONE digest whatever their
@@ -52,13 +68,13 @@ use serde::{Deserialize, Serialize};
 use crate::bundle_seed::{BundleRegistry, Declared, differing_fields};
 use crate::cadence::{CadenceRegistry, CadenceRuleSpec};
 use crate::pools::{PoolRegistry, PoolSpec};
-use crate::registry::{WorkflowRegistry, WorkflowSpec};
+use crate::registry::{RowAuthor, WorkflowRegistry, WorkflowSpec};
 use crate::stations::{StationRegistry, StationSpec};
 
 /// The document format this build writes and reads. A change to what
 /// an export holds is a new number, and [`RegistryExport::checked`]
 /// refuses one it does not know rather than half-reading it.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// One recovery export: every row of every version of the four runtime
 /// registries, as the ports serve them.
@@ -70,9 +86,14 @@ pub struct RegistryExport {
     pub source: String,
     /// When the export was read. Not part of the digest.
     pub exported_at: DateTime<Utc>,
-    /// `sha256:<hex>` of the format and every row less `created_at`.
+    /// `sha256:<hex>` of the format, every row less `created_at`, and
+    /// the workflow authors.
     pub digest: String,
     pub workflows: Vec<WorkflowSpec>,
+    /// `created_by` of every row in `workflows`, one each. Defaulted so
+    /// a format 1 file is refused by its format, not by a parse error.
+    #[serde(default)]
+    pub workflow_authors: Vec<RowAuthor>,
     pub stations: Vec<StationSpec>,
     pub pools: Vec<PoolSpec>,
     pub cadence_rules: Vec<CadenceRuleSpec>,
@@ -109,6 +130,22 @@ pub enum ExportError {
          it was edited or truncated after it was generated, so nothing may trust it"
     )]
     Digest { stated: String, computed: String },
+    #[error(
+        "workflows {name} v{version} is named {rows} time(s) as a row and {authors} \
+         time(s) in the authors: each row needs exactly one author, so either the file \
+         is not a whole export or the registry moved while it was read — export again"
+    )]
+    Authors {
+        name: String,
+        version: i32,
+        rows: usize,
+        authors: usize,
+    },
+    #[error(
+        "workflows {name} v{version} has a blank author: who wrote it is what a restore \
+         has to put back, so an export may not leave it unsaid"
+    )]
+    BlankAuthor { name: String, version: i32 },
     #[error("the export holds {registry} {name} v{version} twice")]
     Duplicate {
         registry: &'static str,
@@ -129,6 +166,16 @@ pub async fn export(
         registries.workflows.lineage_names().await,
     )
     .await?;
+    let workflow_authors =
+        registries
+            .workflows
+            .row_authors()
+            .await
+            .map_err(|e| ExportError::Read {
+                registry: "workflows",
+                error: e.to_string(),
+            })?;
+    one_author_each(&workflows, &workflow_authors)?;
     let stations = lineages(
         "stations",
         registries.stations,
@@ -153,12 +200,42 @@ pub async fn export(
         exported_at,
         digest: String::new(),
         workflows,
+        workflow_authors,
         stations,
         pools,
         cadence_rules,
     };
     out.digest = out.computed_digest()?;
     Ok(out)
+}
+
+/// Each workflow row has exactly one author, the author says who (a blank
+/// is none), and no author names a row that is not there. A restore cannot choose an author for a row the
+/// file is silent about: the column's default is the one value that
+/// lets the next boot replace the row.
+fn one_author_each(rows: &[WorkflowSpec], authors: &[RowAuthor]) -> Result<(), ExportError> {
+    let mut seen: BTreeMap<(&str, i32), (usize, usize)> = BTreeMap::new();
+    for row in rows {
+        seen.entry((&row.kind, row.version)).or_default().0 += 1;
+    }
+    for author in authors {
+        if author.created_by.trim().is_empty() {
+            return Err(ExportError::BlankAuthor {
+                name: author.kind.clone(),
+                version: author.version,
+            });
+        }
+        seen.entry((&author.kind, author.version)).or_default().1 += 1;
+    }
+    match seen.into_iter().find(|(_, counts)| *counts != (1, 1)) {
+        None => Ok(()),
+        Some(((name, version), (rows, authors))) => Err(ExportError::Authors {
+            name: name.to_string(),
+            version,
+            rows,
+            authors,
+        }),
+    }
 }
 
 /// Every version of every named lineage, names byte-ordered and each
@@ -242,6 +319,7 @@ impl RegistryExport {
         let body = serde_json::json!({
             "format": self.format,
             "workflows": declarations("workflows", &self.workflows)?,
+            "workflow_authors": self.workflow_authors,
             "stations": declarations("stations", &self.stations)?,
             "pools": declarations("pools", &self.pools)?,
             "cadence_rules": declarations("cadence_rules", &self.cadence_rules)?,
@@ -251,7 +329,8 @@ impl RegistryExport {
     }
 
     /// This export, held to what it says of itself: a format this build
-    /// reads, a digest its rows earn, and no row twice. Every reader of
+    /// reads, a digest its rows earn, no row twice, and one author for
+    /// every workflow row. Every reader of
     /// a file goes through here before it trusts a row.
     pub fn checked(self) -> Result<Self, ExportError> {
         if self.format != FORMAT {
@@ -268,6 +347,7 @@ impl RegistryExport {
         keyed("stations", &self.stations)?;
         keyed("pools", &self.pools)?;
         keyed("cadence_rules", &self.cadence_rules)?;
+        one_author_each(&self.workflows, &self.workflow_authors)?;
         Ok(self)
     }
 }
@@ -320,7 +400,11 @@ pub fn diff(
     live: &RegistryExport,
 ) -> Result<Vec<Difference>, ExportError> {
     let mut out = Vec::new();
-    out.extend(diff_rows("workflows", &export.workflows, &live.workflows)?);
+    out.extend(with_authors(
+        diff_rows("workflows", &export.workflows, &live.workflows)?,
+        &export.workflow_authors,
+        &live.workflow_authors,
+    ));
     out.extend(diff_rows("stations", &export.stations, &live.stations)?);
     out.extend(diff_rows("pools", &export.pools, &live.pools)?);
     out.extend(diff_rows(
@@ -329,6 +413,45 @@ pub fn diff(
         &live.cadence_rules,
     )?);
     Ok(out)
+}
+
+/// The workflow differences, with `created_by` named on every row both
+/// sides hold under different authors.
+fn with_authors(
+    mut rows: Vec<Difference>,
+    export: &[RowAuthor],
+    live: &[RowAuthor],
+) -> Vec<Difference> {
+    let live: BTreeMap<(&str, i32), &str> = live
+        .iter()
+        .map(|a| ((a.kind.as_str(), a.version), a.created_by.as_str()))
+        .collect();
+    for a in export {
+        let moved = live
+            .get(&(a.kind.as_str(), a.version))
+            .is_some_and(|now| *now != a.created_by);
+        if !moved {
+            continue;
+        }
+        let field = "created_by".to_string();
+        let known = rows
+            .iter_mut()
+            .find(|d| d.name == a.kind && d.version == a.version);
+        match known.map(|d| &mut d.kind) {
+            Some(DifferenceKind::Differs { fields }) => fields.push(field),
+            Some(_) => {}
+            None => rows.push(Difference {
+                registry: "workflows",
+                name: a.kind.clone(),
+                version: a.version,
+                kind: DifferenceKind::Differs {
+                    fields: vec![field],
+                },
+            }),
+        }
+    }
+    rows.sort_by(|a, b| (&a.name, a.version).cmp(&(&b.name, b.version)));
+    rows
 }
 
 fn diff_rows<S: Declared>(
@@ -641,6 +764,135 @@ mod tests {
             ],
             "every disagreement named by registry, name and version"
         );
+    }
+
+    /// Backlog 3a46c89b: a restore that did not know who wrote a row
+    /// would stamp it `bootstrap`, and the next boot would publish the
+    /// code default over an operator's protocol.
+    #[tokio::test]
+    async fn an_export_names_who_wrote_each_protocol_row_and_vouches_for_it() {
+        let f = fixture().await;
+        let w: &dyn WorkflowRegistry = &f.workflows;
+        w.bootstrap_reconcile(&[protocol("booted", "Booted")], &actor(), now())
+            .await
+            .expect("boot seeds a protocol");
+        let out = export(&f.registries(), "fixture", now())
+            .await
+            .expect("export");
+        let authors: Vec<(&str, i32, &str)> = out
+            .workflow_authors
+            .iter()
+            .map(|a| (a.kind.as_str(), a.version, a.created_by.as_str()))
+            .collect();
+        let publisher = actor().to_string();
+        assert_eq!(
+            authors,
+            vec![
+                ("booted", 1, crate::registry::BOOTSTRAP_AUTHOR),
+                ("old-kind", 1, publisher.as_str()),
+                ("ship-a-change", 1, publisher.as_str()),
+                ("ship-a-change", 2, publisher.as_str()),
+            ],
+            "the row boot wrote and the rows an actor published read apart"
+        );
+
+        // The restore this exists to refuse: same rows, lost author.
+        let mut restored = out.clone();
+        restored.workflow_authors[3].created_by = crate::registry::BOOTSTRAP_AUTHOR.into();
+        assert_ne!(restored.computed_digest().expect("digest"), out.digest);
+        assert!(matches!(
+            restored.clone().checked(),
+            Err(ExportError::Digest { .. })
+        ));
+        let lines: Vec<String> = diff(&out, &restored)
+            .expect("diff")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["workflows ship-a-change v2: differs on created_by".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_protocol_published_from_a_packet_is_exported_under_that_packet() {
+        let f = fixture().await;
+        let job = boss_core::job::JobId::new();
+        f.workflows
+            .publish_authored(protocol("ship-a-change", "v3"), job, &actor(), now())
+            .await
+            .expect("publish from a packet");
+        let out = export(&f.registries(), "fixture", now())
+            .await
+            .expect("export");
+        let v3 = out
+            .workflow_authors
+            .iter()
+            .find(|a| a.kind == "ship-a-change" && a.version == 3)
+            .expect("v3 has an author");
+        assert_eq!(v3.created_by, format!("job-{job}"));
+    }
+
+    /// The registry itself holding a blank author: no export is written,
+    /// and the refusal names the row (review 3fdd1ba5 F2).
+    #[tokio::test]
+    async fn a_registry_row_with_a_blank_author_is_not_exported() {
+        let f = fixture().await;
+        for blank in ["", "  "] {
+            f.workflows.set_author("ship-a-change", 2, blank);
+            let err = export(&f.registries(), "fixture", now())
+                .await
+                .expect_err("a blank author");
+            assert!(
+                matches!(&err, ExportError::BlankAuthor { name, version: 2 } if name == "ship-a-change"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protocol_row_without_exactly_one_author_is_refused() {
+        let f = fixture().await;
+        let out = export(&f.registries(), "fixture", now())
+            .await
+            .expect("export");
+        let resealed = |mut e: RegistryExport| {
+            e.digest = e.computed_digest().expect("digest");
+            e.checked()
+        };
+        let mut silent = out.clone();
+        silent.workflow_authors.pop();
+        let mut twice = out.clone();
+        twice.workflow_authors.push(out.workflow_authors[0].clone());
+        let mut stray = out.clone();
+        stray.workflow_authors[0].version = 9;
+        for (what, bad) in [("silent", silent), ("twice", twice), ("stray", stray)] {
+            let err = resealed(bad).expect_err(what);
+            assert!(matches!(err, ExportError::Authors { .. }), "{what}: {err}");
+        }
+
+        // A blank author is no author: refused in a file whose digest holds.
+        for blank in ["", " \t\n"] {
+            let mut unsaid = out.clone();
+            unsaid.workflow_authors[2].created_by = blank.into();
+            let err = resealed(unsaid).expect_err("blank");
+            assert!(
+                matches!(&err, ExportError::BlankAuthor { name, version: 2 } if name == "ship-a-change"),
+                "{blank:?}: {err}"
+            );
+        }
+
+        // A format 1 file has no authors at all, and is refused by name.
+        let mut old = serde_json::to_value(&out).expect("encode");
+        let map = old.as_object_mut().expect("an object");
+        map.remove("workflow_authors");
+        map.insert("format".into(), 1.into());
+        let old: RegistryExport = serde_json::from_value(old).expect("format 1 still parses");
+        assert!(matches!(
+            old.checked(),
+            Err(ExportError::Format { found: 1 })
+        ));
     }
 
     #[tokio::test]

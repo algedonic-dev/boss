@@ -165,6 +165,9 @@ pub async fn seed_stations(
             Ok(outcome @ (SeedOutcome::Inserted | SeedOutcome::Published { .. })) => {
                 writes.push((spec.clone(), outcome))
             }
+            Ok(SeedOutcome::Retired { newest }) if takes_a_vacated_name(&versions, &live, spec) => {
+                writes.push((spec.clone(), SeedOutcome::Published { superseded: newest }))
+            }
             Ok(outcome) => kept.push((spec.clone(), outcome)),
             Err(refusal) => refusals.push(refusal),
         }
@@ -204,7 +207,8 @@ pub async fn seed_stations(
         .iter()
         .map(|(s, _)| as_declared_stored(s.clone(), now))
         .collect();
-    let books = Books::for_bundle(&live, &rows);
+    let declared: BTreeSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    let books = Books::for_bundle(&live, &rows, renames(&live, &rows, &declared));
     let order = books.order(&live, &rows)?;
     let report = SeedReport {
         label: seed,
@@ -254,10 +258,19 @@ async fn publish_alone(
         Some(why) => Err(why),
         None => Ok(()),
     };
-    registry
-        .publish_declared_judged(row.clone(), actor, now, &judge)
-        .await
-        .map(|_| ())
+    match books.renames.get(&row.name) {
+        Some(from) => {
+            registry
+                .rename_declared_judged(row.clone(), from, actor, now, &judge)
+                .await
+        }
+        None => {
+            registry
+                .publish_declared_judged(row.clone(), actor, now, &judge)
+                .await
+        }
+    }
+    .map(|_| ())
 }
 
 /// Two linked rows in one write, or neither (backlog 58ee2187). The port
@@ -296,11 +309,7 @@ async fn publish_pair(
                     .clone()
             })
             .collect();
-        let standing = crate::station_tree::validate_station_tree(&before, pools);
-        let added: Vec<String> = crate::station_tree::validate_station_tree(proposed, pools)
-            .into_iter()
-            .filter(|failure| !standing.contains(failure))
-            .collect();
+        let added = crate::station_tree::added_failures(&before, proposed, pools);
         if added.is_empty() {
             Ok(())
         } else {
@@ -316,6 +325,64 @@ async fn publish_pair(
         .publish_linked_pair_judged(changes, actor, now, &judge)
         .await
         .map(|_| ())
+}
+
+/// Whether `spec` is a NEW station under a name a rename gave up, so its
+/// retired rows are not an operator's decision to leave alone (David, on
+/// design ecea7948: Design is left for a station of graphical design;
+/// review 9b5ff53e F1).
+///
+/// The record of the rename is the id: the newest row of the name holds
+/// one that an active station now holds under another name. A name a
+/// person retired leaves its id held by nothing active, and stays
+/// retired whatever the bundle declares. So does the renamed station's
+/// own id under its old name, a row with no id, a version the name has
+/// reached, and a name with a draft in hand.
+fn takes_a_vacated_name(
+    versions: &[StationSpec],
+    live: &[StationSpec],
+    spec: &StationSpec,
+) -> bool {
+    let Some(newest) = versions.iter().max_by_key(|row| row.version) else {
+        return false;
+    };
+    versions
+        .iter()
+        .all(|row| row.status == WorkflowStatus::Retired)
+        && newest.version < spec.version
+        && newest.id.is_some()
+        && spec.id.is_some()
+        && spec.id != newest.id
+        && live.iter().any(|row| row.id == newest.id)
+}
+
+/// The rows of `writes` that are a live station under a new NAME, each
+/// with the name it gives up.
+///
+/// A station's id is the station. A row whose name no active row has, and
+/// whose id one active row holds under a name the bundle no longer
+/// `declared`, is that station renamed: written as a new station beside
+/// it, the id would name two, and nothing could retire the old name first
+/// while children stand under it. While the bundle still declares the old
+/// name, two rows are claiming one id, which [`breaks`] refuses.
+fn renames(
+    live: &[StationSpec],
+    writes: &[StationSpec],
+    declared: &BTreeSet<&str>,
+) -> BTreeMap<String, String> {
+    writes
+        .iter()
+        .filter(|row| row.id.is_some() && !live.iter().any(|l| l.name == row.name))
+        .filter_map(|row| {
+            let mut held = live.iter().filter(|l| l.id == row.id);
+            match (held.next(), held.next()) {
+                (Some(old), None) if !declared.contains(old.name.as_str()) => {
+                    Some((row.name.clone(), old.name.clone()))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// What one transaction of the seed writes, by index into its writes.
@@ -543,7 +610,9 @@ pub fn publish_order(
         .iter()
         .map(|s| as_declared_stored(s.clone(), s.created_at))
         .collect();
-    let order = Books::for_bundle(live, &stored).order(live, &stored)?;
+    let declared = stored.iter().map(|s| s.name.as_str()).collect();
+    let renames = renames(live, &stored, &declared);
+    let order = Books::for_bundle(live, &stored, renames).order(live, &stored)?;
     Ok(order
         .iter()
         .flat_map(Unit::rows)
@@ -562,21 +631,32 @@ pub const ORDER_SEARCH_BOUND: usize = 20_000;
 /// children held to `root_bound`.
 struct Books {
     root_bound: BTreeMap<String, Amount>,
+    /// The new name of each station this bundle renames, and the name it
+    /// gives up ([`renames`]).
+    renames: BTreeMap<String, String>,
 }
 
 impl Books {
-    fn for_bundle(live: &[StationSpec], writes: &[StationSpec]) -> Self {
+    fn for_bundle(
+        live: &[StationSpec],
+        writes: &[StationSpec],
+        renames: BTreeMap<String, String>,
+    ) -> Self {
         let live = refs(live);
-        let end = writes.iter().fold(live.clone(), |rows, s| with(&rows, s));
+        let end = with_all(&live, &refs(writes), &renames);
         Self {
             root_bound: larger_of(root_holds(&live), root_holds(&end)),
+            renames,
         }
     }
 
     /// What writing `unit` at once over `before` breaks that `before` did
     /// not.
     fn new_break(&self, before: &[&StationSpec], unit: &[&StationSpec]) -> Option<String> {
-        self.new_break_over(&breaks(before, &self.root_bound), &with_all(before, unit))
+        self.new_break_over(
+            &breaks(before, &self.root_bound),
+            &with_all(before, unit, &self.renames),
+        )
     }
 
     /// [`Self::new_break`], with `before`'s own breaks already read.
@@ -669,7 +749,7 @@ impl<'a> Search<'a> {
             }
             self.judged += 1;
             let rows: Vec<&'a StationSpec> = unit.rows().iter().map(|j| &writes[*j]).collect();
-            let after = with_all(tree, &rows);
+            let after = with_all(tree, &rows, &self.books.renames);
             if let Some(why) = self.books.new_break_over(&was, &after) {
                 refused.get_or_insert((i, why));
                 continue;
@@ -722,10 +802,19 @@ fn with<'a>(rows: &[&'a StationSpec], spec: &'a StationSpec) -> Vec<&'a StationS
         .collect()
 }
 
-/// [`with`], for every row one transaction writes.
-fn with_all<'a>(rows: &[&'a StationSpec], unit: &[&'a StationSpec]) -> Vec<&'a StationSpec> {
-    unit.iter()
-        .fold(rows.to_vec(), |rows, spec| with(&rows, spec))
+/// [`with`], for every row one transaction writes, each renamed station's
+/// old name gone with its write.
+fn with_all<'a>(
+    rows: &[&'a StationSpec],
+    unit: &[&'a StationSpec],
+    renames: &BTreeMap<String, String>,
+) -> Vec<&'a StationSpec> {
+    unit.iter().fold(rows.to_vec(), |mut rows, spec| {
+        if let Some(from) = renames.get(&spec.name) {
+            rows.retain(|row| row.name != *from);
+        }
+        with(&rows, spec)
+    })
 }
 
 /// The rows of `rows` that stand in the tree, in the order the registry
@@ -1060,6 +1149,253 @@ mod tests {
             );
             assert_eq!(registry.recorded_events().len(), before);
         }
+    }
+
+    /// Engineering's Design station becomes Architecture (David,
+    /// 2026-12-03, on `ecea7948`): the bundle declares the live id under a
+    /// new name and no longer the old one. The seed renames it in one
+    /// write, its child standing under the same id throughout, and a
+    /// second run writes nothing.
+    #[tokio::test]
+    async fn a_bundle_that_renames_a_live_station_retires_its_old_name_in_the_same_write() {
+        let live = [
+            holding("root", 1, None, 0, 0),
+            holding("design", 2, Some("root"), 0, 0),
+            holding("reviews", 1, Some("design"), 0, 0),
+        ];
+        let registry = seeded(&live).await;
+        let id = live[1].id.clone();
+        let mut renamed = holding("architecture", 1, Some("root"), 0, 0);
+        renamed.id = id.clone();
+        let bundle = [live[0].clone(), renamed, live[2].clone()];
+        let told = registry.recorded_events().len();
+
+        seed_stations(&registry, &bundle, &[], &actor(), now(), true)
+            .await
+            .expect("a dry run plans it");
+        assert_eq!(registry.recorded_events().len(), told);
+
+        for _ in 0..2 {
+            seed_stations(&registry, &bundle, &[], &actor(), now(), false)
+                .await
+                .expect("the rename lands, and lands once");
+        }
+        let kinds: Vec<(String, String)> = registry.recorded_events()[told..]
+            .iter()
+            .map(|e| (e.kind.clone(), e.payload["name"].as_str().unwrap().into()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (crate::events::STATION_RETIRED.into(), "design".to_string()),
+                (
+                    crate::events::STATION_PUBLISHED.into(),
+                    "architecture".to_string()
+                ),
+            ]
+        );
+        let active = registry.list_active().await.expect("list");
+        assert_eq!(
+            crate::station_tree::validate_station_tree(&active, &[]),
+            Vec::<String>::new()
+        );
+        let named: Vec<&str> = active
+            .iter()
+            .filter(|r| r.id == id)
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(named, vec!["architecture"]);
+    }
+
+    /// The rows a renamed station leaves: `design` retired at v2 and its
+    /// id active as `architecture`. The second value is what the bundle
+    /// declares beside a new station.
+    async fn renamed_design() -> (InMemoryStations, [StationSpec; 2]) {
+        let live = [
+            holding("root", 1, None, 0, 0),
+            holding("design", 2, Some("root"), 0, 0),
+        ];
+        let registry = seeded(&live).await;
+        let mut renamed = holding("architecture", 1, Some("root"), 0, 0);
+        renamed.id = live[1].id.clone();
+        let bundle = [live[0].clone(), renamed];
+        seed_stations(&registry, &bundle, &[], &actor(), now(), false)
+            .await
+            .expect("the rename lands");
+        (registry, bundle)
+    }
+
+    /// `design` at `version` holding `id`, beside `bundle`.
+    fn beside(bundle: &[StationSpec; 2], version: i32, id: &str) -> Vec<StationSpec> {
+        let mut design = holding("design", version, Some("root"), 0, 0);
+        design.id = Some(id.into());
+        [bundle.to_vec(), vec![design]].concat()
+    }
+
+    /// David renamed Engineering's Design station so the name is free for
+    /// a station of graphical design (`ecea7948`; review 9b5ff53e F1). A
+    /// row that takes the vacated name with an id of its own is a new
+    /// station: the bundle publishes it over the retired rows, a dry run
+    /// says so, a second run writes nothing, and the renamed station
+    /// keeps its row.
+    #[tokio::test]
+    async fn a_name_a_rename_vacated_takes_a_new_station_from_the_bundle() {
+        let (registry, bundle) = renamed_design().await;
+        let told = registry.recorded_events().len();
+        let bundle = beside(&bundle, 3, "id-graphics");
+        let outcome = |report: &SeedReport| {
+            report
+                .rows
+                .iter()
+                .find(|r| r.name == "design")
+                .map(|r| r.outcome.clone())
+        };
+        for dry_run in [true, false] {
+            let report = seed_stations(&registry, &bundle, &[], &actor(), now(), dry_run)
+                .await
+                .expect("a new station under a free name");
+            assert_eq!(
+                outcome(&report),
+                Some(SeedOutcome::Published { superseded: 2 }),
+                "dry_run {dry_run}"
+            );
+        }
+        let design = registry.get_active("design").await.expect("live");
+        assert_eq!(
+            (design.version, design.id.as_deref()),
+            (3, Some("id-graphics"))
+        );
+        let renamed = registry.get_active("architecture").await.expect("kept");
+        assert_eq!(
+            (renamed.version, renamed.id.as_deref()),
+            (1, Some("id-design"))
+        );
+        assert_eq!(registry.recorded_events().len(), told + 1, "one write");
+        let again = seed_stations(&registry, &bundle, &[], &actor(), now(), false)
+            .await
+            .expect("a second run");
+        assert_eq!(outcome(&again), Some(SeedOutcome::Present));
+        assert_eq!(registry.recorded_events().len(), told + 1);
+
+        // Retired by a person afterwards, it stays retired: its id is
+        // under no other name, so nothing vacated this one.
+        registry
+            .retire("design", &actor(), now())
+            .await
+            .expect("the operator's retire");
+        let report = seed_stations(
+            &registry,
+            &beside(&[bundle[0].clone(), bundle[1].clone()], 4, "id-third"),
+            &[],
+            &actor(),
+            now(),
+            false,
+        )
+        .await
+        .expect("seed");
+        assert_eq!(outcome(&report), Some(SeedOutcome::Retired { newest: 3 }));
+    }
+
+    /// A name a person retired before stations held ids says nothing of
+    /// where it went: an active row that holds no id either is not it.
+    #[tokio::test]
+    async fn a_retired_name_with_no_id_was_vacated_by_nobody() {
+        let registry = seeded(&[spec("dock", 3), spec("repair", 1)]).await;
+        registry
+            .retire("dock", &actor(), now())
+            .await
+            .expect("the operator's retire");
+        let bundle = [holding("dock", 4, None, 0, 0), spec("repair", 1)];
+        let report = seed_stations(&registry, &bundle, &[], &actor(), now(), false)
+            .await
+            .expect("seed");
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|r| r.name == "dock" && r.outcome == SeedOutcome::Retired { newest: 3 }),
+            "{report}"
+        );
+        assert!(registry.get_active("dock").await.is_err());
+    }
+
+    /// What the vacated name does NOT admit: the renamed station's own id
+    /// back under its old name, a row with no id, a version at or below
+    /// the newest, and a name somebody is drafting on. Each is left alone,
+    /// as a retired lineage always was, and writes nothing.
+    #[tokio::test]
+    async fn a_vacated_name_is_left_alone_for_anything_but_a_new_station() {
+        let (registry, bundle) = renamed_design().await;
+        let mut no_id = beside(&bundle, 3, "id-graphics");
+        no_id[2].id = None;
+        no_id[2].mode = None;
+        no_id[2].parent = None;
+        let told = registry.recorded_events().len();
+        for (case, declared) in [
+            ("its old id", beside(&bundle, 3, "id-design")),
+            ("no id", no_id),
+            ("the newest version", beside(&bundle, 2, "id-graphics")),
+            ("a lower version", beside(&bundle, 1, "id-graphics")),
+        ] {
+            let report = seed_stations(&registry, &declared, &[], &actor(), now(), false)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(
+                report
+                    .rows
+                    .iter()
+                    .any(|r| r.name == "design" && r.outcome == SeedOutcome::Retired { newest: 2 }),
+                "{case}: {report}"
+            );
+            assert!(registry.get_active("design").await.is_err(), "{case}");
+            assert_eq!(registry.recorded_events().len(), told, "{case}");
+        }
+
+        registry
+            .create_draft(beside(&bundle, 3, "id-design").remove(2), &actor(), now())
+            .await
+            .expect("an operator's draft");
+        let report = seed_stations(
+            &registry,
+            &beside(&bundle, 4, "id-graphics"),
+            &[],
+            &actor(),
+            now(),
+            false,
+        )
+        .await
+        .expect("seed");
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|r| r.outcome == SeedOutcome::Retired { newest: 3 }),
+            "a draft in hand is the operator's: {report}"
+        );
+        assert!(registry.get_active("design").await.is_err());
+    }
+
+    /// While the bundle still declares the old name, a second row at its
+    /// id is two stations claiming one, not a rename: refused whole.
+    #[tokio::test]
+    async fn a_second_name_for_an_id_the_bundle_still_declares_is_refused() {
+        let live = [
+            holding("root", 1, None, 0, 0),
+            holding("design", 2, Some("root"), 0, 0),
+        ];
+        let registry = seeded(&live).await;
+        let mut second = holding("architecture", 1, Some("root"), 0, 0);
+        second.id = live[1].id.clone();
+        let bundle = [live[0].clone(), live[1].clone(), second];
+        let err = seed_stations(&registry, &bundle, &[], &actor(), now(), false)
+            .await
+            .expect_err("one id, two declared names");
+        assert!(err.to_string().contains("architecture"), "{err}");
+        assert_eq!(
+            registry.get_active("design").await.expect("kept").version,
+            2
+        );
+        assert!(registry.get_active("architecture").await.is_err());
     }
 
     #[tokio::test]
@@ -1427,15 +1763,14 @@ mod tests {
     /// written active beside Alpha.
     #[tokio::test]
     async fn a_row_is_judged_as_the_active_row_it_is_written_as() {
-        let registry = seeded(&[
-            holding("root", 1, None, 0, 0),
-            holding("alpha", 1, Some("root"), 0, 0),
-        ])
-        .await;
+        // The bundle still declares Alpha: without it, Beta at Alpha's id
+        // is Alpha renamed ([`renames`]).
+        let alpha = holding("alpha", 1, Some("root"), 0, 0);
+        let registry = seeded(&[holding("root", 1, None, 0, 0), alpha.clone()]).await;
         let mut beta = holding("beta", 1, Some("root"), 0, 0);
         beta.id = Some("id-alpha".into());
         beta.status = crate::registry::WorkflowStatus::Draft;
-        let err = seed_stations(&registry, &[beta], &[], &actor(), now(), false)
+        let err = seed_stations(&registry, &[alpha, beta], &[], &actor(), now(), false)
             .await
             .expect_err("Beta would be written active at Alpha's id");
         assert!(err.to_string().contains("id-alpha"), "{err}");

@@ -37,7 +37,7 @@ describe("a station's prefix is its address with the root's own segment dropped"
     // prefix is found by the tree's shape, never by a name.
     expect(prefix.get('company')).toBe('');
     expect(prefix.get('engineering')).toBe('/engineering');
-    expect(prefix.get('design')).toBe('/engineering/design');
+    expect(prefix.get('architecture')).toBe('/engineering/architecture');
     expect(prefix.get('estate')).toBe('/operations/estate');
   });
 
@@ -70,7 +70,7 @@ const SCHEME: Readonly<Record<string, string>> = {
   'system-credentials': '/operations/vault/credentials',
   'system-dispatcher-rules': '/engineering/registry/rules',
   'system-dispatcher-rule': '/engineering/registry/rules/:ruleName',
-  'system-design': '/engineering/design',
+  'system-design': '/engineering/architecture',
   'system-codebase': '/engineering/codebase',
   'system-estate': '/operations/estate',
   'system-kb': '/engineering/kb',
@@ -196,7 +196,7 @@ describe('a re-parented station moves its pages, and the old address answers not
 
   test('the nav reads the new address', () => {
     expect(pathOf('workflows', AFTER)).toBe('/operations/engineering/registry');
-    expect(pathOf('system-design', AFTER)).toBe('/operations/engineering/design');
+    expect(pathOf('system-design', AFTER)).toBe('/operations/engineering/architecture');
     // A page hosted elsewhere does not move.
     expect(pathOf('system-estate', AFTER)).toBe('/operations/estate');
   });
@@ -287,9 +287,9 @@ describe("a station's own address is its page where no page is hosted there", ()
     // Its jobs view is the department's alone.
     expect(withRoster(parseRoute('/engineering/jobs', '', AT), '/engineering/jobs', roster, AT).kind).toBe('notFound');
   });
-  test('a hosted page at a station address wins: /engineering/design is the design reviews', () => {
-    expect(parseRoute('/engineering/design', '', AT)).toEqual({ kind: 'systemDesign' });
-    expect(stationAtPath(AT, '/engineering/design')?.name).toBe('design');
+  test('a hosted page at a station address wins: /engineering/architecture is the design reviews', () => {
+    expect(parseRoute('/engineering/architecture', '', AT)).toEqual({ kind: 'systemDesign' });
+    expect(stationAtPath(AT, '/engineering/architecture')?.name).toBe('architecture');
   });
 });
 

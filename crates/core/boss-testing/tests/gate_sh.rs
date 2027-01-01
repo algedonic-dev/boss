@@ -1488,6 +1488,14 @@ fn the_receipt_times_every_check() {
 /// clone alone would gate the committed script and pass or fail about
 /// the wrong version (a read without its version is a guess).
 fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
+    auto_scope_of_with(label, touch, &[])
+}
+
+fn auto_scope_of_with(
+    label: &str,
+    touch: &[&str],
+    replace: &[(&str, &str, &str)],
+) -> (String, serde_json::Value) {
     let root = repo_root();
     let dir = boss_testing::scratch_dir(label);
     let tree = dir.join("tree");
@@ -1526,9 +1534,11 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
     // otherwise pairs the working reader with pre-repair membership.
     for rel in [
         "infra/gate.sh",
+        "infra/gate-runner/agent-cli-model-change.py",
         "infra/gate-runner/test-targets.py",
         "crates/core/boss-testing/Cargo.toml",
         "crates/core/boss-jobs/Cargo.toml",
+        "crates/core/boss-jobs/tests/the_cli_agents_are_registrable_and_priced.rs",
     ] {
         // mode-bits-ok: interpreters below open these files read-only
         std::fs::copy(root.join(rel), tree.join(rel))
@@ -1550,6 +1560,10 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         }
     }
     git(
+        &["add", "--", "infra/gate-runner/agent-cli-model-change.py"],
+        &tree,
+    );
+    git(
         &[
             "-c",
             "user.email=gate-scope@test",
@@ -1563,6 +1577,28 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         ],
         &tree,
     );
+    git(&["branch", "scope-base"], &tree);
+    for (rel, from, to) in replace {
+        let path = tree.join(rel);
+        let contents = std::fs::read_to_string(&path).expect("read mutation input");
+        assert!(contents.contains(from), "{rel} must contain {from}");
+        boss_testing::write_file(&path, &contents.replace(from, to));
+    }
+    if !replace.is_empty() {
+        git(
+            &[
+                "-c",
+                "user.email=gate-scope@test",
+                "-c",
+                "user.name=gate-scope",
+                "commit",
+                "--quiet",
+                "-am",
+                "mutate the agent CLI configuration",
+            ],
+            &tree,
+        );
+    }
     // An existing file is EDITED, not blanked: a real car keeps what the
     // file says, and the scope can depend on it — the recovery sheet's
     // `file =` references are part of the map (backlog 6ac90873), so a
@@ -1596,7 +1632,7 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         .env("BOSS_GATE_DF_CMD", fake.to_str().expect("utf8"))
         .env("BOSS_GATE_MIN_FREE_GB", "12")
         .env("BOSS_GATE_RECEIPT", receipt.to_str().expect("utf8"))
-        .env("BOSS_GATE_TRUNK", "HEAD")
+        .env("BOSS_GATE_TRUNK", "scope-base")
         .output()
         .expect("run gate.sh --auto in the scratch clone");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1621,6 +1657,111 @@ fn auto_scope_of(label: &str, touch: &[&str]) -> (String, serde_json::Value) {
         "membership refusal must be named without an interpreter traceback: {stderr}"
     );
     (stdout, parsed)
+}
+
+#[test]
+fn only_model_value_changes_take_the_agent_cli_reader_lane() {
+    let cli = "infra/dev/cli";
+    let codex = format!("{cli}/codex-config.toml");
+    let agents = format!("{cli}/agents.json");
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(repo_root().join(&codex)).unwrap()).unwrap();
+    let current = config["model"].as_str().expect("current Codex model");
+    let codex_from = format!("\nmodel = \"{current}\"\n");
+    let agents_from = format!("\"default_model\": \"{current}\"");
+    let model_edits: [(&str, &str, &str); 2] = [
+        (&codex, &codex_from, "\nmodel = \"fixture-model\"\n"),
+        (
+            &agents,
+            &agents_from,
+            "\"default_model\": \"fixture-model\"",
+        ),
+    ];
+    let (out, receipt) = auto_scope_of_with("gate-scope-agent-cli-model", &[], &model_edits);
+    assert_eq!(receipt["agent_cli_models_only"], true, "{out}");
+    assert_eq!(receipt["mode"], "auto", "{out}");
+    for reader in [
+        "the_cli_agents_are_registrable_and_priced",
+        "dev_session_sh",
+        "the_cli_sessions_reach_their_doors",
+    ] {
+        assert!(out.contains(reader), "the lane must name {reader}: {out}");
+    }
+    assert_eq!(scope_of(&receipt), ["boss-jobs", "boss-testing"], "{out}");
+
+    // Keep the same aligned model edits and change one independent field.
+    // A display-name edit alone would leave the model values equal.
+    let agents_config: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(repo_root().join(&agents)).unwrap()).unwrap();
+    let codex_agent = agents_config
+        .iter()
+        .find(|agent| agent["id"] == "agent-codex")
+        .expect("Codex agent declaration");
+    let display_name_from = format!("\"display_name\": {}", codex_agent["display_name"]);
+    let (out, receipt) = auto_scope_of_with(
+        "gate-scope-agent-cli-model-and-display-name",
+        &[],
+        &[
+            model_edits[0],
+            model_edits[1],
+            (
+                &agents,
+                &display_name_from,
+                "\"display_name\": \"Gate scope fixture\"",
+            ),
+        ],
+    );
+    assert_eq!(
+        receipt["agent_cli_models_only"], false,
+        "display name: {out}"
+    );
+    assert_eq!(receipt["mode"], "full", "display name: {out}");
+
+    for (label, path, from, to) in [
+        (
+            "approval",
+            &codex,
+            "\napproval_policy = \"on-request\"",
+            "\napproval_policy = \"never\"",
+        ),
+        (
+            "unknown-key",
+            &codex,
+            "\n[sandbox_workspace_write]",
+            "\nnew_config_key = true\n\n[sandbox_workspace_write]",
+        ),
+        (
+            "role",
+            &agents,
+            "\"role\": \"platform-admin\"",
+            "\"role\": null",
+        ),
+        (
+            "model-shape",
+            &codex,
+            &codex_from,
+            "\nmodel = [\"fixture-model\"]\n",
+        ),
+    ] {
+        let (out, receipt) = auto_scope_of_with(
+            &format!("gate-scope-agent-cli-{label}"),
+            &[],
+            &[(path, from, to)],
+        );
+        assert_eq!(receipt["agent_cli_models_only"], false, "{label}: {out}");
+        assert_eq!(receipt["mode"], "full", "{label}: {out}");
+    }
+
+    let (out, receipt) = auto_scope_of_with(
+        "gate-scope-agent-cli-mixed",
+        &["crates/core/boss-jobs/src/lib.rs"],
+        &[(&codex, &codex_from, "\nmodel = \"fixture-model\"\n")],
+    );
+    assert_eq!(
+        receipt["agent_cli_models_only"], false,
+        "mixed change: {out}"
+    );
+    assert_eq!(receipt["mode"], "full", "mixed change: {out}");
 }
 
 fn scope_of(receipt: &serde_json::Value) -> Vec<String> {
@@ -1992,6 +2133,225 @@ fn a_registry_only_change_skips_the_compile_checks_and_keeps_every_reader() {
         !mixed_out.contains("gate: --auto data only"),
         "a mixed change must not announce the data lane.\nstdout: {mixed_out}"
     );
+}
+
+/// A rule moves no Rust and no crate compiles one in, so a change of
+/// rules alone runs the tests that read them and not the whole of every
+/// crate those tests live in (backlog a0d18d46: 406 programs, 2,084 s,
+/// for one rule). What it must keep is each way a test reaches a rule,
+/// and a change it cannot place must keep the wider scope.
+#[test]
+fn a_change_of_rules_alone_runs_the_tests_that_read_them() {
+    let rule = "infra/dispatcher/rules/run-car-probes-on-train-arrived.toml";
+    let (out, receipt) = auto_scope_of("gate-scope-rules-only", &[rule]);
+    assert_eq!(receipt["rules_only"], true, "{out}");
+    assert_eq!(receipt["data_only"], true, "{out}");
+    let rows = |files: &[&str]| {
+        std::process::Command::new("python3")
+            .arg("infra/gate-runner/rule-readers.py")
+            .args(files)
+            .current_dir(repo_root())
+            .output()
+            .expect("run rule-readers.py")
+    };
+    let named = rows(&[rule]);
+    assert!(named.status.success(), "{named:?}");
+    let named = String::from_utf8(named.stdout).expect("utf8");
+    for (reader, how) in [
+        (
+            "boss-dispatcher test:dispatcher_rules_seed ",
+            "a shared module of its test",
+        ),
+        (
+            "boss-dispatcher-handlers lib a_probed_car_aboard_the_train_gets_one_bounded_request",
+            "the rule by name",
+        ),
+        (
+            "boss-jobs lib failure_facts::",
+            "a constant that stands below another test",
+        ),
+        (
+            "boss-dispatcher-handlers lib handlers::verdict_streak::",
+            "a helper its unit tests share",
+        ),
+        (
+            "boss-testing test:github_act_sh ",
+            "a script that reads the directory",
+        ),
+        (
+            "boss-testing test:codebase_metrics_sh ",
+            "a script that counts the rules",
+        ),
+    ] {
+        assert!(
+            named.lines().any(|l| l.starts_with(reader)),
+            "{reader}reads the rules through {how} and must run:\n{named}"
+        );
+    }
+    // Programs, as the 406 above were counted: a crate's own unit tests are
+    // one program, run once for each reader in it.
+    let programs = named
+        .lines()
+        .filter_map(|l| l.rsplit_once(' ').map(|(program, _)| program))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert!(
+        programs < 300,
+        "{programs} programs is no longer a narrow lane:\n{named}"
+    );
+
+    // Beside another kind of row, and for a rule this tree does not hold,
+    // every reading crate runs whole.
+    let (out, mixed) = auto_scope_of(
+        "gate-scope-rules-and-a-verb",
+        &[rule, "infra/ops/verbs/agent-image-status.json"],
+    );
+    assert_eq!(mixed["rules_only"], false, "{out}");
+    assert_eq!(mixed["data_only"], true, "{out}");
+    let gone = rows(&["infra/dispatcher/rules/no-such-rule.toml"]);
+    assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+    assert!(gone.stdout.is_empty(), "{gone:?}");
+}
+
+/// Each step a read may be taken through, in a tree written for it. A
+/// roster that follows one step and stops leaves the test out in silence
+/// (review 2246516e of car 52008472, F1), so the whole roster is held, and
+/// a step the selector cannot follow must keep the wider scope.
+#[test]
+fn a_rules_readers_are_followed_through_every_step() {
+    let dir = boss_testing::scratch_dir("rule-readers-steps");
+    let put = |path: &str, text: &str| {
+        let at = dir.join(path);
+        boss_testing::create_dir(at.parent().expect("a parent"));
+        boss_testing::write_file(&at, text);
+    };
+    let unit = |body: &str| format!("#[cfg(test)]\nmod tests {{\n{body}\n}}\n");
+    let rule = "infra/dispatcher/rules/one.toml";
+    put(rule, "");
+    put("infra/reads.sh", "ls infra/dispatcher/rules\n");
+    put("infra/calls.sh", "bash infra/reads.sh\n");
+    put("infra/calls-the-caller.sh", "bash infra/calls.sh\n");
+    put("infra/names-it.sh", "echo \"run reads.sh first\" >&2\n");
+    put("infra/says-and-runs.sh", "echo \"$(infra/reads.sh)\"\n");
+    let shell = "crates/core/boss-testing/tests";
+    for script in ["calls-the-caller", "names-it", "says-and-runs"] {
+        put(
+            &format!("{shell}/{}_sh.rs", script.replace('-', "_")),
+            &format!("const SCRIPT: &str = \"infra/{script}.sh\";\n"),
+        );
+    }
+    let demo = "crates/core/demo/src";
+    put(
+        &format!("{demo}/lib.rs"),
+        "#[cfg(test)]\nmod support;\nmod chain;\nmod constant;\nmod library;\nmod none;\nmod typed;\n",
+    );
+    put(
+        &format!("{demo}/support.rs"),
+        "pub const DIR: &str = \"infra/dispatcher/rules\";\n\n\
+         fn inner() -> String {\n    read(\"infra/dispatcher/rules\")\n}\n\n\
+         pub fn outer() -> String {\n    inner()\n}\n\n\
+         pub struct Table;\n\n\
+         impl Table {\n    pub fn load() -> String {\n        outer()\n    }\n}\n\n\
+         pub fn unrelated() {}\n",
+    );
+    for (file, used) in [
+        ("chain", "crate::support::outer()"),
+        ("constant", "read(crate::support::DIR)"),
+        ("library", "boss_testing::table()"),
+        ("none", "crate::support::unrelated()"),
+        ("typed", "crate::support::Table::load()"),
+    ] {
+        put(
+            &format!("{demo}/{file}.rs"),
+            &unit(&format!(
+                "    #[test]\n    fn {file}_case() {{\n        {used};\n    }}"
+            )),
+        );
+    }
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run git");
+        assert!(done.status.success(), "{done:?}");
+    };
+    let rows = || {
+        git(&["add", "-A"]);
+        std::process::Command::new("python3")
+            .arg(repo_root().join("infra/gate-runner/rule-readers.py"))
+            .arg(rule)
+            .current_dir(&dir)
+            .output()
+            .expect("run rule-readers.py")
+    };
+    git(&["init", "-q"]);
+    let named = rows();
+    assert!(named.status.success(), "{named:?}");
+    let roster = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let mut want = vec![
+        "boss-testing test:calls_the_caller_sh calls_the_caller_sh",
+        "boss-testing test:says_and_runs_sh says_and_runs_sh",
+        "demo lib chain_case",
+        "demo lib constant_case",
+        "demo lib support::",
+        "demo lib typed_case",
+    ];
+    assert_eq!(roster(&named), want, "{named:?}");
+
+    // boss-testing is every crate's test library, so a read in it is
+    // followed across crates.
+    put(
+        "crates/core/boss-testing/src/lib.rs",
+        "fn found() -> String {\n    read(\"infra/dispatcher/rules\")\n}\n\n\
+         pub fn table() -> String {\n    found()\n}\n",
+    );
+    let named = rows();
+    want.insert(4, "demo lib library_case");
+    assert_eq!(roster(&named), want, "{named:?}");
+
+    put(
+        &format!("{demo}/none.rs"),
+        &unit(
+            "    use crate::support::outer as other;\n\n    #[test]\n    fn none_case() {\n        other();\n    }",
+        ),
+    );
+    let renamed = rows();
+    assert_eq!(renamed.status.code(), Some(1), "{renamed:?}");
+    assert!(renamed.stdout.is_empty(), "{renamed:?}");
+}
+
+/// A rule's readers open test databases, so they run at the width the
+/// wide runner would take on the same allocation, not at its cap (review
+/// 2246516e of car 52008472, F2).
+#[test]
+fn a_rules_readers_run_at_the_wide_runners_width() {
+    for (rules_only, want) in [("1", "2"), ("0", "4")] {
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                "eval \"$(sed -n '/^run_reader_tests() {/,/^}/p' infra/gate.sh)\"\n\
+                 run_declared_pins() { echo \"width=$CARGO_BUILD_JOBS\"; }\n\
+                 READERS=(x)\nrun_reader_tests",
+            ])
+            .current_dir(repo_root())
+            .env("AUTO_RULES_ONLY", rules_only)
+            .env("CARGO_BUILD_JOBS", "4")
+            .env_remove("BOSS_TEST_BINARIES_WIDE")
+            .env_remove("BOSS_TEST_POSTGRES_ADMIN_URL")
+            .output()
+            .expect("run run_reader_tests");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.lines().any(|l| l == format!("width={want}")),
+            "rules only {rules_only}: {out:?}"
+        );
+    }
 }
 
 /// THE PACKET (backlog 1b52c278). Train #470's car 4f1ba1f9 edited
@@ -3935,10 +4295,46 @@ impl Drop for CarScopeTree {
     }
 }
 
-fn ran_workspace_clippy(cargo_log: &str) -> bool {
-    cargo_log
-        .lines()
-        .any(|l| l.starts_with("clippy --workspace"))
+/// What `--lint` asked clippy to check: `--workspace`, or the `-p` list.
+fn clippy_scope(cargo_log: &str) -> Option<String> {
+    cargo_log.lines().find_map(|l| {
+        let (scope, flags) = l.strip_prefix("clippy ")?.split_once(" --all-features")?;
+        assert_eq!(
+            flags, " --all-targets -- -D warnings",
+            "the gate's own flags"
+        );
+        Some(scope.to_string())
+    })
+}
+
+/// A changed root Cargo.toml carries every crate's lints and
+/// dependencies, so no crate list is narrower than the workspace
+/// (backlog 46e496d6).
+#[test]
+fn a_lint_preflight_checks_the_workspace_when_its_manifest_changed() {
+    // The car takes the manifest away: a tree that holds one starts the
+    // gate's scope self-test, which needs the real workspace.
+    let tree = CarScopeTree::new("root-manifest");
+    let manifest = tree.tree.join("Cargo.toml");
+    let source = tree.tree.join("crates/core/boss-a/src/lib.rs");
+    tree.vcs(&["checkout", "-q", "main"]);
+    boss_testing::write_file(&manifest, "[workspace]\n");
+    tree.vcs(&["add", "."]);
+    tree.commit("main holds a workspace manifest");
+    tree.vcs(&["checkout", "-q", "car"]);
+    tree.vcs(&["reset", "-q", "--hard", "main"]);
+    std::fs::remove_file(&manifest).expect("take the manifest away");
+    boss_testing::write_file(&source, "// the car's change\n");
+    tree.vcs(&["add", "-A"]);
+    tree.commit("the car changes boss-a and the workspace manifest");
+    let (out, log) = tree.lint("main");
+    let t = both(&out);
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("--workspace"),
+        "{log}\n{t}"
+    );
+    assert_eq!(out.status.code(), Some(0), "{t}");
 }
 
 /// THE DEFECT, in the shape it had: the car's commits change a crate
@@ -3956,14 +4352,17 @@ fn a_lint_preflight_runs_clippy_for_a_car_beside_an_uncommitted_edit() {
         }
         let (out, log) = tree.lint("main");
         let t = both(&out);
-        assert!(
-            ran_workspace_clippy(&log),
-            "[{tag}] the car's commits change boss-a, so --lint must run workspace clippy \
+        assert_eq!(
+            clippy_scope(&log).as_deref(),
+            Some("--no-deps -p boss-a"),
+            "[{tag}] the car's commits change boss-a, so --lint must run clippy on it \
              whatever else the tree holds; an uncommitted Cargo.lock hid the whole car on \
              7aef2405 (backlog d472aeaf). cargo was asked:\n{log}\n{t}"
         );
         assert!(
-            t.contains("workspace clippy, including dependents of boss-a"),
+            t.contains(
+                "pre-flight: clippy on boss-a — the crates that depend on them are the gate's"
+            ),
             "[{tag}] the scope names the car's crate:\n{t}"
         );
         assert!(!t.contains("no crate implied"), "[{tag}] {t}");
@@ -3980,7 +4379,11 @@ fn a_lint_preflight_scopes_a_clean_car_and_skips_a_tree_that_adds_nothing() {
     let tree = CarScopeTree::new("controls");
     let (out, log) = tree.lint("main");
     let t = both(&out);
-    assert!(ran_workspace_clippy(&log), "a clean car:\n{log}\n{t}");
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("--no-deps -p boss-a"),
+        "a clean car:\n{log}\n{t}"
+    );
     assert_eq!(out.status.code(), Some(0), "{t}");
 
     tree.vcs(&["checkout", "-q", "main"]);
@@ -3988,7 +4391,7 @@ fn a_lint_preflight_scopes_a_clean_car_and_skips_a_tree_that_adds_nothing() {
     let (out, log) = tree.lint("main");
     let t = both(&out);
     assert!(
-        !ran_workspace_clippy(&log),
+        clippy_scope(&log).is_none(),
         "a tree that adds nothing over the trunk has nothing to compile:\n{log}\n{t}"
     );
     assert!(t.contains("no crate implied by the tree"), "{t}");
@@ -4004,9 +4407,10 @@ fn a_lint_preflight_that_cannot_find_its_base_runs_clippy_and_says_so() {
     let tree = CarScopeTree::new("no-base");
     let (out, log) = tree.lint("refs/heads/no-such-trunk");
     let t = both(&out);
-    assert!(
-        ran_workspace_clippy(&log),
-        "an unresolvable base must run clippy, not skip it:\n{log}\n{t}"
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("--workspace"),
+        "an unresolvable base must run the whole workspace, not skip it:\n{log}\n{t}"
     );
     assert!(
         t.contains("refs/heads/no-such-trunk") && t.contains("cannot find"),
@@ -4042,13 +4446,14 @@ fn a_lint_preflight_reads_a_path_git_would_quote() {
 
     let (out, log) = tree.lint_with("main", quoted);
     let t = both(&out);
-    assert!(
-        ran_workspace_clippy(&log),
+    assert_eq!(
+        clippy_scope(&log).as_deref(),
+        Some("--no-deps -p boss-a"),
         "the car's only change is crates/core/boss-a/src/café.rs, so --lint must run \
-         workspace clippy; a git-quoted spelling mapped to no crate. cargo was asked:\n{log}\n{t}"
+         clippy on boss-a; a git-quoted spelling mapped to no crate. cargo was asked:\n{log}\n{t}"
     );
     assert!(
-        t.contains("workspace clippy, including dependents of boss-a"),
+        t.contains("pre-flight: clippy on boss-a — the crates that depend on them are the gate's"),
         "the scope names the crate the file is in:\n{t}"
     );
     assert!(!t.contains("no crate implied"), "{t}");
@@ -4116,7 +4521,7 @@ fn a_lint_preflight_refuses_an_untracked_file_whose_name_holds_a_newline() {
              name became an empty substitution and --lint exited 0:\n{t}"
         );
         assert!(
-            !ran_workspace_clippy(&log),
+            clippy_scope(&log).is_none(),
             "[{tag}] a refusal compiles nothing:\n{log}"
         );
         assert!(
@@ -4213,12 +4618,12 @@ fn a_lint_preflight_scopes_a_car_whose_only_change_has_a_newline_in_its_name() {
         let (out, log) = tree.lint("main");
         let t = both(&out);
         assert!(
-            ran_workspace_clippy(&log),
+            clippy_scope(&log).is_some_and(|s| s.contains("-p boss-jobs")),
             "[{read}] a workflow bundle scopes boss-jobs whatever bytes its name holds; split \
              at the newline it mapped to no crate. cargo was asked:\n{log}\n{t}"
         );
         assert!(
-            t.contains("workspace clippy, including dependents of boss-jobs"),
+            t.contains("pre-flight: clippy on") && t.contains("boss-jobs"),
             "[{read}] the scope names boss-jobs:\n{t}"
         );
         assert!(!t.contains("no crate implied"), "[{read}] {t}");

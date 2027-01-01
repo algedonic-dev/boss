@@ -35,7 +35,7 @@ impl Metadata for Fixture {
     }
 }
 pub(crate) fn credential() -> Value {
-    json!({"id":"managed-login","kind":"managed-codex-login","issuer":"codex-managed","principal":"david@algedonic.dev","scopes":["harness-login"],"rotated_at":GENERATION,"storage_location":"Secret boss-dev/fixture-login/auth.json","consumers":[{"kind":"harness","location":"codex-exec"}],"rotation_policy":"on-demand","notes":"synthetic metadata; no value"})
+    json!({"id":"managed-login","kind":"managed-codex-login","issuer":super::super::verification::ISSUER,"principal":"david@algedonic.dev","scopes":["harness-login"],"rotated_at":GENERATION,"storage_location":"Secret boss-dev/fixture-login/auth.json","consumers":[{"kind":"harness","location":"codex-exec"}],"rotation_policy":"on-demand","notes":"synthetic metadata; no value"})
 }
 #[tokio::test]
 async fn a_native_reader_retains_known_http_refusal_and_full_body_before_judgement() {
@@ -223,6 +223,7 @@ async fn an_unparseable_registry_install_generation_never_resolves_scope() {
     record.installed.storage_generation = "not-a-time".into();
     q.phase = ipc::Phase::Acquire {
         generation: "not-a-time".into(),
+        execution: None,
     };
     let mut value = credential();
     value["rotated_at"] = json!("not-a-time");
@@ -265,7 +266,7 @@ pub(crate) fn fixture() -> (
         helper_sha256: "c".repeat(64),
         kubectl_sha256: "d".repeat(64),
         credential: "managed-login".into(),
-        issuer: "codex-managed".into(),
+        issuer: super::super::verification::ISSUER.into(),
         principal: "david@algedonic.dev".into(),
         scopes: vec!["harness-login".into()],
         storage_generation: GENERATION.into(),
@@ -274,6 +275,7 @@ pub(crate) fn fixture() -> (
         renewal_owner: "broker".into(),
     };
     let caller = ipc::Caller {
+        pod_name: Some("controller".into()),
         pod_uid: uuid::Uuid::from_u128(1),
         service_account_uid: uuid::Uuid::from_u128(2),
         expires_at: boss_clock_client::wall_now().timestamp() + 60,
@@ -302,6 +304,7 @@ pub(crate) fn fixture() -> (
         nonce: uuid::Uuid::from_u128(3),
         phase: ipc::Phase::Acquire {
             generation: b.storage_generation.clone(),
+            execution: None,
         },
     };
     let run = json!({"id":p.run,"kind":"agent-run","status":"open","steps":[{"spec_slug":"building","status":"active","assignee_id":p.actor,"metadata":{"worker_start_expectation":{"schema":2,"observer":p.observer,"actor":p.actor,"snapshot_sha256":p.snapshot.sha256,"prompt_sha256":crate::launch_controller::hash(&p.prompt)}}}]});
@@ -360,8 +363,9 @@ async fn acquire_precedes_compute_creation_but_bind_requires_originals() {
     for phase in [
         ipc::Phase::Acquire {
             generation: GENERATION.into(),
+            execution: None,
         },
-        ipc::Phase::Bind,
+        ipc::Phase::Bind {},
     ] {
         let (mut r, run, mut objects, c, mut q) = fixture();
         r.original_job = Value::Null;
@@ -411,7 +415,9 @@ async fn protected_records_read_installation_independently_and_confine_metadata_
     // mode-bits-ok: this is the broker metadata directory; traversal is required, no executable is written.
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let owner = std::fs::metadata(&root).unwrap().uid();
-    let (r, _, _, _, q) = fixture();
+    let (mut r, _, _, _, q) = fixture();
+    r.store_root = root.join("fixed-store");
+    r.owner = owner;
     let record = root.join(format!("{}.json", q.run));
     let install = root.join("installation.json");
     std::fs::write(&record, serde_json::to_vec(&r).unwrap()).unwrap();
@@ -420,7 +426,7 @@ async fn protected_records_read_installation_independently_and_confine_metadata_
         serde_json::to_vec(&Installation {
             schema: 1,
             bindings: r.installed.clone(),
-            store_root: root.join("fixed-store"),
+            store_root: r.store_root.clone(),
             owner,
         })
         .unwrap(),
@@ -432,7 +438,7 @@ async fn protected_records_read_installation_independently_and_confine_metadata_
     let files = FileRecords::fixture(root.clone(), owner);
     let read = files.read(q.run).await.unwrap();
     assert_eq!(read.installed, r.installed);
-    assert_eq!(read.store_root, root.join("fixed-store"));
+    assert_eq!(read.store_root, r.store_root);
     std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o666)).unwrap();
     assert!(files.read(q.run).await.is_err());
     std::fs::remove_file(&install).unwrap();
@@ -443,6 +449,65 @@ async fn protected_records_read_installation_independently_and_confine_metadata_
     std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(files.read(q.run).await.is_err());
 }
+
+#[tokio::test]
+async fn protected_records_keep_admitted_bindings_and_refuse_foreign_root_or_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = boss_testing::scratch_dir("private-scope-admitted-record");
+    // mode-bits-ok: private synthetic metadata directory, never an executable.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = std::fs::metadata(&root).unwrap().uid();
+    let (mut admitted, _, _, _, request) = fixture();
+    admitted.store_root = root.join("admitted-store");
+    admitted.owner = owner;
+
+    let installation_path = root.join("installation.json");
+    let record_path = root.join(format!("{}.json", request.run));
+    let plan_path = root.join(format!("collection-{}.json", request.run));
+    let mut later_bindings = admitted.installed.clone();
+    later_bindings.storage_generation = "later-publication".into();
+    std::fs::write(
+        &installation_path,
+        serde_json::to_vec(&Installation {
+            schema: 1,
+            bindings: later_bindings,
+            store_root: admitted.store_root.clone(),
+            owner,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&record_path, serde_json::to_vec(&admitted).unwrap()).unwrap();
+    let plan = json!({"run": request.run});
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    for path in [&installation_path, &record_path, &plan_path] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let files = FileRecords::fixture(root.clone(), owner);
+    let read = files.read(request.run).await.unwrap();
+    let (collected, collected_plan) = files.read_collection::<Value>(request.run).await.unwrap();
+    assert_eq!(read.installed, admitted.installed);
+    assert_eq!(collected.installed, admitted.installed);
+    assert_eq!(collected_plan, plan);
+
+    let mut foreign_root = admitted.clone();
+    foreign_root.store_root = root.join("foreign-store");
+    let mut foreign_owner = admitted;
+    foreign_owner.owner = owner ^ 1;
+    for record in [foreign_root, foreign_owner] {
+        std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(
+            files.read(request.run).await.err(),
+            Some(CacheError::InvalidBinding)
+        );
+        assert_eq!(
+            files.read_collection::<Value>(request.run).await.err(),
+            Some(CacheError::InvalidBinding)
+        );
+    }
+}
+
 #[tokio::test]
 async fn metadata_collection_refuses_before_reading_any_record_or_private_path() {
     struct NoReads;
@@ -461,9 +526,10 @@ async fn metadata_collection_refuses_before_reading_any_record_or_private_path()
     };
     let digest = "a".repeat(64);
     for phase in [
-        ipc::Phase::Collect,
-        ipc::Phase::Reconcile,
+        ipc::Phase::Collect {},
+        ipc::Phase::Reconcile {},
         publication("Publish", None),
+        publication("Recover", None),
         publication(
             "Acknowledge",
             Some(
@@ -506,7 +572,7 @@ async fn bind_uses_exact_credential_metadata_read_bare_and_refuses_an_envelope()
         Some("consumers"),
     ] {
         let (r, run, objects, c, mut q) = fixture();
-        q.phase = ipc::Phase::Bind;
+        q.phase = ipc::Phase::Bind {};
         let (mut run, mut value) = (run, credential());
         match mutation {
             Some("enveloped run") => run = json!({"data":run}),

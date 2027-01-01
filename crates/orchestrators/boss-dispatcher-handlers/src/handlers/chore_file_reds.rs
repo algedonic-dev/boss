@@ -27,6 +27,9 @@
 //! - `no_red_failure_route` — optional bounded route key for ONE item
 //!   when a failed close has no shaped RED line. Undeclared rules keep
 //!   the original no-item behavior (backlog e4a9a9b3).
+//! - `priority` — optional: the band every item is filed at, `standard`
+//!   undeclared. The database's check of itself files `critical`, because a
+//!   damaged index loses writes until someone acts (backlog 8eb77136).
 //! - `one_item_per` — optional, `route` (undeclared) or `finding`. Under
 //!   `finding` step 4 keys each item on its RED line rather than its
 //!   route (`red_finding`), for a chore whose findings all print under
@@ -119,9 +122,6 @@ use boss_jobs::opened_by::OPENED_BY_KEY;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-
-/// The handler's registered name, and the `cleared_by` its closes carry.
-const HANDLER: &str = "maintenance.chore.file_reds";
 
 /// The line shape the crawl prints per red surface
 /// (apps/web/tests/live/playground-crawl.spec.ts, pinned by
@@ -329,6 +329,13 @@ pub(crate) fn cause_item_body(
             ),
         },
     })
+}
+
+/// PURE: `body` filed at the priority its rule declares.
+fn at_priority(body: &serde_json::Value, priority: &str) -> serde_json::Value {
+    let mut body = body.clone();
+    body["priority"] = json!(priority);
+    body
 }
 
 /// PURE: the backlog-item one red route becomes.
@@ -641,6 +648,7 @@ fn cleared_evidence(
 pub struct ChoreFileReds {
     client: boss_core::machine_token::Client,
     jobs_base: String,
+    uses_recorded_field: bool,
     /// Who the items this handler files are owned by — the platform
     /// owner through the port (backlog 3c23662d), resolved once per
     /// invocation by `common::owner_for_filing`; never a literal.
@@ -655,8 +663,33 @@ impl ChoreFileReds {
         Arc::new(Self {
             client: api_client(),
             jobs_base: jobs_base.into(),
+            uses_recorded_field: false,
             owner,
         })
+    }
+
+    /// A second audit on one chore has its own evidence and receipt
+    /// fields. Older dispatchers must refuse this handler by name.
+    pub fn new_for_recorded_field(
+        jobs_base: impl Into<String>,
+        owner: Arc<dyn boss_core::platform_owner::PlatformOwner>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            client: api_client(),
+            jobs_base: jobs_base.into(),
+            uses_recorded_field: true,
+            owner,
+        })
+    }
+
+    /// The registered name, and the `cleared_by` this handler's closes
+    /// carry: each of the two signs its own.
+    fn handler_name(&self) -> &'static str {
+        if self.uses_recorded_field {
+            "maintenance.chore.file_recorded_field_reds"
+        } else {
+            "maintenance.chore.file_reds"
+        }
     }
 
     /// Tests point the client at a local stand-in for jobs-api.
@@ -668,6 +701,7 @@ impl ChoreFileReds {
         Arc::new(Self {
             client,
             jobs_base: jobs_base.into(),
+            uses_recorded_field: false,
             owner,
         })
     }
@@ -784,7 +818,7 @@ impl ChoreFileReds {
                         self.base(),
                         item_id,
                         &step_id,
-                        withdrawal_fields(&evidence, HANDLER, &at),
+                        withdrawal_fields(&evidence, self.handler_name(), &at),
                         rule,
                     )
                     .await?;
@@ -796,7 +830,10 @@ impl ChoreFileReds {
                         reqwest::Method::PATCH,
                         &format!("{}/api/jobs/{item_id}/metadata", self.base()),
                         &serde_json::Value::Object(recovery_note(
-                            &evidence, HANDLER, &at, &why_open,
+                            &evidence,
+                            self.handler_name(),
+                            &at,
+                            &why_open,
                         )),
                         rule,
                     )
@@ -822,6 +859,7 @@ impl ChoreFileReds {
         step: &str,
         design: &str,
         area: &str,
+        priority: &str,
         ctx: &InvocationContext,
     ) -> Result<(), HandlerError> {
         let rule = &ctx.rule_name;
@@ -844,7 +882,7 @@ impl ChoreFileReds {
                 "kind": "backlog-item",
                 "title": format!("{} failed without a RED finding", str_field(chore, "title")),
                 "subject": {"subject_kind": "custom", "id": "bosspipeline"},
-                "owner_id": owner, "priority": "standard", "status": "open", "tags": [],
+                "owner_id": owner, "priority": priority, "status": "open", "tags": [],
                 "metadata": {
                     "input_channel": super::common::lane_label(InputChannel::PipelineFailure),
                     "area": area, "design": design, RED_ROUTE: route,
@@ -913,7 +951,7 @@ fn str_field<'a>(job: &'a serde_json::Value, key: &str) -> &'a str {
 #[async_trait]
 impl Handler for ChoreFileReds {
     fn name(&self) -> &'static str {
-        HANDLER
+        self.handler_name()
     }
 
     async fn invoke(
@@ -924,7 +962,36 @@ impl Handler for ChoreFileReds {
         let step = arg_string(args, "step")?;
         let design = arg_string(args, "design")?;
         let area = arg_string(args, "area")?;
+        let output_field = if self.uses_recorded_field {
+            let field = arg_string(args, "output_field")?;
+            if field == "output"
+                || field.is_empty()
+                || field.len() > 48
+                || !field.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            {
+                return Err(HandlerError::Permanent(
+                    "output_field must name a separate lowercase audit evidence field".into(),
+                ));
+            }
+            field
+        } else {
+            "output"
+        };
+        let namespaced = |legacy, suffix| {
+            if self.uses_recorded_field {
+                format!("{output_field}_{suffix}")
+            } else {
+                String::from(legacy)
+            }
+        };
+        let judged_key = namespaced(JUDGED, "judged");
         let fallback = if args.iter().any(|(k, _)| k == "no_red_failure_route") {
+            if self.uses_recorded_field {
+                return Err(HandlerError::Permanent(
+                    "a recorded audit needs shaped findings and cannot file a generic chore failure"
+                        .into(),
+                ));
+            }
             let route = arg_string(args, "no_red_failure_route")?;
             if route.is_empty() || route.len() > 128 || route.contains(char::is_whitespace) {
                 return Err(HandlerError::Permanent("no_red_failure_route must be a nonempty route key of at most 128 bytes without whitespace".into()));
@@ -932,6 +999,16 @@ impl Handler for ChoreFileReds {
             Some(route)
         } else {
             None
+        };
+        let priority = if args.iter().any(|(k, _)| k == "priority") {
+            let declared = arg_string(args, "priority")?;
+            boss_core::priority::bands()
+                .map_err(|e| HandlerError::Permanent(format!("the priority bands: {e}")))?
+                .setting(declared)
+                .map_err(|e| HandlerError::Permanent(format!("the rule's priority: {e}")))?;
+            declared
+        } else {
+            "standard"
         };
         // Undeclared, an item per ROUTE, as every crawl-shaped rule wants;
         // `finding` is for a chore whose RED lines all share one route and
@@ -990,7 +1067,7 @@ impl Handler for ChoreFileReds {
         let chore = self.job(chore_id, rule).await?;
         if chore
             .get("metadata")
-            .and_then(|m| m.get(JUDGED))
+            .and_then(|m| m.get(&judged_key))
             .and_then(|v| v.as_str())
             .is_some()
         {
@@ -1002,7 +1079,7 @@ impl Handler for ChoreFileReds {
         // 2. The RED lines, off the recorded output.
         let output = step_by_slug(&chore, step)
             .and_then(|s| s.get("metadata"))
-            .and_then(|m| m.get("output"))
+            .and_then(|m| m.get(output_field))
             .and_then(|o| o.as_str())
             .unwrap_or("");
         let reds = red_routes(output);
@@ -1029,7 +1106,7 @@ impl Handler for ChoreFileReds {
                         .annotate(
                             chore_id,
                             json!({
-                                JUDGED: format!("{rule}: this tick {reading}; {}", done.text()),
+                                (judged_key): format!("{rule}: this tick {reading}; {}", done.text()),
                             }),
                             rule,
                         )
@@ -1040,13 +1117,13 @@ impl Handler for ChoreFileReds {
                 ctx.event_payload.get("outcome").and_then(|v| v.as_str()) == Some("failed")
             }) {
                 return self
-                    .file_unshaped_failure(route, &chore, step, design, area, ctx)
+                    .file_unshaped_failure(route, &chore, step, design, area, priority, ctx)
                     .await;
             }
             self.annotate(
                 chore_id,
                 json!({
-                    JUDGED: format!(
+                    (judged_key): format!(
                         "{rule}: nothing filed — no `{RED_PREFIX}<route> <kind>: <error>` line \
                          on step `{step}`; a red for another reason (the clone, the browser) \
                          is read on this packet, not opened per route"
@@ -1161,7 +1238,7 @@ impl Handler for ChoreFileReds {
                 &self.client,
                 self.base(),
                 held,
-                body.clone(),
+                at_priority(body, priority),
                 &occ,
                 Default::default(),
                 rule,
@@ -1211,7 +1288,7 @@ impl Handler for ChoreFileReds {
         self.annotate(
             chore_id,
             json!({
-                JUDGED: format!(
+                (judged_key): format!(
                     "{rule}: {verdict} — {} red route(s) on step `{step}`{shape}; filed {} \
                      backlog-item(s) [{}]; already open [{}]{cleared_text}",
                     reds.len(),
@@ -1219,8 +1296,8 @@ impl Handler for ChoreFileReds {
                     filed_text.join(", "),
                     skipped.join(", ")
                 ),
-                RED_VERDICT: verdict,
-                "filed": filed_ids,
+                (namespaced(RED_VERDICT, "verdict")): verdict,
+                (namespaced("filed", "filed")): filed_ids,
             }),
             rule,
         )
@@ -1509,6 +1586,36 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn one_audits_findings_do_not_share_a_chore_output_or_receipt() {
+        let mut tick = crawl("RED generic refused: unrelated output");
+        tick["metadata"][JUDGED] = json!("the ordinary converge output was judged");
+        tick["steps"][1]["metadata"]["audit_output"] =
+            json!("RED specific refused: recovery finding\nRED specific refused: second finding");
+        let (base, writes) = mock_jobs(vec![tick]).await;
+        let mut auditor = handler(base);
+        Arc::get_mut(&mut auditor).unwrap().uses_recorded_field = true;
+        let mut configured = args();
+        configured.push(("output_field".into(), Value::String("audit_output".into())));
+        configured.push(("one_item_per".into(), Value::String("finding".into())));
+        auditor.invoke(&configured, &ctx()).await.unwrap();
+        auditor.invoke(&configured, &ctx()).await.unwrap();
+        let writes = writes.lock().unwrap();
+        let filed = posts(&writes);
+        assert_eq!(filed.len(), 2);
+        assert!(
+            filed
+                .iter()
+                .all(|item| item["metadata"]["red_route"] == "specific")
+        );
+        assert!(
+            writes
+                .iter()
+                .any(|(_, _, body)| body["audit_output_judged"].is_string())
+        );
+        assert!(writes.iter().all(|(_, _, body)| body.get(JUDGED).is_none()));
+    }
+
     // -- the pure parser -------------------------------------------------
 
     fn fallback_args() -> Vec<(String, Value)> {
@@ -1521,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_break_glass_rule_declares_the_no_red_failure_route() {
+    fn only_two_rules_declare_the_no_red_failure_route() {
         let root = boss_testing::repo_root();
         let rules = root.join("infra/dispatcher/rules");
         let mut declarations = Vec::new();
@@ -1539,25 +1646,69 @@ mod tests {
                         .and_then(|x| x.get("no_red_failure_route"))
                         .is_some()
                     {
-                        declarations.push(rule["name"].as_str().unwrap().to_string());
-                        assert_eq!(
-                            action["args"]["no_red_failure_route"].as_str(),
-                            Some("\"break-glass-deposit\"")
-                        );
-                        assert_eq!(
-                            rule["when"].as_str(),
-                            Some(
-                                "kind = \"maintenance-break-glass-deposit\" AND outcome = \"failed\""
-                            )
-                        );
+                        let text = |v: &toml::Value| v.as_str().unwrap().to_string();
+                        declarations.push((
+                            text(&rule["name"]),
+                            text(&action["args"]["no_red_failure_route"]),
+                            text(&rule["when"]),
+                        ));
                     }
                 }
             }
         }
+        declarations.sort();
         assert_eq!(
             declarations,
-            ["file-backlog-items-on-break-glass-deposit-red"]
+            [
+                (
+                    "file-backlog-items-on-break-glass-deposit-red",
+                    "break-glass-deposit",
+                    "maintenance-break-glass-deposit",
+                ),
+                (
+                    "file-backlog-items-on-database-damage",
+                    "check:died",
+                    "maintenance-database-integrity",
+                ),
+            ]
+            .map(|(rule, route, kind)| (
+                rule.to_string(),
+                format!("\"{route}\""),
+                format!("kind = \"{kind}\" AND outcome = \"failed\""),
+            ))
         );
+    }
+
+    /// The priority a rule declares is on every item it files, the one for
+    /// a red route and the one for a run that printed none; undeclared, it
+    /// stays `standard`; a word that is no band files nothing.
+    #[tokio::test]
+    async fn a_declared_priority_is_on_every_item_the_rule_files() {
+        for (output, declared, wanted) in [
+            (RED_OUTPUT, Some("critical"), "critical"),
+            (NO_RED_OUTPUT, Some("critical"), "critical"),
+            (RED_OUTPUT, None, "standard"),
+            (NO_RED_OUTPUT, None, "standard"),
+        ] {
+            let (base, writes) = mock_jobs(vec![crawl(output)]).await;
+            let mut a = fallback_args();
+            a.extend(declared.map(|p| ("priority".to_string(), Value::String(p.into()))));
+            handler(base).invoke(&a, &ctx()).await.unwrap();
+            let filed = posts(&writes.lock().unwrap());
+            assert!(!filed.is_empty(), "{declared:?}");
+            for item in filed {
+                assert_eq!(item["priority"], wanted, "{declared:?}: {item}");
+            }
+        }
+        let (base, writes) = mock_jobs(vec![crawl(RED_OUTPUT)]).await;
+        let mut a = args();
+        a.push(("priority".into(), Value::String("critcal".into())));
+        let refused = handler(base).invoke(&a, &ctx()).await;
+        assert!(
+            matches!(refused, Err(HandlerError::Permanent(_))),
+            "{refused:?}"
+        );
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

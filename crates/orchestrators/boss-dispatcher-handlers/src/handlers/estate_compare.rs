@@ -1575,6 +1575,124 @@ pub(crate) fn compare_volumes(observation: &Json) -> Json {
     )
 }
 
+/// The forge's reading of every cluster node's memory errors over the
+/// last hour (`infra/estate/observe-memory.sh`, backlog a954fcb4).
+///
+/// ONE SERIES FOR THE SCOPE, like the volumes': one pass reads every
+/// node, so its comparisons carry no `host`, and a finding is keyed by
+/// the node's id.
+pub(crate) const MEMORY_SCOPE: &str = "node-memory";
+
+/// How many modules a finding names, and how much of each name: the
+/// alarm quotes the entry cut at 400 characters, and it must arrive whole.
+const MEMORY_MODULES_NAMED: usize = 3;
+const MEMORY_MODULE_CHARS: usize = 60;
+
+/// The memory comparison, pure. Any uncorrected error in the window is
+/// `memory_uncorrected`; any corrected one is `memory_corrected`, because
+/// the window moves, so a count above zero in it is a count still rising.
+/// Each kind is judged by its own count (review aacabf22 F2): a log that
+/// holds a corrected error and reaches back too short a time shows that
+/// error, and shows nothing of uncorrected ones. So a kind with no count
+/// is not listed as evaluated, and the node is `memory_unmeasured`, or
+/// `memory_uncorrected_unmeasured` where only that kind is missing,
+/// carrying the observer's reason as its `state`. A node read for neither
+/// is in the first alone, so it is one alarm.
+pub(crate) fn compare_memory(observation: &Json) -> Json {
+    let nodes = observation.get("nodes").and_then(Json::as_array);
+    let window = observation.get("window_minutes").and_then(Json::as_i64);
+    let mut corrected: Vec<Json> = Vec::new();
+    let mut uncorrected: Vec<Json> = Vec::new();
+    let mut unmeasured: Vec<Json> = Vec::new();
+    let mut uncorrected_unmeasured: Vec<Json> = Vec::new();
+    let mut evaluated_corrected: Vec<Json> = Vec::new();
+    let mut evaluated_uncorrected: Vec<Json> = Vec::new();
+    let mut listed = 0;
+
+    for node in nodes.into_iter().flatten() {
+        let Some(id) = node.get("id").and_then(Json::as_str) else {
+            continue;
+        };
+        listed += 1;
+        let count = |kind: &str| node.get(kind).and_then(Json::as_u64);
+        let (ce, ue) = (count("corrected"), count("uncorrected"));
+        let blind = || {
+            let state = node
+                .get("unread")
+                .and_then(Json::as_str)
+                .unwrap_or("the reading carries no counts for this node, and no reason");
+            json!({ "id": id, "state": state })
+        };
+        if ce.is_none() {
+            unmeasured.push(blind());
+        } else if ue.is_none() {
+            uncorrected_unmeasured.push(blind());
+        }
+        let finding = |kind: &str, total: u64| {
+            json!({
+                "id": id,
+                "count": total,
+                "window_minutes": window,
+                "modules": worst_modules(node, kind),
+            })
+        };
+        if let Some(ce) = ce {
+            evaluated_corrected.push(json!(id));
+            if ce > 0 {
+                corrected.push(finding("corrected", ce));
+            }
+        }
+        if let Some(ue) = ue {
+            evaluated_uncorrected.push(json!(id));
+            if ue > 0 {
+                uncorrected.push(finding("uncorrected", ue));
+            }
+        }
+    }
+
+    json!({
+        "counts": {
+            "nodes": listed,
+            "memory_corrected": corrected.len(),
+            "memory_uncorrected": uncorrected.len(),
+            "memory_unmeasured": unmeasured.len(),
+            "memory_uncorrected_unmeasured": uncorrected_unmeasured.len(),
+        },
+        "findings": {
+            "memory_corrected": corrected,
+            "memory_uncorrected": uncorrected,
+            "memory_unmeasured": unmeasured,
+            "memory_uncorrected_unmeasured": uncorrected_unmeasured,
+        },
+        EVALUATED: {
+            "memory_corrected": evaluated_corrected,
+            "memory_uncorrected": evaluated_uncorrected,
+        },
+    })
+}
+
+/// The modules with the most errors of `kind`, worst first, each as
+/// `<module>: <count>`.
+fn worst_modules(node: &Json, kind: &str) -> Vec<String> {
+    let mut modules: Vec<(u64, &str)> = node
+        .get("modules")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m.get(kind)?.as_u64()?, m.get("module")?.as_str()?)))
+        .filter(|&(n, _)| n > 0)
+        .collect();
+    modules.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    modules
+        .into_iter()
+        .take(MEMORY_MODULES_NAMED)
+        .map(|(n, name)| {
+            let name: String = name.chars().take(MEMORY_MODULE_CHARS).collect();
+            format!("{name}: {n}")
+        })
+        .collect()
+}
+
 /// The stage name, and therefore the subdirectory the retained
 /// observations wait in under the one estate spool.
 const STAGE: &str = "estate.compare";
@@ -1664,6 +1782,10 @@ async fn compare_and_record(
         // judged independently, from this observation and the estate
         // declaration. No storage mutation follows either verdict.
         envelope(compare_volumes(observation))
+    } else if scope == MEMORY_SCOPE {
+        // Judged from the observation alone: the window is the
+        // observer's, and any error inside it is a finding.
+        envelope(compare_memory(observation))
     } else {
         // An observation from an instrument this comparator does
         // not understand. Guessing which declared rows it should
@@ -3848,5 +3970,94 @@ mod tests {
             "b018a106-a324-4d7a-a2b3-755df63ff8a3"
         );
         assert_eq!(replayed["volumes"][0]["tight"], false);
+    }
+}
+
+/// The memory-error comparison (backlog a954fcb4).
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    fn node(id: &str, ce: u64, ue: u64, modules: Json) -> Json {
+        json!({"id": id, "corrected": ce, "uncorrected": ue, "modules": modules})
+    }
+
+    #[test]
+    fn each_kind_of_error_is_its_own_finding_naming_node_module_and_count() {
+        let c = compare_memory(&json!({
+        "scope": MEMORY_SCOPE, "window_minutes": 60, "nodes": [
+            node("w-3", 41, 2, json!([
+                {"module": "DIMM_B1", "corrected": 1, "uncorrected": 2},
+                {"module": "DIMM_A1", "corrected": 40, "uncorrected": 0}])),
+            node("cp-1", 0, 0, json!([])),
+        ]}));
+        assert_eq!(
+            c["findings"]["memory_corrected"],
+            json!([{"id": "w-3", "count": 41, "window_minutes": 60,
+                    "modules": ["DIMM_A1: 40", "DIMM_B1: 1"]}])
+        );
+        assert_eq!(
+            c["findings"]["memory_uncorrected"],
+            json!([{"id": "w-3", "count": 2, "window_minutes": 60, "modules": ["DIMM_B1: 2"]}])
+        );
+        for class in ["memory_corrected", "memory_uncorrected"] {
+            assert_eq!(c[EVALUATED][class], json!(["w-3", "cp-1"]), "{c}");
+        }
+    }
+
+    #[test]
+    fn an_unread_node_is_unmeasured_and_evaluated_for_neither_class() {
+        let c = compare_memory(&json!({"scope": MEMORY_SCOPE, "nodes": [
+            {"id": "w-3", "corrected": null, "uncorrected": null, "unread": "connection refused"},
+            {"id": "w-4", "uncorrected": null},
+        ]}));
+        assert_eq!(c["findings"]["memory_uncorrected_unmeasured"], json!([]));
+        assert_eq!(c["counts"]["nodes"], 2);
+        assert_eq!(
+            c["findings"]["memory_unmeasured"][0]["state"],
+            "connection refused"
+        );
+        assert_eq!(c["findings"]["memory_unmeasured"][1]["id"], "w-4", "{c}");
+        for class in ["memory_corrected", "memory_uncorrected"] {
+            assert_eq!(c["findings"][class], json!([]), "{c}");
+            assert_eq!(c[EVALUATED][class], json!([]), "{c}");
+        }
+    }
+
+    /// A short log that holds one kind of error says nothing of the other,
+    /// so three such readings cannot clear the other's alarm.
+    #[test]
+    fn a_kind_with_no_count_is_not_evaluated_whatever_the_other_shows() {
+        let short = "its kernel log reaches back only to 19:30";
+        let c = compare_memory(&json!({"scope": MEMORY_SCOPE, "nodes": [
+            {"id": "w-3", "corrected": 4, "uncorrected": null, "unread": short},
+            {"id": "w-4", "corrected": null, "uncorrected": 1, "unread": short},
+        ]}));
+        assert_eq!(c["findings"]["memory_corrected"][0]["id"], "w-3", "{c}");
+        assert_eq!(c["findings"]["memory_uncorrected"][0]["id"], "w-4", "{c}");
+        assert_eq!(c[EVALUATED]["memory_corrected"], json!(["w-3"]), "{c}");
+        assert_eq!(c[EVALUATED]["memory_uncorrected"], json!(["w-4"]), "{c}");
+        for (class, id) in [
+            ("memory_uncorrected_unmeasured", "w-3"),
+            ("memory_unmeasured", "w-4"),
+        ] {
+            assert_eq!(
+                c["findings"][class],
+                json!([{"id": id, "state": short}]),
+                "{c}"
+            );
+        }
+    }
+
+    /// The alarm cuts the entry at 400 characters; the longest one fits.
+    #[test]
+    fn the_longest_finding_reaches_the_alarm_whole() {
+        let modules: Vec<Json> = (0..16)
+            .map(|i| json!({"module": format!("{i:02}{}", "x".repeat(118)), "corrected": 99_999}))
+            .collect();
+        let c = compare_memory(&json!({"scope": MEMORY_SCOPE, "window_minutes": 60,
+            "nodes": [node("a-long-node-name", 1_599_984, 0, json!(modules))]}));
+        let entry = c["findings"]["memory_corrected"][0].to_string();
+        assert!(entry.chars().count() <= 400, "{} {entry}", entry.len());
     }
 }

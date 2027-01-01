@@ -485,6 +485,14 @@ pub(crate) fn parked_ready(job: &Value) -> bool {
     if boss_jobs::car_fold::unproven_carriage(job).is_some() {
         return false;
     }
+    // A CAR MARKED FOR THE LINE BOARDS ONCE THE DOCK HAS ADMITTED IT
+    // (review 77e4fc21 F2): its green at the Testing station opens `review`
+    // before the line has brought it here. The station row has no clause
+    // for this, so its count includes such a car until its duties are
+    // done; the boarding walk says why it left one.
+    if boss_jobs::testing_frame::waits_on_dock(job).is_some() {
+        return false;
+    }
     // A declared Release step requires a completed Review and a release
     // that stands at the gated head (design e35dc601 Q3). The dock also
     // checks the fork head before including the car in the consist.
@@ -549,10 +557,11 @@ pub(crate) fn priority_item(j: &Value) -> Option<&str> {
         })
 }
 
-/// The order the dock walk visits its cars in: the carried item's
-/// priority first (`top_board::priority_rank`, the drain order: the
-/// number, higher first, since backlog 9ca42fe5's readers-first car — a
-/// car with no item, or one whose item could not be read, ranks standard),
+/// The order the dock walk visits its cars in: the better of the car's own
+/// priority and its item's first (`top_board::priority_rank`, the drain
+/// order: the number, higher first, since backlog 9ca42fe5's readers-first
+/// car — a car with no item, or one whose item could not be read, has its
+/// own alone, which is standard as filed; review ede5737d F1),
 /// then parked longest first, by the car's own `gate` completion (the
 /// dock region's "parked"), else its admission instant; a car with
 /// neither stamp goes last of its rank. Ties keep the list's order.
@@ -564,17 +573,24 @@ pub(crate) fn priority_item(j: &Value) -> Option<&str> {
 /// b16e373d — the car of the oldest urgent item — was 19th of 19 through
 /// six trains while cars parked that day were re-gated ahead of it.
 /// `item_rank` maps an item id to its rank; reading it is the caller's.
+/// `lent` holds what urgent work lends a car it waits on (backlog
+/// 95c4b516), so the car boards at the rank the pulls took it at.
 pub(crate) fn launch_order(
     cars: Vec<(String, Value)>,
     item_rank: &HashMap<String, std::cmp::Reverse<u16>>,
+    lent: &LentRanks,
 ) -> Vec<(String, Value)> {
-    // What the drain order gives a packet that names no priority.
-    let unranked = crate::top_board::priority_rank(&Value::Null);
     let mut cars = cars;
-    cars.sort_by_cached_key(|(_, j)| {
-        let rank = priority_item(j)
-            .and_then(|item| item_rank.get(item).copied())
-            .unwrap_or(unranked);
+    cars.sort_by_cached_key(|(id, j)| {
+        let item = priority_item(j).and_then(|item| item_rank.get(item).copied());
+        let loan = lent
+            .of(id)
+            .map(|loan| crate::top_board::drain_rank(loan.priority));
+        // `Reverse` sorts the higher number first, so the best is the min.
+        let rank = [item, loan]
+            .into_iter()
+            .flatten()
+            .fold(crate::top_board::priority_rank(j), std::cmp::min);
         let instant = |v: Option<&Value>| {
             v.and_then(Value::as_str)
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -813,6 +829,11 @@ mod dock_pin {
     /// conductor. This difference stays only for a carrier whose head moved
     /// by some other write, which no door makes: `regate_patch` is private
     /// to core, so a re-gate is built only through `car::regate`.
+    ///
+    /// A FOURTH, REACHABLE (review 77e4fc21 F2, backlog 4d416279): a car
+    /// marked for Engineering's line, whose green opened `review` before the
+    /// loading dock admitted it (`testing_frame::waits_on_dock`). The row
+    /// counts it until then; the boarding walk logs why it left it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_differences_that_remain_are_unreachable() {
         let db = boss_testing::TestDb::new().await;
@@ -842,6 +863,18 @@ mod dock_pin {
         assert!(
             spec.predicate.matches(&blank, &steps),
             "documented difference: `metadata_present` means non-null, not non-blank"
+        );
+
+        let (mut marked, mut steps) = car("feat/k", StepStatus::Ready, serde_json::json!({}), None);
+        marked.metadata["station_line"] = serde_json::json!("true");
+        let mut line = Step::new(marked.id, "at-station", "line", 1);
+        line.spec_slug = Some("line".to_string());
+        line.status = StepStatus::Active;
+        steps.push(line);
+        assert!(!parked_ready(&as_api_json(&marked, &steps)));
+        assert!(
+            spec.predicate.matches(&marked, &steps),
+            "documented difference: the row cannot read a station's intake"
         );
 
         let (mut moved, steps) = car(
@@ -950,6 +983,7 @@ mod tests {
                 .map(|(id, j)| (id.to_string(), j))
                 .collect(),
             &ranks,
+            &LentRanks::default(),
         )
         .into_iter()
         .map(|(id, _)| id)
@@ -989,11 +1023,104 @@ mod tests {
             ("old".to_string(), car("standard", "2026-10-19T00:00:00Z")),
             ("new".to_string(), car("raised", "2026-10-21T00:00:00Z")),
         ];
-        let order: Vec<String> = launch_order(dock, &ranks)
+        let order: Vec<String> = launch_order(dock, &ranks, &LentRanks::default())
             .into_iter()
             .map(|(id, _)| id)
             .collect();
         assert_eq!(order, vec!["new", "old"]);
+    }
+
+    /// A car urgent work waits on boards at that rank (backlog 95c4b516),
+    /// though it and its item are both standard; a loan never lowers a car
+    /// whose item stands higher.
+    #[test]
+    fn a_car_lent_a_rank_walks_before_an_older_standard_one() {
+        let car = |item: &str, gate_done: &str| {
+            json!({"metadata": {car::BACKLOG_ITEM: item},
+                "steps": [{"spec_slug": "gate", "completed_at": gate_done}]})
+        };
+        let ranks: HashMap<String, _> = [("plain-item", 200), ("top-item", 900)]
+            .into_iter()
+            .map(|(item, p)| {
+                let rank = crate::top_board::priority_rank(&json!({ "priority": p }));
+                (item.to_string(), rank)
+            })
+            .collect();
+        let lent: LentRanks = serde_json::from_value(json!({
+            "needed": {"priority": "urgent", "lent_by": "2ae53ee2"},
+            "highest": {"priority": "urgent", "lent_by": "2ae53ee2"},
+        }))
+        .unwrap();
+        let dock = vec![
+            ("old".to_string(), car("plain-item", "2026-12-19T00:00:00Z")),
+            (
+                "needed".to_string(),
+                car("plain-item", "2026-12-20T00:00:00Z"),
+            ),
+            (
+                "highest".to_string(),
+                car("top-item", "2026-12-21T00:00:00Z"),
+            ),
+        ];
+        let walked = |lent: &LentRanks| -> Vec<String> {
+            launch_order(dock.clone(), &ranks, lent)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        assert_eq!(walked(&lent), ["highest", "needed", "old"]);
+        assert_eq!(walked(&LentRanks::default()), ["highest", "old", "needed"]);
+    }
+
+    /// A car raised itself walks at its own rank, with no item and no loan
+    /// (review ede5737d F1): the pulls and the gate line rank it so. The
+    /// best of its own, its item's and its loan's counts, whichever it is.
+    #[test]
+    fn a_car_raised_itself_walks_before_an_older_standard_one() {
+        let car = |priority: Value, item: Option<&str>, day: u8| {
+            json!({"priority": priority, "metadata": {car::BACKLOG_ITEM: item},
+                "steps": [{"spec_slug": "gate",
+                    "completed_at": format!("2026-12-{day}T00:00:00Z")}]})
+        };
+        let rank = |p: u16| crate::top_board::priority_rank(&json!({ "priority": p }));
+        let ranks = HashMap::from([
+            ("plain".to_string(), rank(200)),
+            ("low".to_string(), rank(100)),
+            ("high".to_string(), rank(500)),
+        ]);
+        let lent: LentRanks = serde_json::from_value(json!({
+            "raised": {"priority": 500, "lent_by": "2ae53ee2"},
+        }))
+        .unwrap();
+        let dock: Vec<(String, Value)> = [
+            ("standard", car(json!(200), None, 10)),
+            ("of-low-item", car(json!(200), Some("low"), 11)),
+            ("of-high-item", car(json!(200), Some("high"), 12)),
+            ("lowered", car(json!(100), None, 9)),
+            ("raised", car(json!("urgent"), None, 13)),
+            ("raised-with-item", car(json!(650), Some("plain"), 14)),
+        ]
+        .into_iter()
+        .map(|(id, j)| (id.to_string(), j))
+        .collect();
+        // No loan, then one below the rank `raised` already has.
+        for lent in [&LentRanks::default(), &lent] {
+            let order: Vec<String> = launch_order(dock.clone(), &ranks, lent)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    "raised",
+                    "raised-with-item",
+                    "of-high-item",
+                    "standard",
+                    "of-low-item",
+                    "lowered"
+                ]
+            );
+        }
     }
 
     // ---------------------------------------------------------------
@@ -1504,6 +1631,34 @@ mod tests {
         carrier["metadata"]["regate_receipt"] =
             json!({"head": "2222222222222222222222222222222222222222"});
         assert!(!parked_ready(&carrier), "a replaced head does not board");
+    }
+
+    /// REVIEW 77e4fc21 F2: a marked car whose green has opened `review`
+    /// boards only once the loading dock has admitted it; a car without
+    /// the mark boards from `review` as it always did.
+    #[test]
+    fn a_car_marked_for_the_line_boards_once_the_dock_admits_it() {
+        let mut car = ready_car();
+        let steps = car["steps"].as_array_mut().unwrap();
+        steps.push(json!({"spec_slug": "line", "status": "active", "sort_order": 4}));
+        steps.push(
+            json!({"spec_slug": "consider-bundle", "status": "skipped", "sort_order": 19,
+            "metadata": {"at": "22b829b6-30d0-42b4-acf4-85617326aa89"}}),
+        );
+        steps.push(
+            json!({"spec_slug": "record-return", "status": "ready", "sort_order": 20,
+            "metadata": {"at": "22b829b6-30d0-42b4-acf4-85617326aa89"}}),
+        );
+        assert!(parked_ready(&car), "unmarked");
+        car["metadata"]["station_line"] = json!("true");
+        assert!(!parked_ready(&car), "its dock duties are open");
+        car["steps"][3]["status"] = json!("completed");
+        car["steps"][3]["metadata"]["disposition"] = json!("return");
+        assert!(!parked_ready(&car), "the dock turned it away");
+        car["steps"][3]["metadata"]["disposition"] = json!("admit");
+        assert!(!parked_ready(&car), "an earlier duty had stopped it");
+        car["steps"][2]["status"] = json!("completed");
+        assert!(parked_ready(&car), "the dock admitted it");
     }
 
     #[test]

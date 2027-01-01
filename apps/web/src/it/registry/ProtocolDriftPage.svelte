@@ -133,7 +133,7 @@
   const tone = (exit: number | null): string => (exit === 0 ? 'ok' : exit === null ? '' : 'warn');
 </script>
 
-<div class="pd-root">
+<div class="theme-exec pd-root">
   <PageHeader
     eyebrow="IT · Registry · what is live that the tree does not say"
     title="Protocol drift"
@@ -371,7 +371,6 @@
 </div>
 
 <style>
-  .pd-root { padding: 0 32px 32px; }
   .pd-section {
     font-family: var(--font-mono);
     font-size: 12px; letter-spacing: var(--ls-eyebrow);

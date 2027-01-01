@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -24,6 +25,22 @@ from urllib.error import HTTPError
 
 
 CHUNK_BYTES = 64 * 1024
+
+# THE BOUND THE READ RUNS UNDER (backlog bcb6908d). check-gcs-backup hands
+# its readback bound in as GCS_READBACK_BOUND_S; the restore drill's pod,
+# whose Job carries its own deadlines, hands none. Ops-request 9ba85bd4
+# read 30257119242 of 34064664837 bytes in a fixed 840 s, about 36 MB/s,
+# and died a TimeoutError naming neither the bound nor how long it ran,
+# after fourteen minutes of the forge's one serial ops lane. Healthy
+# weeks read 45 MB/s. So the receipt names the bound, the floor and the
+# elapsed time, and an archive whose size at the floor rate cannot fit
+# in what is left of the bound is refused before its download, saying
+# both numbers, instead of being read for the whole bound and cut short.
+# TAIL_S covers what follows the download: gzip -t's close (60 s) and
+# the auth archive's listing and header read.
+BOUND_ENV = 'GCS_READBACK_BOUND_S'
+FLOOR_BYTES_PER_SECOND = 30_000_000
+TAIL_S = 120
 
 
 class CompletionTrailer:
@@ -86,10 +103,12 @@ class CompletionTrailer:
         return bool(self.tail) and self.tail[-1] == trailer
 
 
-def verify(bucket, token, work, receipt=None, sink=None):
+def verify(bucket, token, work, receipt=None, sink=None, deadline=None):
     # sink: the restore drill's (drill-gcs-restore, backlog 156eb6e5) file
     # for the pinned bytes, written as each block is digested and checked, so
     # what it restores is exactly what this verified — never a second fetch.
+    # deadline: the time.monotonic() instant the caller's bound ends, or
+    # None when the caller sets no bound (the drill).
     if receipt is None:
         receipt = {}
     receipt.update(claim='remote-archive-integrity', bucket=bucket, result='failed', stage='complete-list')
@@ -148,6 +167,14 @@ def verify(bucket, token, work, receipt=None, sink=None):
                    matching_dumps=len(candidates), selected_metadata={key: selected[key] for key in
                        ('name', 'bucket', 'generation', 'metageneration', 'size', 'timeCreated',
                         'updated', 'md5Hash', 'crc32c', 'contentType', 'storageClass') if key in selected})
+    if deadline is not None:
+        needed = -(-receipt['object_bytes'] // FLOOR_BYTES_PER_SECOND) + TAIL_S
+        remaining = int(deadline - time.monotonic())
+        receipt.update(needed_s=needed, remaining_s=remaining)
+        if needed > remaining:
+            receipt['stage'] = 'bound'
+            raise ValueError('bound: the selected archive needs %d s at %d bytes/s and %d s of the bound remain'
+                             % (needed, FLOOR_BYTES_PER_SECOND, remaining))
     # Pin both the requested version and its precondition: a vanished or replaced
     # generation is a failure, never a second selection against a moving bucket.
     params = dict(alt='media', generation=selected['generation'], ifGenerationMatch=selected['generation'])
@@ -291,12 +318,20 @@ def verify_auth(bucket, token, receipt):
 
 
 def main():
+    started = time.monotonic()
     receipt = dict(claim='remote-archive-integrity', result='failed', stage='configuration')
     def interrupted(signum, frame):
         raise TimeoutError('bounded termination')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
+        deadline = None
+        bound = os.environ.get(BOUND_ENV)
+        if bound is not None:
+            if not re.fullmatch(r'[1-9][0-9]{0,5}', bound):
+                raise ValueError('configuration: ' + BOUND_ENV + ' is not a whole number of seconds')
+            receipt.update(bound_s=int(bound), floor_bytes_per_second=FLOOR_BYTES_PER_SECOND)
+            deadline = started + int(bound)
         with open('/gcs/bucket', encoding='utf-8') as source:
             bucket = source.read().strip()
         if not re.fullmatch(r'[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]', bucket):
@@ -317,16 +352,17 @@ def main():
         with tempfile.TemporaryDirectory(dir='/work') as work:
             if save is None:
                 token = access.stdout.decode().strip()
-                verify(bucket, token, work, receipt)
+                verify(bucket, token, work, receipt, deadline=deadline)
                 # check-gcs-backup also reads back the encrypted auth
                 # archive beside that dump (c8dd1293); the restore drill,
                 # which restores the database alone, does not.
                 verify_auth(bucket, token, receipt)
             else:
                 with open(save, 'xb') as sink:
-                    verify(bucket, access.stdout.decode().strip(), work, receipt, sink)
+                    verify(bucket, access.stdout.decode().strip(), work, receipt, sink, deadline)
                 os.chmod(save, 0o644)
                 receipt['saved'] = True
+        receipt['elapsed_s'] = round(time.monotonic() - started, 1)
         print('receipt: ' + json.dumps(receipt, sort_keys=True), flush=True)
         return 0
     except Exception as error:
@@ -337,7 +373,9 @@ def main():
             receipt['http_status'] = error.code
         if isinstance(error, OSError) and isinstance(error.errno, int):
             receipt.update(errno=error.errno, errno_name=errno.errorcode.get(error.errno, 'UNKNOWN'))
-        receipt.update(result='failed', error=reason, checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        # elapsed_s beside downloaded_bytes is the rate the bound met.
+        receipt.update(result='failed', error=reason, elapsed_s=round(time.monotonic() - started, 1),
+                       checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
         print('receipt: ' + json.dumps(receipt, sort_keys=True), flush=True)
         print('check-gcs-backup: FAILED — ' + reason, file=sys.stderr)
         return 1

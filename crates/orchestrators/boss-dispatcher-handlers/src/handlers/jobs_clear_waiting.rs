@@ -30,7 +30,7 @@ use super::common::{dispatcher_actor_header, dispatcher_reader_header, sim_origi
 use async_trait::async_trait;
 use boss_dispatcher::rules::expr::Value;
 use boss_dispatcher::rules::handler::{Handler, HandlerError, InvocationContext};
-use boss_jobs::{block, car, item_bundle};
+use boss_jobs::{block, car, conditional_metadata::Command, item_bundle};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -179,6 +179,69 @@ impl Handler for JobsClearWaiting {
             }
             for (id, md) in todo {
                 let is_bundle_wait = bundle_wait(&md);
+                if let (Some(source), Some(instant)) = (
+                    bundle_close
+                        .as_ref()
+                        .and_then(|close| close.as_ref().ok())
+                        .filter(|_| is_bundle_wait)
+                        .and_then(|close| close.explicit_leaves.as_ref()),
+                    ctx.event_timestamp,
+                ) && let Some((member_id, reason)) =
+                    source.leaves.iter().find(|(member_id, _)| member_id == &id)
+                {
+                    let current = super::common::get_row(
+                        &self.client,
+                        &format!("{base}/api/jobs/{member_id}"),
+                        &ctx.rule_name,
+                    )
+                    .await?;
+                    if current["id"] != id {
+                        return Err(HandlerError::Downstream(
+                            "the bundle member read returned a different packet".into(),
+                        ));
+                    }
+                    let current_md = &current["metadata"];
+                    if current["status"] != "open"
+                        || block::as_read(current_md) != block::as_read(&md)
+                        || item_bundle::bundled_into(current_md) != Some(blocker_id)
+                    {
+                        continue;
+                    }
+                    if current.get("partition") == source.parent.get("partition") {
+                        let member: boss_core::job::Job =
+                            serde_json::from_value(current).map_err(|error| {
+                                HandlerError::Downstream(format!(
+                                    "bundle member unreadable: {error}"
+                                ))
+                            })?;
+                        match item_bundle::plan_bundle_left(
+                            &member,
+                            &source.parent,
+                            &source.car,
+                            (member.id, reason),
+                            &by,
+                            instant,
+                            uuid::Uuid::new_v4(),
+                        ) {
+                            Ok(Some(mut command)) => {
+                                neutralize_legacy_bundle_why(&mut command.patch, blocker_id);
+                                self.write_clear(
+                                    base,
+                                    &id,
+                                    &member.metadata,
+                                    command,
+                                    &ctx.rule_name,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            Ok(None) => continue,
+                            Err(error) => {
+                                tracing::warn!(member = %id, %error, "explicit bundle leave could not be recorded");
+                            }
+                        }
+                    }
+                }
                 let (note, marker) = match bundle_close.as_ref().filter(|_| is_bundle_wait) {
                     Some(Ok(close)) if close.members.contains(&id) => {
                         let marker = match &close.unanswered {
@@ -204,15 +267,8 @@ impl Handler for JobsClearWaiting {
                     }
                     patch[item_bundle::PARENT_CLOSED_UNANSWERED] = evidence;
                 }
-                if is_bundle_wait {
-                    let old_why = &mut patch[block::WAITING_ON_CLEARED]["blocked_why"];
-                    let legacy = item_bundle::block_why(blocker_id, "");
-                    if let Some(bundle_why) = old_why.as_str().and_then(|s| s.strip_prefix(&legacy))
-                    {
-                        *old_why = serde_json::Value::String(format!(
-                            "waiting on the linked parent — {bundle_why}"
-                        ));
-                    }
+                if is_bundle_wait && let Some(fields) = patch.as_object_mut() {
+                    neutralize_legacy_bundle_why(fields, blocker_id);
                 }
                 self.clear(base, &id, &md, patch, &ctx.rule_name).await?;
             }
@@ -234,11 +290,44 @@ fn metadata_of(w: &serde_json::Value) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::Value::Object(Default::default()))
 }
 
+fn neutralize_legacy_bundle_why(
+    patch: &mut serde_json::Map<String, serde_json::Value>,
+    parent: &str,
+) {
+    let Some(receipt) = patch.get_mut(block::WAITING_ON_CLEARED) else {
+        return;
+    };
+    let old_why = &mut receipt["blocked_why"];
+    let legacy = item_bundle::block_why(parent, "");
+    if let Some(bundle_why) = old_why.as_str().and_then(|s| s.strip_prefix(&legacy)) {
+        *old_why =
+            serde_json::Value::String(format!("waiting on the linked parent — {bundle_why}"));
+    }
+}
+
+fn bundle_answers(value: Option<&serde_json::Value>) -> Option<Vec<&str>> {
+    match value {
+        Some(value) => value
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect(),
+        None => Some(Vec::new()),
+    }
+}
+
 struct BundleClosure {
     members: Vec<String>,
     note: String,
     car: Option<uuid::Uuid>,
     unanswered: Result<HashSet<String>, &'static str>,
+    explicit_leaves: Option<BundleLeaveSource>,
+}
+
+struct BundleLeaveSource {
+    parent: serde_json::Value,
+    car: serde_json::Value,
+    leaves: Vec<(String, String)>,
 }
 
 impl JobsClearWaiting {
@@ -294,6 +383,7 @@ impl JobsClearWaiting {
         let mut closure =
             format!("Bundle parent {parent_id} closed. Its closing car is unverified.");
         let mut closing_car = None;
+        let mut explicit_leaves = None;
         if let Some(car_id) = arrival
             .and_then(|arrival| arrival["car"].as_str())
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
@@ -326,6 +416,11 @@ impl JobsClearWaiting {
                     "Bundle parent {parent_id} closed. Its build recorded merged car {car_id}."
                 );
                 closing_car = Some(car_id);
+                if has_timestamp {
+                    explicit_leaves = self
+                        .frozen_bundle_leaves(base, &parent, car, rule_name)
+                        .await;
+                }
             }
         }
         // A manual close can lack any arrival stamp. A claimed arrival
@@ -351,6 +446,98 @@ impl JobsClearWaiting {
             note: format!("{closure} The member's own car edges determine its delivery."),
             car: closing_car,
             unanswered,
+            explicit_leaves,
+        })
+    }
+
+    /// The car's exact boarding receipt locates an immutable gate submission.
+    /// A park copy alone cannot establish the car's leave declaration.
+    async fn frozen_bundle_leaves(
+        &self,
+        base: &str,
+        parent: &serde_json::Value,
+        car_row: serde_json::Value,
+        rule_name: &str,
+    ) -> Option<BundleLeaveSource> {
+        use boss_jobs::{gate_reservation, protocol_scope};
+
+        let parent_id = parent["id"].as_str()?;
+        let partition = parent.get("partition")?;
+        let metadata = &car_row["metadata"];
+        let leaves = metadata.get(item_bundle::BUNDLE_LEAVES)?;
+        let declarations = item_bundle::leave_pairs(leaves).ok()?;
+        if declarations.is_empty()
+            || car_row.get("partition") != Some(partition)
+            || !item_bundle::approval_complete(&parent["metadata"])
+        {
+            return None;
+        }
+        let head = metadata["boarded_head"].as_str()?;
+        let locator = metadata.get(protocol_scope::SOURCE)?;
+        let gate_id: uuid::Uuid = locator["gate_run"].as_str()?.parse().ok()?;
+        let receipt = car::select_receipt(&car_row)?;
+        if locator["head"] != head || receipt["head"] != head || receipt["verdict"] != "green" {
+            return None;
+        }
+        let gate = match super::common::get_row(
+            &self.client,
+            &format!("{base}/api/jobs/{gate_id}"),
+            rule_name,
+        )
+        .await
+        {
+            Ok(gate) => gate,
+            Err(error) => {
+                tracing::warn!(%gate_id, %error, "frozen bundle declaration could not be read");
+                return None;
+            }
+        };
+        let verdict = car::find_step(&gate, "record-verdict", "Record verdict")?;
+        let gate_metadata = &gate["metadata"];
+        let submission = gate_reservation::submission(gate_metadata).ok()??;
+        let frozen = gate_reservation::source_metadata(gate_metadata).ok()?;
+        let answers = bundle_answers(metadata.get(car::ALSO_ANSWERS))?;
+        if gate["id"] != gate_id.to_string()
+            || gate["kind"] != "gate-run"
+            || gate["status"] != "closed"
+            || gate.get("partition") != Some(partition)
+            || verdict["status"] != "completed"
+            || verdict["metadata"]["verdict"] != "green"
+            || car::select_receipt(&gate).as_ref() != Some(&receipt)
+            || submission.intent.packet != gate_id.to_string()
+            || submission.intent.head != head
+            || locator["submission_command"] != submission.command.to_string()
+            || frozen.get("branch")?.as_str()? != metadata.get("branch")?.as_str()?
+            || frozen.get(item_bundle::PARK_BUNDLE_LEAVES) != Some(leaves)
+            || frozen.get(car::PARK_BACKLOG_ITEM) != metadata.get(car::BACKLOG_ITEM)
+            || bundle_answers(frozen.get(car::PARK_ALSO_ANSWERS))? != answers
+        {
+            return None;
+        }
+        let closes = metadata
+            .get(car::BACKLOG_ITEM)
+            .and_then(serde_json::Value::as_str)
+            .into_iter()
+            .chain(answers)
+            .collect::<Vec<_>>();
+        let mut placed = vec![false; declarations.len()];
+        item_bundle::closing_parent_coverage(
+            parent_id,
+            &parent["metadata"],
+            &closes,
+            &declarations,
+            &mut placed,
+        )
+        .ok()?;
+        let leaves: Vec<_> = declarations
+            .into_iter()
+            .zip(placed)
+            .filter_map(|(leave, belongs)| belongs.then_some(leave))
+            .collect();
+        (!leaves.is_empty()).then(|| BundleLeaveSource {
+            parent: parent.clone(),
+            car: car_row,
+            leaves,
         })
     }
 
@@ -555,6 +742,17 @@ impl JobsClearWaiting {
                 );
             }
         }
+        self.write_clear(base, id, listed, command, rule_name).await
+    }
+
+    async fn write_clear(
+        &self,
+        base: &str,
+        id: &str,
+        listed: &serde_json::Value,
+        command: Command,
+        rule_name: &str,
+    ) -> Result<(), HandlerError> {
         let url = format!("{base}/api/jobs/{id}/metadata/conditional");
         let resp = self
             .client
@@ -794,6 +992,151 @@ mod tests {
                 ordinary_write["patch"]["waiting_on_cleared"]["why"],
                 "35f828cf closed"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_bundle_records_only_the_frozen_leave_in_the_guarded_wake() {
+        use crate::handlers::listing_stub::{empty_listing, serve_sequence};
+        use boss_jobs::gate_reservation::{LaunchIntent, Submission};
+
+        const MEMBER: &str = "65d083da-0000-4000-8000-000000000001";
+        const OTHER: &str = "65d083da-0000-4000-8000-000000000002";
+        const CAR: &str = "98c4dd89-0000-4000-8000-000000000001";
+        const GATE: &str = "bdd79f7f-0000-4000-8000-000000000001";
+        const COMMAND: &str = "cb831d1a-0000-4000-8000-000000000001";
+        const ARRIVAL_RULE: &str = "complete-feedback-branch-on-car-merged";
+        const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let leaves = json!([{"member": MEMBER, "reason": "needs separate proof"}]);
+        let receipt = json!({"head": HEAD, "verdict": "green"});
+        for (matches_frozen_source, secondary_parent, moved) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let mut member = waiter(MEMBER, None);
+            member["metadata"]["bundled_into"] = json!(BLOCKER);
+            member["metadata"]["waiting_on_why"] =
+                json!(item_bundle::block_why(BLOCKER, "shared work"));
+            let mut current = member.clone();
+            current.as_object_mut().unwrap().extend(
+                json!({"kind": "backlog-item", "subject": {"subject_kind":"custom", "id":"fixture"},
+                       "title": "A left member", "owner_id": "fixture", "priority": 200,
+                       "opened_on": "2026-12-02", "tags": [], "partition": "real"})
+                    .as_object().unwrap().clone(),
+            );
+            if moved {
+                current["metadata"]["waiting_on"] = json!(OTHER);
+            }
+            let parent = json!({
+                "id": BLOCKER, "kind": "backlog-item", "status": "closed",
+                "partition": "real",
+                "metadata": {"bundle": item_bundle::record(&[MEMBER.to_string()],
+                    "shared work", "coordinator", "2026-12-02T00:20:33Z")},
+                "steps": [{"spec_slug": "build", "status": "completed",
+                    "completed_by": format!("automation:rule:{ARRIVAL_RULE}"),
+                    "metadata": {"arrived_from": {
+                        "by_rule": ARRIVAL_RULE, "car": CAR, "outcome": "merged"
+                    }}
+                }],
+            });
+            let primary = if secondary_parent { OTHER } else { BLOCKER };
+            let answers = if secondary_parent {
+                vec![BLOCKER]
+            } else {
+                vec![]
+            };
+            let car = json!({
+                "id": CAR, "kind": "ship-a-change", "status": "closed", "partition": "real",
+                "metadata": {"outcome": "merged", "backlog_item": primary, "also_answers": answers,
+                    "branch":"fix/fixture", "boarded_head": HEAD, "merge_ref": "b0a7ded",
+                    "bundle_leaves": leaves, "regate_receipt": receipt,
+                    "authored_workflow_source": {"gate_run": GATE, "head": HEAD,
+                                                  "submission_command": COMMAND}}
+            });
+            let frozen_leaves = if matches_frozen_source {
+                leaves.clone()
+            } else {
+                json!([])
+            };
+            let envelope = serde_json::to_value(Submission {
+                contract_version: 1,
+                command: COMMAND.parse().unwrap(),
+                submitted_by: "agent:fixture".into(),
+                supervisor: "automation:fixture".into(),
+                intent: LaunchIntent {
+                    contract_version: 1,
+                    packet: GATE.into(),
+                    namespace: "fixture".into(),
+                    name: "fixture".into(),
+                    head: HEAD.into(),
+                    mode: "full".into(),
+                    transition_generation: None,
+                    file_id: "fixture-file".into(),
+                    sha256: "b".repeat(64),
+                    size_bytes: 1,
+                },
+                source: json!({"branch": "fix/fixture", "sha": HEAD, "park_also_answers": answers,
+                    "park_backlog_item": primary, "park_bundle_leaves": frozen_leaves})
+                .as_object()
+                .unwrap()
+                .clone(),
+            })
+            .unwrap();
+            let gate = json!({
+                "id": GATE, "kind": "gate-run", "status": "closed", "partition": "real",
+                "metadata": {"branch": "fix/fixture", "sha": HEAD,
+                    "gate_submission": envelope,
+                    "_immutable_metadata": {"gate_submission": envelope}},
+                "steps": [{"spec_slug": "record-verdict", "status":"completed",
+                           "metadata": {"verdict":"green", "receipt": receipt}}]
+            });
+            let stub = serve_sequence(vec![
+                ("/api/jobs/35f828cf-0000-4000-8000-000000000001", parent),
+                ("/api/jobs/98c4dd89-0000-4000-8000-000000000001", car),
+                ("/api/jobs/bdd79f7f-0000-4000-8000-000000000001", gate),
+                ("/api/jobs/65d083da-0000-4000-8000-000000000001", current),
+                ("/api/jobs?metadata_has=also_answers", empty_listing()),
+                ("/api/jobs?metadata=%7B%22backlog_item%22%3A%2265d083da-0000-4000-8000-000000000001%22%7D",
+                    empty_listing()),
+            ], vec![("/api/jobs?waiting_on=35f828cf-0000-4000-8000-000000000001&status=open&full=false&limit=500&offset=0",
+                     vec![json!({"data": [member], "total": 1}), empty_listing()])]).await;
+            let handler = JobsClearWaiting::new(stub.base.clone());
+            let mut close = ctx(json!({"id": BLOCKER}));
+            close.event_timestamp = Some("2026-12-02T03:58:33Z".parse().unwrap());
+            handler.invoke(&[], &close).await.unwrap();
+            handler.invoke(&[], &close).await.unwrap();
+            let writes = clears(&stub);
+            if moved {
+                assert!(writes.is_empty(), "a different wait was written");
+                continue;
+            }
+            assert_eq!(writes.len(), 1);
+            let write = &writes[0].1;
+            assert_eq!(write["patch"]["waiting_on"], "");
+            if matches_frozen_source {
+                assert_eq!(
+                    write["patch"]["bundle_left"],
+                    json!({
+                        "parent": BLOCKER, "car": CAR, "merge_ref": "b0a7ded",
+                        "reason": "needs separate proof"
+                    })
+                );
+                assert_eq!(write["expected"]["bundled_into"]["value"], BLOCKER);
+                assert_eq!(write["expected"]["bundle_left"]["present"], false);
+                assert!(
+                    write["patch"]
+                        .get("bundle_parent_closed_unanswered")
+                        .is_none()
+                );
+            } else {
+                assert!(write["patch"].get("bundle_left").is_none());
+                assert_eq!(
+                    write["patch"]["bundle_parent_closed_unanswered"]["car"],
+                    CAR
+                );
+            }
         }
     }
 

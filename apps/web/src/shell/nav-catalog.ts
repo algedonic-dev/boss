@@ -54,7 +54,7 @@ export type { AppId };
 export const STATION = {
   algedonic: '00b04483-90c6-46b9-b911-8e19d2a0b410',
   engineering: '4c5ddf6c-b8ed-4776-98d9-2f99553317c5',
-  design: 'cc856b32-3667-4e70-b6cd-667f6fe89007',
+  architecture: 'cc856b32-3667-4e70-b6cd-667f6fe89007',
   operations: '9660c60f-eb47-4405-ae08-fcbb30c71e5f',
   estate: '134464a5-0b56-4386-86cb-d354c7448fdf',
   vault: 'fa8b479f-1573-4153-9359-0ee123c3295c',
@@ -307,8 +307,8 @@ export const ROUTE_CATALOG: Readonly<Record<RouteName | UngatedSurfaceId, NavIte
   // backlog 3071e235 (2026-09-24), so the page march — one audit per
   // catalog path — never reached the page carrying all four rule writes.
   'system-dispatcher-rule':  { id: 'system-dispatcher-rule',  label: 'Dispatcher rule — editor',     slug: 'registry/rules/:ruleName', permKey: 'system-dispatcher-rule',  owner: 'engineering', unlisted: true, host: STATION.engineering },
-  // The design station's own page: its address, /engineering/design.
-  'system-design':           { id: 'system-design',           label: 'Design',              slug: '',                 permKey: 'system-design',           owner: 'engineering', host: STATION.design },
+  // The Architecture station's own page: its address, /engineering/architecture.
+  'system-design':           { id: 'system-design',           label: 'Architecture',        slug: '',                 permKey: 'system-design',           owner: 'engineering', host: STATION.architecture },
   // 'system-feedback' (Feedback triage, /it/design/feedback) and
   // 'system-backlog' (IT backlog, /it/design/backlog) were Design tabs
   // until car N3 of design e765b3fc (2026-09-25) made each a station's
@@ -413,7 +413,7 @@ export const APP_SUBJECT_KINDS: Readonly<Partial<Record<AppId, ReadonlyArray<str
   simulator: [],
   // `custom` is the escape hatch for Jobs about things that are not
   // domain Subjects — a design doc is the shipped example, and the
-  // design station's page is Engineering's (it was IT's until backlog
+  // Architecture station's page is Engineering's (it was IT's until backlog
   // 92bfcb04).
   engineering: ['workflow', 'company', 'custom'],
   // Was one `crm` bucket. Split along the departments that actually do

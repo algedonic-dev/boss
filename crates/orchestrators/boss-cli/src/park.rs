@@ -46,6 +46,19 @@ struct Reported<'a> {
     at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Refuse when nothing says the chosen gate-run gated the change (review
+/// ef4e3a03 F1). Asked of the word that would stand, green or red, so it
+/// is neither copied nor skipped for the older verdict behind it.
+fn require_delivery(chosen: &Reported, branch: &str, left_out: &str) -> Result<()> {
+    boss_jobs::stranded::delivery(&chosen.packet["metadata"]).map_err(|why| {
+        anyhow::anyhow!(
+            "gate-run {} is the newest verdict for `{branch}` and no car's receipt: {why} \
+             (`boss gate {branch}`).{left_out}",
+            chosen.run
+        )
+    })
+}
+
 /// When a gate-run packet last LAUNCHED: the latest of its `opened_at`
 /// (the column, else the filer's stamp) and the launch stamps `boss
 /// gate` writes. The latest, because a packet a dead waiter filed is
@@ -128,13 +141,18 @@ pub(crate) fn selected_receipt<'a>(
 ) -> Result<(Receipt, &'a Value)> {
     // Every reported gate for this branch, in the order the API gave them.
     let mut reported: Vec<Reported> = Vec::new();
-    let mut seen_branch = false;
+    let mut seen = 0usize;
     // A LINT DELTA IS NOT A CAR'S GATE (backlog ce60b5c6): the dock runs
     // main's changed lints against a parked car's own head, so its run sits
     // on this branch at this head. Its word, green or red, is about those
     // lints alone, so it is left out of every choice below — never copied
     // as a receipt, never shadowing the full gate it did not repeat.
     let mut deltas = 0usize;
+    // NOR IS A MEASUREMENT (backlog 68c9d3b7, review a364d8bb F1): it was
+    // launched for its reading alone, so whatever it said is no word on
+    // the change. Left out by the declaration its submission froze, before
+    // any verdict is ordered; its receipt stays on its own gate-run.
+    let mut measured: Vec<&str> = Vec::new();
     for p in packets {
         let b = p
             .get("metadata")
@@ -144,8 +162,12 @@ pub(crate) fn selected_receipt<'a>(
         if b != branch {
             continue;
         }
-        seen_branch = true;
+        seen += 1;
         let run = p.get("id").and_then(Value::as_str).unwrap_or("?");
+        if boss_jobs::stranded::is_measurement(&p["metadata"]) {
+            measured.push(run);
+            continue;
+        }
         let at = launched_at(p);
         for s in p
             .get("steps")
@@ -172,24 +194,43 @@ pub(crate) fn selected_receipt<'a>(
         }
     }
 
-    if !seen_branch {
+    // Said beside the refusals below, so a reader who can see a green on
+    // record is told why it did not count.
+    let left_out = if measured.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n  Left out: {} measurement(s), gate-run {}. A measurement is a reading and never \
+             the change's gate, whatever it said (backlog 68c9d3b7).",
+            measured.len(),
+            measured.join(", ")
+        )
+    };
+
+    if seen == 0 {
         bail!(
             "no gate-run packet for `{branch}`. A car does not ride a train without a \
              receipt — gate it first (`boss gate {branch}`), then park it."
+        );
+    }
+    if measured.len() == seen {
+        bail!(
+            "no gate of the change is on record for `{branch}`. Gate it (`boss gate {branch}`) \
+             for a receipt a car can carry.{left_out}"
         );
     }
     if reported.is_empty() && deltas > 0 {
         bail!(
             "the only verdicts on record for `{branch}` are {deltas} lint delta(s) — the \
              dock's run of main's changed lints, never a car's gate (backlog ce60b5c6). Gate \
-             it (`boss gate {branch}`) for a receipt a car can carry."
+             it (`boss gate {branch}`) for a receipt a car can carry.{left_out}"
         );
     }
     if reported.is_empty() {
         bail!(
             "the gate for `{branch}` has not reported yet. Wait for a verdict \
              (`boss gate {branch} --wait`) rather than parking a car whose gate is \
-             still running."
+             still running.{left_out}"
         );
     }
 
@@ -226,13 +267,15 @@ pub(crate) fn selected_receipt<'a>(
         reported.last()
     };
 
-    let Some(&Reported {
-        verdict,
-        raw,
-        run,
-        packet,
-        ..
-    }) = chosen
+    let Some(
+        stands @ &Reported {
+            verdict,
+            raw,
+            run,
+            packet,
+            ..
+        },
+    ) = chosen
     else {
         let heads: Vec<String> = reported
             .iter()
@@ -246,11 +289,12 @@ pub(crate) fn selected_receipt<'a>(
              gates on record: {}\n  \
              A receipt vouches for ONE head. This is what a rebase or a new commit after \
              gating looks like; re-gate (`boss gate {branch}`) so the car carries a receipt \
-             for the commit it would actually take onto a train.",
+             for the commit it would actually take onto a train.{left_out}",
             &head_now[..12.min(head_now.len())],
             heads.join(", ")
         );
     };
+    require_delivery(stands, branch, &left_out)?;
 
     if verdict != "green" {
         // A green this verdict outranks is named, so the reader is not
@@ -274,7 +318,7 @@ pub(crate) fn selected_receipt<'a>(
              receipt: {raw}\n\
              {older_green}  \
              A `lost` verdict is refused for the same reason as a failed one: the run \
-             said nothing, so there is no evidence, and no evidence is not a pass."
+             said nothing, so there is no evidence, and no evidence is not a pass.{left_out}"
         );
     }
 
@@ -2634,6 +2678,112 @@ mod tests {
             .expect_err("a delta alone is no receipt")
             .to_string();
         assert!(e.contains("lint delta"), "{e}");
+    }
+
+    /// NOR IS A MEASUREMENT (review a364d8bb F1): a gate launched for its
+    /// reading alone sits on the branch at the head, and whatever it said
+    /// the change's own verdict decides, listed and launched either way.
+    #[test]
+    fn a_measurement_at_the_head_is_never_a_cars_receipt() {
+        const M: &str = "33333333-0000-4000-8000-000000000003";
+        let word = |v: &str| {
+            format!(r#"{{"verdict": "{v}", "head": "{HEAD}", "mode": "auto", "fails": []}}"#)
+        };
+        let measured = |at: &str, v: &str| {
+            let mut run = run_at(M, at, v, &word(v));
+            run["metadata"] = crate::gate::measurement::accepted("feat/x", HEAD);
+            run
+        };
+        for change in ["green", "failed", "lost"] {
+            for reading in ["green", "failed", "lost"] {
+                for (at, reversed) in [
+                    ("2026-11-11T09:00:00Z", false),
+                    ("2026-11-11T09:00:00Z", true),
+                    ("2026-11-11T11:00:00Z", false),
+                    ("2026-11-11T11:00:00Z", true),
+                ] {
+                    let case = format!("{change}, measured {reading} at {at}, {reversed}");
+                    let mut ps = vec![
+                        run_at(G, "2026-11-11T10:00:00Z", change, &word(change)),
+                        measured(at, reading),
+                    ];
+                    if reversed {
+                        ps.reverse();
+                    }
+                    match selected_receipt(&ps, "feat/x", HEAD) {
+                        Ok((r, run)) => {
+                            assert_eq!(change, "green", "{case}");
+                            assert_eq!(r.raw, word("green"), "{case}");
+                            assert_eq!(run["id"], G, "{case}");
+                        }
+                        Err(e) => {
+                            let e = e.to_string();
+                            assert_ne!(change, "green", "{case}: {e}");
+                            assert!(
+                                e.contains(&format!("is `{change}`, not green (gate-run {G})")),
+                                "{case}: {e}"
+                            );
+                            assert!(e.contains(M), "{case} says what it left out: {e}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // With nothing else on record there is no gate to copy, and the
+        // refusal says why the reading is not one and what to run.
+        for reading in ["green", "failed", "lost"] {
+            let only = [measured("2026-11-11T11:00:00Z", reading)];
+            let e = receipt_for(&only, "feat/x", HEAD).unwrap_err().to_string();
+            for part in ["measurement", M, "`boss gate feat/x`"] {
+                assert!(e.contains(part), "{reading}, {part}: {e}");
+            }
+            assert!(!e.contains("not reported yet"), "{e}");
+        }
+        // Beside the change's own running gate, that gate is waited for.
+        let mut running = run_at(G, "2026-11-11T12:00:00Z", "green", GREEN);
+        running["steps"] = json!([]);
+        let ps = [running, measured("2026-11-11T11:00:00Z", "green")];
+        let e = receipt_for(&ps, "feat/x", HEAD).unwrap_err().to_string();
+        assert!(e.contains("has not reported yet") && e.contains(M), "{e}");
+    }
+
+    /// A gate whose record says two purposes is no car's receipt either
+    /// (review ef4e3a03 F1): the newest word at the head, it is refused by
+    /// name, and behind a newer gate of the change it decides nothing.
+    #[test]
+    fn a_gate_of_unclear_purpose_is_refused_by_name() {
+        const U: &str = "44444444-0000-4000-8000-000000000004";
+        let word = |v: &str| {
+            format!(r#"{{"verdict": "{v}", "head": "{HEAD}", "mode": "auto", "fails": []}}"#)
+        };
+        let change = run_at(G, "2026-11-11T10:00:00Z", "green", &word("green"));
+        for md in crate::gate::measurement::unclear("feat/x", HEAD) {
+            let unclear = |at: &str, v: &str| {
+                let mut run = run_at(U, at, v, &word(v));
+                run["metadata"] = md.clone();
+                run
+            };
+            for said in ["green", "failed"] {
+                let newer = unclear("2026-11-11T11:00:00Z", said);
+                for head in [HEAD, "unknown"] {
+                    let e = receipt_for(std::slice::from_ref(&newer), "feat/x", head)
+                        .expect_err("alone it vouches for nothing")
+                        .to_string();
+                    assert!(e.contains(U) && e.contains("unclear"), "{said}: {e}");
+                }
+                for ps in [
+                    [change.clone(), newer.clone()],
+                    [newer.clone(), change.clone()],
+                ] {
+                    let e = receipt_for(&ps, "feat/x", HEAD).unwrap_err().to_string();
+                    assert!(e.contains(U) && e.contains("unclear"), "{said}: {e}");
+                }
+                let ps = [unclear("2026-11-11T09:00:00Z", said), change.clone()];
+                let (_, run) = selected_receipt(&ps, "feat/x", HEAD).unwrap();
+                assert_eq!(run["id"], G, "{said}, then the change's own gate");
+            }
+        }
     }
 
     /// A `lost` verdict says nothing about the code, so it is never the

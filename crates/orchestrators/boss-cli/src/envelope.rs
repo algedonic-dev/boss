@@ -85,6 +85,37 @@ pub(crate) fn steps(row: &Value) -> Vec<&Value> {
         .collect()
 }
 
+/// The step of `row` named `slug` that an act may take: the one
+/// `takes` accepts. A packet that goes round stations holds one step of
+/// a name per station (backlog c20365e4), so the first of a name may be
+/// an earlier station's, completed. With none to take the first of the
+/// name is handed back, for the caller's own refusal to say how it
+/// stands. Two to take are refused with their ids, never guessed at.
+pub(crate) fn step_named<'a>(
+    row: &'a Value,
+    slug: &str,
+    takes: impl Fn(&Value) -> bool,
+) -> Result<Option<&'a Value>, String> {
+    let named: Vec<&Value> = steps(row)
+        .into_iter()
+        .filter(|s| s.get("spec_slug").and_then(Value::as_str) == Some(slug))
+        .collect();
+    let taken: Vec<&Value> = named.iter().copied().filter(|s| takes(s)).collect();
+    match taken.as_slice() {
+        [] => Ok(named.first().copied()),
+        [one] => Ok(Some(one)),
+        many => Err(format!(
+            "{} steps named `{slug}` are open on this packet, and the name alone does not say \
+             which: {}. Nothing was written",
+            many.len(),
+            many.iter()
+                .map(|s| s.get("id").and_then(Value::as_str).unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 /// One step, reduced to what a reader asks about it: where it sits in
 /// the protocol, what gates it, and who holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -92,6 +92,10 @@ name = "event_kinds_registry_pg"
 required-features = ["postgres"]
 
 [[test]]
+name = "log_counts_pg"
+required-features = ["postgres"]
+
+[[test]]
 name = "outbox_pg"
 required-features = ["postgres"]
 

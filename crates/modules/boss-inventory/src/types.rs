@@ -64,9 +64,9 @@ pub struct ConsumeApplied {
 
 /// Result of a receive: the post-receive row plus the exact
 /// `finance.inventory.received` proof-fact payload written in-tx
-/// (`None` on an idempotent replay). Same contract as
-/// [`ConsumeApplied`]: the HTTP layer emits ITEM_RECEIVED from this
-/// verbatim, so a redelivery appends nothing and the event stays
+/// (`None` on an idempotent replay). The adapter
+/// records ITEM_RECEIVED with this very payload in the same
+/// transaction, so a redelivery appends nothing and the event stays
 /// byte-identical to the fact it rebuilds.
 /// Result of an atomic inventory JE (opening balances etc.): the
 /// canonical fact id, whether THIS call inserted it, and the exact

@@ -6,6 +6,7 @@
 #
 #   audit-deposit-keys.sh [--prepared-key <key>]... [--permit-user-environment <value>] [--accept-env <patterns>] [--authorized-keys-command <command>] [--permit-tunnel <value>] <authorized_keys file>...
 #   audit-deposit-keys.sh --keys-files-of <account>     (as root)
+#   audit-deposit-keys.sh --recovery-kit <hub|forge> <complete registry JSON> <decision signer> <options> <files>
 #
 # The second form prints, one per line, the arguments the converge then
 # hands to the first: `--permit-user-environment <value>`, sshd's setting
@@ -517,8 +518,16 @@ AKC=""
 # --permit-tunnel <value> (restrict IS NO PROOF above): sshd's
 # PermitTunnel for the account; empty, it was not handed.
 PTUN=""
+RECOVERY_HOST="" RECOVERY_REGISTRY="" RECOVERY_SIGNER=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --recovery-kit)
+            [ "$#" -ge 4 ] && [[ $2 = hub || $2 = forge ]] &&
+                [[ $4 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$ ]] && [ -z "$RECOVERY_HOST" ] \
+                || { echo "$ME: UNVERIFIED — --recovery-kit requires one host role, registry and decision signer" >&2; exit 2; }
+            RECOVERY_HOST="$2" RECOVERY_REGISTRY="$3" RECOVERY_SIGNER="$4"
+            shift 4
+            ;;
         --require-recorded) REQUIRE_RECORDED=1; shift ;;
         --permit-tunnel)
             [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$PTUN" ] \
@@ -711,6 +720,16 @@ finding() { # <where> <why>
 }
 # Printable bytes, bounded: a comment is the file owner's free text.
 shown() { printf '%s' "$1" | tr -c '[:print:]' '?' | cut -c1-120; }
+
+if [ -n "$RECOVERY_HOST" ]; then
+    # Keep the scanner on sshd's parser and the same effective file list.
+    # shellcheck source=infra/lib/jq.sh
+    . "$(dirname -- "${BASH_SOURCE[0]}")/../lib/jq.sh"
+    # shellcheck source=infra/gcp/recovery-kit-key-audit-lib.sh
+    . "$(dirname -- "${BASH_SOURCE[0]}")/recovery-kit-key-audit-lib.sh"
+    audit_recovery_keys "$@"
+    exit $?
+fi
 
 # BOUND: fingerprint -> the forced command its prepared line names (A
 # PREPARED KEY IS BOUND TO ITS OWN RECEIVER above), read by the same

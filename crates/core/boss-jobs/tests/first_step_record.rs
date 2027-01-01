@@ -464,10 +464,10 @@ async fn first_record_cannot_be_replaced<R: JobsRepository>(repo: &R) {
             changed: vec!["evidence".into()],
             kept: vec![],
             unskipped: false,
-            // The row's true version, so the first record is what refuses.
-            read: Some(read),
         }],
         inserted: vec![],
+        // The row's true version, so the first record is what refuses.
+        read: [(step.id, read)].into(),
     };
     assert!(
         repo.repin_workflow_version_at(&job.id, 99, &plan, &serde_json::json!({"to":99}), &stamp)

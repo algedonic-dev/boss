@@ -4,6 +4,9 @@ use super::{CacheError, files, ipc, scope};
 use serde_json::Value;
 use std::sync::Arc;
 pub(crate) mod tls;
+#[cfg(test)]
+#[path = "collection/tests/waiting.rs"]
+mod waiting;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +24,85 @@ pub(crate) struct Plan {
     compute_stop: Option<super::collector::stop::StopProof>,
 }
 
+/// The plan of a collector this broker created, before it is written for its
+/// reader. Only `collector::lifecycle::launch` makes one, after the generation
+/// pinned the native Job and Pod, and it has no deserializer: a Plan read back
+/// from bytes is never one of these (68e53553 S4).
+///
+/// Two of its words have no kept original to be judged against when it is
+/// written. The account's uid is `launch`'s own read of the cluster. The image
+/// witness is what the launch was asked with: `collector::manifest` judged it,
+/// and its image and generation are the created Job's own, but nothing keeps
+/// the witness itself yet.
+pub(crate) struct Launched(Plan);
+impl Launched {
+    pub(super) fn new(
+        spec: &super::collector::Spec<'_>,
+        collector_account_uid: uuid::Uuid,
+        stop: super::collector::stop::StopProof,
+        original_job: Value,
+        original_pod: Value,
+    ) -> Self {
+        Self(Plan {
+            run: spec.run,
+            nonce: spec.nonce,
+            workspace_uid: spec.workspace_uid.into(),
+            image_witness: spec.image_witness.clone(),
+            trust_generation: spec.trust_generation,
+            collector_account_uid,
+            original_job,
+            original_pod,
+            compute_stop: Some(stop),
+        })
+    }
+    /// The group's own generation holds this collector's Job and Pod. Answered
+    /// by the authority's own comparison: the same originals again are its
+    /// yes, and any others its refusal. Another generation's collector is
+    /// refused before it is asked, because a launch it knows with no originals
+    /// yet would take the ones it is handed.
+    pub(crate) async fn pinned(
+        &self,
+        authority: &dyn boss_jobs::credentials::generation::GenerationAuthority,
+    ) -> Result<(), CacheError> {
+        let Plan {
+            nonce,
+            trust_generation,
+            original_job,
+            original_pod,
+            ..
+        } = &self.0;
+        if authority.generation() != *trust_generation {
+            return Err(CacheError::InvalidBinding);
+        }
+        authority
+            .created(*nonce, original_job.clone(), original_pod.clone())
+            .await
+            .map_err(|_| CacheError::InvalidBinding)
+    }
+    /// The plan, when it is the one plan of this group: its run, its lease's
+    /// nonce, its record's workspace, and the kept proof that the record's own
+    /// writer stopped. `directory` is the held installation's records
+    /// directory. `pinned` judges the rest.
+    pub(crate) fn plan(
+        &self,
+        record: &scope::Record,
+        nonce: uuid::Uuid,
+        directory: &std::fs::File,
+    ) -> Result<&Plan, CacheError> {
+        let plan = &self.0;
+        let stop = plan.compute_stop.as_ref().ok_or(CacheError::Unavailable)?;
+        if plan.run.to_string() != record.prepared.run
+            || plan.nonce != nonce
+            || record.original_workspace["metadata"]["uid"] != plan.workspace_uid
+        {
+            return Err(CacheError::InvalidBinding);
+        }
+        stop.validate(record, nonce)?;
+        stop.held(directory, record.owner)?;
+        Ok(plan)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Identity {
@@ -30,26 +112,42 @@ pub(crate) struct Identity {
     workspace_uid: String,
 }
 
+/// The one word that a caller may ask again on. The collector's own copy is
+/// held equal to it by infra/agent/test_private_collector.py.
+const PLAN_NOT_WRITTEN: &str = "plan-not-written";
+
+/// What a run's record says about its caller, with or without a plan: the
+/// signed Pod is the one it names, on the record's own run and workspace.
+fn caller_matches(
+    record: &scope::Record,
+    caller: &ipc::Caller,
+    identity: &Identity,
+) -> Result<(), CacheError> {
+    scope::protected_record(record)?;
+    if identity.run.is_nil()
+        || identity.nonce.is_nil()
+        || identity.pod_uid.is_nil()
+        || caller.pod_uid != identity.pod_uid
+        || caller.service_account_uid.is_nil()
+        || caller.expires_at <= boss_clock_client::wall_now().timestamp()
+        || record.prepared.run != identity.run.to_string()
+        || record.original_workspace["metadata"]["uid"] != identity.workspace_uid
+    {
+        return Err(CacheError::InvalidBinding);
+    }
+    Ok(())
+}
 fn context_matches(
     record: &scope::Record,
     plan: &Plan,
     caller: &ipc::Caller,
     identity: &Identity,
 ) -> Result<(), CacheError> {
-    let p = &record.prepared;
-    scope::protected_record(record)?;
-    if identity.run.is_nil()
-        || identity.nonce.is_nil()
-        || identity.pod_uid.is_nil()
-        || plan.run != identity.run
+    caller_matches(record, caller, identity)?;
+    if plan.run != identity.run
         || plan.nonce != identity.nonce
         || plan.workspace_uid != identity.workspace_uid
-        || caller.pod_uid != identity.pod_uid
         || caller.service_account_uid != plan.collector_account_uid
-        || caller.service_account_uid.is_nil()
-        || caller.expires_at <= boss_clock_client::wall_now().timestamp()
-        || p.run != identity.run.to_string()
-        || record.original_workspace["metadata"]["uid"] != plan.workspace_uid
     {
         return Err(CacheError::InvalidBinding);
     }
@@ -153,56 +251,113 @@ pub(crate) struct Endpoint {
 /// Keep every native metadata value that the existing port returned, including
 /// objects subsequently refused by attestation. Port failures remain UNKNOWN,
 /// not fabricated HTTP responses. Only private descriptor storage consumes it.
-pub(super) struct Captured {
+pub(crate) struct Captured {
     metadata: Arc<dyn scope::Metadata>,
     originals: tokio::sync::Mutex<Vec<Value>>,
 }
 impl Captured {
-    pub(super) fn new(metadata: Arc<dyn scope::Metadata>) -> Self {
+    pub(crate) fn new(metadata: Arc<dyn scope::Metadata>) -> Self {
         Self {
             metadata,
             originals: tokio::sync::Mutex::new(Vec::new()),
         }
     }
-    async fn retain(
-        &self,
-        query: Value,
-        observation: scope::Observation,
-    ) -> Result<Value, CacheError> {
-        self.originals.lock().await.push(serde_json::json!({"query":query,"original":observation.original,"result":observation.result}));
-        observation.result
-    }
-    pub(super) async fn originals(&self) -> Value {
+    pub(crate) async fn originals(&self) -> Value {
         serde_json::json!(*self.originals.lock().await)
     }
 }
 #[async_trait::async_trait]
 impl scope::Metadata for Captured {
     async fn run(&self, run: uuid::Uuid) -> Result<Value, CacheError> {
-        self.retain(
-            serde_json::json!({"kind":"run","id":run}),
-            self.metadata.observe(scope::Query::Run(run)).await,
-        )
-        .await
+        self.observe(scope::Query::Run(run)).await.result
     }
     async fn credential(&self, id: &str) -> Result<Value, CacheError> {
-        self.retain(
-            serde_json::json!({"kind":"credential","id":id}),
-            self.metadata
-                .observe(scope::Query::Credential(id.into()))
-                .await,
-        )
-        .await
+        self.observe(scope::Query::Credential(id.into()))
+            .await
+            .result
     }
     async fn native(&self, resource: scope::Resource, name: &str) -> Result<Value, CacheError> {
-        self.retain(
-            serde_json::json!({"kind":"native","resource":format!("{resource:?}"),"name":name}),
-            self.metadata
-                .observe(scope::Query::Native(resource, name.into()))
-                .await,
-        )
-        .await
+        self.observe(scope::Query::Native(resource, name.into()))
+            .await
+            .result
     }
+    async fn observe(&self, query: scope::Query) -> scope::Observation {
+        let captured_query = match &query {
+            scope::Query::Run(run) => serde_json::json!({"kind":"run","id":run}),
+            scope::Query::Credential(id) => serde_json::json!({"kind":"credential","id":id}),
+            scope::Query::Native(resource, name) => {
+                serde_json::json!({"kind":"native","resource":format!("{resource:?}"),"name":name})
+            }
+        };
+        // The default observe method wraps only the judged value in a
+        // port-result, losing the inner reader's original (4aca1959 F2).
+        let observation = self.metadata.observe(query).await;
+        self.originals.lock().await.push(serde_json::json!({
+            "query": captured_query,
+            "original": observation.original,
+            "result": observation.result,
+        }));
+        observation
+    }
+}
+
+/// The store and the lease this run's login is still held under, with no
+/// upload begun. It writes nothing to a store that holds a lease.
+async fn held_login(
+    record: &scope::Record,
+    identity: &Identity,
+) -> Result<(files::FileStore<files::AwaitingVerification>, super::Lease), CacheError> {
+    let p = &record.prepared;
+    let spec = crate::launch_job::Spec {
+        run_id: &p.run,
+        image: &p.image,
+        login_secret: &p.login,
+        bound: p.bound,
+        grace: p.grace,
+    };
+    let original = crate::launch_binding::JobBinding::from_created(&record.original_job, &spec)
+        .map_err(|_| CacheError::InvalidBinding)?;
+    let binding = original
+        .observe_running(
+            &record.original_job,
+            &scope::named_pod(&record.original_pod),
+        )
+        .map_err(|_| CacheError::InvalidBinding)?
+        .identity();
+    let (root, owner) = (record.store_root.clone(), record.owner);
+    let bindings = record.bindings.clone();
+    let wanted = identity.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = files::FileStore::open(&root, owner, files::AwaitingVerification)?;
+        let super::State::Leased(lease) = store.state()? else {
+            return Err(CacheError::Conflict);
+        };
+        if lease.run != wanted.run.to_string()
+            || lease.nonce != wanted.nonce
+            || lease.installed != store.installed_under(&bindings)?
+            || lease.binding.as_ref() != Some(&binding)
+        {
+            return Err(CacheError::InvalidBinding);
+        }
+        store.upload_available(&lease)?;
+        Ok((store, lease))
+    })
+    .await
+    .map_err(|_| CacheError::Unavailable)?
+}
+/// An authorize carries nothing.
+async fn empty_body(
+    request: axum::extract::Request,
+    bound: std::time::Duration,
+) -> Result<(), CacheError> {
+    let body = tokio::time::timeout(bound, axum::body::to_bytes(request.into_body(), 0))
+        .await
+        .map_err(|_| CacheError::Unavailable)?
+        .map_err(|_| CacheError::InvalidBinding)?;
+    if !body.is_empty() {
+        return Err(CacheError::InvalidBinding);
+    }
+    Ok(())
 }
 
 impl Endpoint {
@@ -348,31 +503,35 @@ async fn handle(
         let token=value.to_str().map_err(|_|CacheError::InvalidBinding)?
             .strip_prefix("Bearer ").ok_or(CacheError::InvalidBinding)?.to_owned();
         let authentication=endpoint.clone();
-        let caller=tokio::task::spawn_blocking(move ||ipc::authenticate(&token,&authentication.authentication,boss_clock_client::wall_now().timestamp()))
+        let proof=tokio::task::spawn_blocking(move ||ipc::authenticate(&token,&authentication.authentication,boss_clock_client::wall_now().timestamp()))
             .await.map_err(|_|CacheError::Unavailable)??;
+        let caller=proof.caller();
         let identity=identity(headers)?;
         let values=headers.get_all("x-boss-collection-phase").iter().collect::<Vec<_>>();
         let [value]=values.as_slice() else {return Err(CacheError::InvalidBinding);};
         let phase=value.to_str().map_err(|_|CacheError::InvalidBinding)?.to_owned();
         if !matches!(phase.as_str(),"authorize"|"collect") {return Err(CacheError::InvalidBinding);}
-        let (record,plan)=endpoint.plan(identity.run).await?;
-        context_matches(&record,&plan,&caller,&identity)?;
-        let compute_spec=crate::launch_job::Spec {run_id:&record.prepared.run,image:&record.prepared.image,login_secret:&record.prepared.login,bound:record.prepared.bound,grace:record.prepared.grace};
-        let original=crate::launch_binding::JobBinding::from_created(&record.original_job,&compute_spec).map_err(|_|CacheError::InvalidBinding)?;
-        let original_binding=original.observe_running(&record.original_job,&scope::named_pod(&record.original_pod)).map_err(|_|CacheError::InvalidBinding)?.identity();
-        let root=record.store_root.clone();let owner=record.owner;
-        let expected=super::Installed::from_binding(&record.bindings)?;
-        let wanted=identity.clone();
-        let (mut store,lease)=tokio::task::spawn_blocking(move || {
-            let store=files::FileStore::open(&root,owner,files::AwaitingVerification)?;
-            let super::State::Leased(lease)=store.state()? else {return Err(CacheError::Conflict);};
-            if lease.run!=wanted.run.to_string() || lease.nonce!=wanted.nonce || lease.installed!=expected
-                || lease.binding.as_ref()!=Some(&original_binding) {return Err(CacheError::InvalidBinding);}
-            store.upload_available(&lease)?;
-            Ok((store,lease))
-        }).await.map_err(|_|CacheError::Unavailable)??;
+        let mut reply=json!({"schema":1,"run":identity.run,"nonce":identity.nonce,"pod_uid":identity.pod_uid,"workspace_uid":identity.workspace_uid,"status":"authorized"});
+        let limit=contract["limit"].as_u64().and_then(|n|usize::try_from(n).ok()).ok_or(CacheError::Unavailable)?;
+        let bound=std::time::Duration::from_secs(contract["deadline_seconds"].as_u64().ok_or(CacheError::Unavailable)?);
+        let (record,plan)=endpoint.records.read_awaited_collection::<Plan>(identity.run).await?;
+        let Some(plan)=plan else {
+            // A collector asks as soon as it runs, and its plan needs that Pod
+            // seen Running first, so its first ask can come before the plan.
+            // Everything the broker holds without a plan is judged, and only a
+            // caller all of it names is told; anyone else gets the one refusal.
+            // Nothing is read from the cluster, spent or recorded (68e53553 S4).
+            if phase!="authorize" {return Err(CacheError::Unavailable);}
+            caller_matches(&record,caller,&identity)?;
+            drop(held_login(&record,&identity).await?);
+            empty_body(request,bound).await?;
+            reply["status"]=json!(PLAN_NOT_WRITTEN);
+            return Ok(reply);
+        };
+        context_matches(&record,&plan,caller,&identity)?;
+        let (mut store,lease)=held_login(&record,&identity).await?;
         let captured=Captured::new(endpoint.metadata.clone());
-        let before=attest(&record,&plan,&caller,&identity,&captured).await;
+        let before=attest(&record,&plan,caller,&identity,&captured).await;
         let guard=json!({"schema":1,"record":record,"plan":plan,"identity":identity,"originals":captured.originals().await});
         let guard_phase=if phase=="authorize" {"authorize"} else {"before"};
         let (next_store,next_lease,before)=tokio::task::spawn_blocking(move || {
@@ -386,13 +545,8 @@ async fn handle(
         let after_plan=endpoint.plan(identity.run).await?;
         if serde_json::to_value((&record,&plan)).map_err(|_|CacheError::Unavailable)?
             !=serde_json::to_value(after_plan).map_err(|_|CacheError::Unavailable)? {return Err(CacheError::InvalidBinding);}
-        let mut reply=json!({"schema":1,"run":identity.run,"nonce":identity.nonce,"pod_uid":identity.pod_uid,"workspace_uid":identity.workspace_uid,"status":"authorized"});
-        let limit=contract["limit"].as_u64().and_then(|n|usize::try_from(n).ok()).ok_or(CacheError::Unavailable)?;
-        let bound=std::time::Duration::from_secs(contract["deadline_seconds"].as_u64().ok_or(CacheError::Unavailable)?);
         if phase=="authorize" {
-            let body=tokio::time::timeout(bound,axum::body::to_bytes(request.into_body(),0)).await
-                .map_err(|_|CacheError::Unavailable)?.map_err(|_|CacheError::InvalidBinding)?;
-            if !body.is_empty() {return Err(CacheError::InvalidBinding);}
+            empty_body(request,bound).await?;
             return Ok(reply);
         }
         let intent=json!({"schema":1,"record":record,"plan":plan,"lease":lease,"before":before});
@@ -414,7 +568,7 @@ async fn handle(
         store=next_store;let lease=next_lease;
         let captured=Captured::new(endpoint.metadata.clone());
         let qualification=async {
-            let after=attest(&record,&plan,&caller,&identity,&captured).await?;
+            let after=attest(&record,&plan,caller,&identity,&captured).await?;
             if serde_json::to_value((&record,&plan)).map_err(|_|CacheError::Unavailable)?
                 !=serde_json::to_value(endpoint.plan(identity.run).await?).map_err(|_|CacheError::Unavailable)? {
                 return Err(CacheError::InvalidBinding);
@@ -456,11 +610,23 @@ fn router(endpoint: Option<Arc<Endpoint>>) -> axum::Router {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use tower::ServiceExt;
-    mod lifecycle;
+    pub(crate) mod lifecycle;
+    mod stop;
+    impl Launched {
+        pub(crate) fn value(&self) -> Value {
+            serde_json::to_value(&self.0).unwrap()
+        }
+        /// This collector with one word of its plan changed.
+        pub(crate) fn altered(&self, pointer: &str, word: Value) -> Self {
+            let mut plan = self.value();
+            *plan.pointer_mut(pointer).unwrap() = word;
+            Self(serde_json::from_value(plan).unwrap())
+        }
+    }
     #[tokio::test]
     async fn an_interrupted_private_body_retains_received_bytes_and_refuses_completion() {
         let stream = futures::stream::iter([
@@ -499,15 +665,101 @@ pub(super) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn captured_observe_preserves_the_inner_original_and_records_it_once() {
+        struct NativeObservation(scope::Observation);
+
+        #[async_trait::async_trait]
+        impl scope::Metadata for NativeObservation {
+            async fn run(&self, _: uuid::Uuid) -> Result<Value, CacheError> {
+                unreachable!("only native observations are exercised");
+            }
+
+            async fn credential(&self, _: &str) -> Result<Value, CacheError> {
+                unreachable!("only native observations are exercised");
+            }
+
+            async fn native(&self, _: scope::Resource, _: &str) -> Result<Value, CacheError> {
+                unreachable!("the typed observation must reach the inner reader");
+            }
+
+            async fn observe(&self, query: scope::Query) -> scope::Observation {
+                assert!(matches!(
+                    query,
+                    scope::Query::Native(scope::Resource::StoppedJob, name) if name == "synthetic-job"
+                ));
+                self.0.clone()
+            }
+        }
+
+        for result in [Ok(json!({})), Err(CacheError::Unavailable)] {
+            let original = json!({
+                "kind": "http",
+                "status": 200,
+                "complete": true,
+                "headers": [],
+                "body_base64": "e30=",
+                "error": null
+            });
+            let captured = Captured::new(Arc::new(NativeObservation(scope::Observation {
+                result: result.clone(),
+                original: original.clone(),
+            })));
+            let observation = scope::Metadata::observe(
+                &captured,
+                scope::Query::Native(scope::Resource::StoppedJob, "synthetic-job".into()),
+            )
+            .await;
+
+            assert_eq!(observation.original, original);
+            assert_eq!(observation.result, result);
+            assert_eq!(
+                captured.originals().await,
+                json!([{
+                    "query": {"kind": "native", "resource": "StoppedJob", "name": "synthetic-job"},
+                    "original": original,
+                    "result": result
+                }])
+            );
+        }
+    }
+
+    const ACCOUNT: uuid::Uuid = uuid::Uuid::from_u128(11);
+    fn collector_account() -> (scope::Resource, String, Value) {
+        let name = "boss-managed-cache-collector";
+        (
+            scope::Resource::CollectorAccount,
+            name.into(),
+            json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"namespace":"boss-dev",
+                "name":name,"uid":ACCOUNT,"resourceVersion":"2"}}),
+        )
+    }
+    fn image_witness() -> Value {
+        json!({"image":format!("registry.invalid/agent@sha256:{}","a".repeat(64)),"generation":"b".repeat(40),"image_platform":"linux/amd64",
+            "collector_helper_sha256":crate::launch_controller::hash(include_bytes!("../../../../../../infra/agent/private-collector.py")),
+            "collector_contract_sha256":crate::launch_controller::hash(include_bytes!("../../../../../../infra/agent/private-collector-contract.json"))})
+    }
+    /// The Job a cluster makes of `spec`'s one CREATE, and the Pod it runs.
+    fn collector_objects(
+        spec: &super::super::collector::Spec<'_>,
+        pod_uid: uuid::Uuid,
+    ) -> (Value, Value) {
+        let mut job = super::super::collector::manifest(spec).unwrap();
+        job["metadata"]["uid"] = json!("collector-job");
+        job["metadata"]["resourceVersion"] = json!("2");
+        let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"collector-pod","namespace":"boss-dev","uid":pod_uid,"resourceVersion":"2","labels":job["spec"]["template"]["metadata"]["labels"],
+            "ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":job["metadata"]["name"],"uid":"collector-job","controller":true}]},"spec":job["spec"]["template"]["spec"],
+            "status":{"phase":"Running","containerStatuses":[{"name":"collector","containerID":"containerd://collector","restartCount":0,"ready":true,"state":{"running":{"startedAt":"2026-10-14T17:00:00Z"}}}]}});
+        (job, pod)
+    }
+
     fn fixture() -> (scope::Record, Plan, ipc::Caller, Identity, Metadata) {
         let (mut record, run, mut objects, _, request) = scope::tests::fixture();
         record.original_pod["status"]["containerStatuses"][0]["state"]["running"]["startedAt"] =
             json!("2026-10-14T17:00:00Z");
-        let image_witness = json!({"image":format!("registry.invalid/agent@sha256:{}","a".repeat(64)),"generation":"b".repeat(40),"image_platform":"linux/amd64",
-            "collector_helper_sha256":crate::launch_controller::hash(include_bytes!("../../../../../../infra/agent/private-collector.py")),
-            "collector_contract_sha256":crate::launch_controller::hash(include_bytes!("../../../../../../infra/agent/private-collector-contract.json"))});
+        let image_witness = image_witness();
         let trust_generation = uuid::Uuid::from_u128(10);
-        let account_uid = uuid::Uuid::from_u128(11);
+        let account_uid = ACCOUNT;
         let pod_uid = uuid::Uuid::from_u128(12);
         let workspace_uid = record.original_workspace["metadata"]["uid"]
             .as_str()
@@ -520,12 +772,7 @@ pub(super) mod tests {
             image_witness: &image_witness,
             trust_generation,
         };
-        let mut job = super::super::collector::manifest(&spec).unwrap();
-        job["metadata"]["uid"] = json!("collector-job");
-        job["metadata"]["resourceVersion"] = json!("2");
-        let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"collector-pod","namespace":"boss-dev","uid":pod_uid,"resourceVersion":"2","labels":job["spec"]["template"]["metadata"]["labels"],
-            "ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":job["metadata"]["name"],"uid":"collector-job","controller":true}]},"spec":job["spec"]["template"]["spec"],
-            "status":{"phase":"Running","containerStatuses":[{"name":"collector","containerID":"containerd://collector","restartCount":0,"ready":true,"state":{"running":{"startedAt":"2026-10-14T17:00:00Z"}}}]}});
+        let (job, pod) = collector_objects(&spec, pod_uid);
         for (resource, name, value) in &mut objects {
             if *resource == scope::Resource::Job
                 || (*resource == scope::Resource::Pod && name == "pod")
@@ -537,13 +784,18 @@ pub(super) mod tests {
                     *resource = scope::Resource::StoppedPod;
                     "pods"
                 };
-                *value = json!({"apiVersion":"v1","kind":"Status","reason":"NotFound","code":404,"details":{"name":name,"kind":plural}});
+                *value = lifecycle::not_found(name, plural);
             }
         }
         objects.extend([
-            (scope::Resource::Job,job["metadata"]["name"].as_str().unwrap().into(),job.clone()),
-            (scope::Resource::Pod,"collector-pod".into(),pod.clone()),
-            (scope::Resource::CollectorAccount,"boss-managed-cache-collector".into(),json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"namespace":"boss-dev","name":"boss-managed-cache-collector","uid":account_uid,"resourceVersion":"2"}}))]);
+            (
+                scope::Resource::Job,
+                job["metadata"]["name"].as_str().unwrap().into(),
+                job.clone(),
+            ),
+            (scope::Resource::Pod, "collector-pod".into(), pod.clone()),
+            collector_account(),
+        ]);
         let metadata = Metadata {
             run,
             credential: scope::tests::credential(),
@@ -564,6 +816,7 @@ pub(super) mod tests {
             )),
         };
         let caller = ipc::Caller {
+            pod_name: None,
             pod_uid,
             service_account_uid: account_uid,
             expires_at: boss_clock_client::wall_now().timestamp() + 60,
@@ -691,6 +944,14 @@ pub(super) mod tests {
         file.write_all(value).unwrap();
         file.sync_all().unwrap();
     }
+    /// Any login is good here. The lease the endpoint finds was still acquired
+    /// and bound through the store's own doors.
+    struct Enrolled;
+    impl files::PrivateVerifier for Enrolled {
+        fn verify(&mut self, bytes: &[u8], _: &str) -> Result<Vec<u8>, CacheError> {
+            Ok(bytes.to_vec())
+        }
+    }
     pub(super) fn endpoint_fixture() -> (Arc<Endpoint>, String, Identity, std::path::PathBuf) {
         use base64::Engine;
         use boss_jobs::credentials::broker_stage::{StageKeys, Terms, TrustedKey};
@@ -746,17 +1007,13 @@ pub(super) mod tests {
                 &scope::named_pod(&record.original_pod),
             )
             .unwrap();
-        let lease = super::super::Lease {
-            installed: super::super::Installed::from_binding(&record.bindings).unwrap(),
-            run: record.prepared.run.clone(),
-            nonce: identity.nonce,
-            binding: Some(bound.identity()),
-        };
-        write_private(
-            &store.join("state.json"),
-            &serde_json::to_vec(&super::super::State::Leased(lease)).unwrap(),
-        );
-        write_private(&store.join("lease.lock"), b"");
+        let mut enrolled = files::FileStore::open(&store, owner, Enrolled).unwrap();
+        enrolled.plant(&record.bindings, b"synthetic enrolled login");
+        let lease = enrolled
+            .acquire_enrolled(&record.prepared, &record.bindings, identity.nonce)
+            .unwrap();
+        super::super::bind(&lease, &bound, &mut enrolled).unwrap();
+        drop(enrolled);
         let terms = Terms {
             issuer: "https://fixture.invalid".into(),
             audience: "boss-managed-cache-collection".into(),
@@ -912,6 +1169,42 @@ pub(super) mod tests {
                 "synthetic private body was polled",
             ))))
         }))
+    }
+    /// Backlog 4a80270d: a lease of another enrollment under the same bindings
+    /// is neither authorized nor collected.
+    #[tokio::test]
+    async fn a_lease_of_another_enrollment_is_not_authorized() {
+        let (endpoint, token, identity, store) = endpoint_fixture();
+        let state = store.join("state.json");
+        let held = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        let super::super::State::Leased(mut lease) = held else {
+            panic!("the fixture holds a lease")
+        };
+        lease.installed.generation = uuid::Uuid::new_v4().to_string();
+        let other = serde_json::to_vec(&super::super::State::Leased(lease)).unwrap();
+        std::fs::write(&state, &other).unwrap();
+        for (phase, body) in [("authorize", ""), ("collect", "synthetic private cache")] {
+            let response = router(Some(endpoint.clone()))
+                .oneshot(request(
+                    &token,
+                    &identity,
+                    phase,
+                    axum::body::Body::from(body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "{phase}"
+            );
+            assert_eq!(std::fs::read(&state).unwrap(), other, "{phase} wrote");
+        }
+        assert!(
+            !store
+                .join(format!("upload-{}-intent.private", identity.nonce))
+                .exists()
+        );
     }
     #[tokio::test]
     async fn authentication_scope_and_replay_refuse_before_polling_private_bytes() {

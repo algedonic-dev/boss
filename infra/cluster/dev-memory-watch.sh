@@ -34,8 +34,8 @@
 # acted on (seen/<pod uid>.<container>, on the PVC). A count that rose
 # freezes the whole ring to kills/<container>-<when>/ — a copy, so later
 # ticks cannot rotate the evidence away — and keeps one alert in a spool
-# beside the ring, in the shape infra/forge/alert-lib.sh files: an
-# urgent backlog-item for the platform owner naming the container, the
+# beside the ring, in the shape infra/forge/alert-lib.sh files: a
+# Critical backlog-item for the platform owner naming the container, the
 # reason and exit code the kubelet recorded, the limit, and the last
 # sample before the kill with its largest processes. Every tick sends
 # what the spool holds, so a system of record that is dark costs the
@@ -771,7 +771,7 @@ link_incident() {
 # does not read as a new kill.
 keep_restart_alert() {
     local name="$1" prev="$2" count="$3" reason="$4" code="$5" finished="$6" limit="$7" first="$8"
-    local frozen fin_epoch f e last="" last_epoch="" peak="" peak_kib=0 kib n=0 oldest="" title detail priority=urgent since out
+    local frozen fin_epoch f e last="" last_epoch="" peak="" peak_kib=0 kib n=0 oldest="" title detail priority=critical since out
     local kind spod other=0 other_pod="" other_epoch=""
     frozen=$(frozen_dir "$name" "$count" "$finished")
     # date -d '' answers midnight rather than an error: guard it.
@@ -824,7 +824,7 @@ keep_restart_alert() {
         detail="$detail Resident sums count shared pages once per process and see no page cache or tmpfs. Processes are named here without their command lines; those are in the whole ring from before the kill, kept on the dev pod's volume at $frozen ($n samples, one every $INTERVAL s)."
         [ "$other" -eq 0 ] || detail="$detail $other more sample(s) in that ring were taken in another pod before this one (the newest at epoch $other_epoch, in pod ${other_pod:-unnamed}); they are not this container and are not described here."
     elif [ "$other" -gt 0 ]; then
-        # Before the `first` arm, and urgent: the ring holding another
+        # Before the `first` arm, and Critical: the ring holding another
         # pod's samples is the evidence that the watch ran before this
         # pod did, so this kill does not predate the watch — it fell in
         # the window before this pod's first sample, and nobody else
@@ -1016,7 +1016,7 @@ check_restarts() {
         fi
         # ONE ITEM PER CONTAINER PER WINDOW (review finding 4): a
         # container in CrashLoopBackOff restarts about every five
-        # minutes, and twelve urgent items an hour bury the one that
+        # minutes, and twelve Critical items an hour bury the one that
         # matters. Inside the window the count is left unacted-on, so
         # the next item says `prev -> count` across all of them.
         if [ $((now - alerted)) -lt "$ALERT_WINDOW_S" ]; then continue; fi

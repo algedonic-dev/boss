@@ -252,6 +252,7 @@ mod tests {
             flow: None,
             still_bound: None,
             empty_recheck_minutes: None,
+            gate_move_after_minutes: None,
             line: None,
             placement: None,
             lens: None,

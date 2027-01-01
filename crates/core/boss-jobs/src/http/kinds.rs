@@ -649,7 +649,19 @@ async fn signed_publish<R: JobsRepository, B: EventBus>(
         )
             .into_response()
     })?;
-    let spec = match crate::seed_loader::parse_workflows(&text, "platform", &path) {
+    // The signed bytes are read as the row's OWN team's, taken from the
+    // row the signature replaces: a tenant's file names no owner, and read
+    // as the platform's it could never equal the tenant's draft (backlog
+    // 6c9e0a57). So a signature moves no row to another owner either.
+    let baselines = match kind_registry_or_503(state)?.passkey_baseline_rows().await {
+        Ok(rows) => rows,
+        Err(e) => return Err(kind_err_response(e)),
+    };
+    let owner = baselines
+        .iter()
+        .find(|row| row.kind == kind)
+        .map_or("platform", |row| row.owning_team.as_str());
+    let spec = match crate::seed_loader::parse_workflows(&text, owner, &path) {
         Ok(specs) => specs.into_iter().find(|s| s.kind == kind),
         Err(e) => {
             return refuse(

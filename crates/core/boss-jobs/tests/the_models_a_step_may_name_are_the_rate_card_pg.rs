@@ -36,3 +36,34 @@ async fn the_models_a_step_may_name_are_the_rate_cards_rows() {
         "the bundle's declared model is priced: {live:?}"
     );
 }
+
+/// Read off the provider's page on 2026-12-31 (backlog 53182cf5). A cache
+/// read is 0.05 of the input rate on this model, not the usual 0.1, and a
+/// run with one-hour cache writes has no price without that rate.
+#[tokio::test(flavor = "multi_thread")]
+async fn opus_5_6_is_priced_at_its_published_rates_under_both_spellings() {
+    let db = TestDb::new().await;
+    let card = PgAgentRuns::new(db.pool.clone())
+        .rate_card()
+        .await
+        .expect("the rate card reads");
+    for model in ["opus-5-6", "opus-5-6[1m]"] {
+        let row = card.iter().find(|r| r.model == model).expect(model);
+        assert_eq!(
+            (
+                row.input_usd_micros_per_mtok,
+                row.output_usd_micros_per_mtok
+            ),
+            (4_000_000, 20_000_000),
+            "{model}"
+        );
+        assert_eq!(row.cache_read_usd_micros_per_mtok, Some(200_000), "{model}");
+        assert_eq!(
+            row.cache_write_usd_micros_per_mtok,
+            Some(5_000_000),
+            "{model}"
+        );
+        let hour = row.cache_write_one_hour.as_ref().expect(model);
+        assert_eq!(hour.usd_micros_per_mtok, 8_000_000, "{model}");
+    }
+}

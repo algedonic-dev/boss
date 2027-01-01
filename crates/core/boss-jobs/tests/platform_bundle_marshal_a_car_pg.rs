@@ -85,6 +85,10 @@ async fn publish(db: &TestDb) -> StationSpec {
 
 /// An open backlog item, as Engineering receives one.
 async fn item(repo: &PgJobs) -> JobId {
+    item_marked(repo, json!({})).await
+}
+
+async fn item_marked(repo: &PgJobs, marks: Value) -> JobId {
     let mut job = Job::new(
         "backlog-item",
         Subject::new("custom", "marshal"),
@@ -94,6 +98,7 @@ async fn item(repo: &PgJobs) -> JobId {
         Utc::now().date_naive(),
     );
     job.status = JobStatus::Open;
+    job.metadata = marks;
     repo.create_job(&job).await.unwrap();
     job.id
 }
@@ -174,9 +179,11 @@ fn admission_declares_marshal_a_car_and_the_protocol_names_admission_its_owner()
                 ]
             ),
             ("joined".into(), vec!["return_output.car".into()]),
+            // Nothing exists yet for it to name (11557efa).
+            ("ready".into(), vec![]),
             ("refused".into(), vec!["return_output.reason".into()]),
         ],
-        "the four outcomes 00fa31bf names, each with its fields"
+        "the four outcomes 00fa31bf names and `ready`, each with its fields"
     );
 }
 
@@ -186,8 +193,7 @@ fn admission_declares_marshal_a_car_and_the_protocol_names_admission_its_owner()
 #[test]
 fn the_five_duties_are_the_defaults_own_steps_before_the_stations() {
     let default = load_workflows(
-        boss_testing::repo_root()
-            .join("infra/platform/station-protocols/default-station-admission.toml"),
+        boss_testing::repo_root().join("infra/platform/workflows/default-station-admission.toml"),
     )
     .expect("the staged default parses")
     .remove(0);
@@ -295,7 +301,7 @@ async fn marshalled(
 }
 
 /// AN ITEM THAT PASSES THE DEFAULT'S DUTIES is then sorted, and leaves by
-/// one of the four outcomes carrying exactly that outcome's fields. The
+/// one of the five outcomes carrying exactly that outcome's fields. The
 /// reason the intake recorded stays on the frame: on the packet it would
 /// stop a later station from returning a reason of its own (4d416279).
 #[tokio::test(flavor = "multi_thread")]
@@ -328,6 +334,8 @@ async fn an_item_that_passes_the_duties_is_sorted_and_returns_its_outcome() {
                 "return_output.publish-door": "boss workflow publish",
             }),
         ),
+        // No car exists until a build is under way, so none is asked for.
+        ("ready", vec![], json!({})),
         (
             "refused",
             vec![("refuse", json!({"reason": "names no file"}))],
@@ -346,8 +354,7 @@ async fn an_item_that_passes_the_duties_is_sorted_and_returns_its_outcome() {
 
 /// AN ITEM A DUTY STOPS is never sorted. The duties after the one that
 /// stopped it do not run, the intake records the return, and the item
-/// leaves `refused` with its reason: the four outcomes a parent routes
-/// stay the four they were.
+/// leaves `refused` with its reason, so a parent routes no outcome for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_item_a_duty_stops_returns_refused_without_being_sorted() {
     let db = TestDb::new().await;
@@ -411,6 +418,45 @@ async fn the_tag_duty_carries_what_the_item_lacked_at_admission() {
     // The number, as every read serves it (design 67f17da0 D5).
     assert_eq!(finding["priority"], 200);
     assert_eq!(finding["tag_kinds"]["read"], "judged");
+}
+
+/// Five of the six tag kinds are required here. `trust-area` is not: most
+/// items cross no trust boundary, and no word in its list says so, so
+/// requiring it would stop them all (11557efa). Its absence is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_without_a_trust_area_passes_and_one_without_a_size_does_not() {
+    let db = TestDb::new().await;
+    let repo = PgJobs::new(db.pool.clone());
+    let station = publish(&db).await;
+    let marks = json!({
+        "area": "jobs",
+        "company_outcome": "upkeep",
+        "defect_class": "protocol-has-no-true-answer",
+        "input_channel": "discovery-while-working",
+        "size": "small",
+    });
+    for (without, outcome, blocking, advisory) in [
+        (None, "present", json!([]), json!(["trust-area"])),
+        (
+            Some("size"),
+            "missing",
+            json!(["size"]),
+            json!(["trust-area"]),
+        ),
+    ] {
+        let mut marks = marks.clone();
+        if let Some(key) = without {
+            marks.as_object_mut().unwrap().remove(key);
+        }
+        let job = item_marked(&repo, marks).await;
+        let frame = admit(&repo, job, &station).await;
+        let duty = frame_step(&repo, &frame, "check-priority-and-tags").await;
+        assert_eq!(
+            duty.metadata["measured_at_admission"]["tag_requirements"],
+            json!({"outcome": outcome, "blocking": blocking, "advisory": advisory}),
+            "without {without:?}"
+        );
+    }
 }
 
 /// The finish line's last clause: publish refuses a marshal-a-car version

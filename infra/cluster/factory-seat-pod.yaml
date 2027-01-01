@@ -10,8 +10,8 @@
 #
 # NOTHING READS IT YET, and the converge never applies it: it is not under
 # infra/cluster/manifests/. As of 2026-12-16 no launcher exists. Applied by
-# hand as written it would still start no seat: its one argument names no
-# row of infra/dev/seats.tsv, and factory-loop.sh refuses that before it
+# hand as written it would still start no seat: its one argument is a
+# sentinel, and factory-loop.sh refuses that before it
 # runs anything. The launcher owes the seat's name there, and the seat's
 # own BOSS_ACTOR and CLI config home, from the same row as the binding's
 # actor. They are left out, so a pod cannot run as one seat and be bound
@@ -105,7 +105,7 @@ spec:
       image: 10.20.0.15:3000/david/boss-ci:rust1.96
       imagePullPolicy: Always
       command: ["/work/boss/infra/dev/factory-loop.sh"]
-      # No row of seats.tsv has this name, so the loop refuses to start.
+      # The loop refuses this sentinel before reading the published seats.
       args: ["no-seat-chosen"]
       workingDir: /work/boss
       securityContext:

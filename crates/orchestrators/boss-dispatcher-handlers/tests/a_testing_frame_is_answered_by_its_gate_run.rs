@@ -69,7 +69,13 @@ struct Floor {
     repo: PgJobs,
     base: String,
     gates: String,
+    opt_out: OptOut,
 }
+
+/// An operator's write that takes a car's mark off just before the jobs API
+/// is given one request of a delivery: its method, the end of its path, and
+/// the car. Once.
+type OptOut = Arc<std::sync::Mutex<Option<(reqwest::Method, String, JobId)>>>;
 
 async fn floor() -> Floor {
     let db = TestDb::new().await;
@@ -125,6 +131,29 @@ async fn floor() -> Floor {
             Arc::new(boss_clock_client::WallClockClient),
         )
     });
+    let opt_out = OptOut::default();
+    let app = {
+        let (opt_out, pool) = (opt_out.clone(), db.pool.clone());
+        app.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let (opt_out, pool) = (opt_out.clone(), pool.clone());
+                async move {
+                    let due = opt_out.lock().unwrap().take_if(|(method, path, _)| {
+                        request.method() == *method && request.uri().path().ends_with(&**path)
+                    });
+                    if let Some((.., car)) = due {
+                        sqlx::query("UPDATE jobs SET metadata = metadata - $2 WHERE id::text = $1")
+                            .bind(car.to_string())
+                            .bind(testing_frame::LINE_MARK)
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -133,6 +162,7 @@ async fn floor() -> Floor {
         db,
         base,
         gates,
+        opt_out,
     }
 }
 
@@ -151,21 +181,39 @@ fn packet(kind: &str, metadata: Value) -> Job {
 }
 
 impl Floor {
-    /// A car on [`BRANCH`] with every step of its own protocol, admitted
-    /// to the Testing station.
+    /// A built car on [`BRANCH`] with every step of its own protocol,
+    /// admitted to the Testing station.
     async fn car_under_test(&self) -> JobId {
         self.under_test("ship-a-change").await
     }
 
     async fn under_test(&self, kind: &str) -> JobId {
+        self.sent_to_test(kind, json!({"branch": BRANCH})).await
+    }
+
+    /// The same car, marked for Engineering's line and handed over to it.
+    async fn marked_car_under_test(&self) -> JobId {
+        let marked = json!({"branch": BRANCH, testing_frame::LINE_MARK: "true"});
+        self.sent_to_test("ship-a-change", marked).await
+    }
+
+    async fn sent_to_test(&self, kind: &str, metadata: Value) -> JobId {
+        let marked = metadata.get(testing_frame::LINE_MARK).is_some();
         let workflows = PgWorkflows::for_fixture(self.db.pool.clone());
         let spec = workflows.get_active(kind).await.expect("it is active");
-        let mut car = packet(kind, json!({"branch": BRANCH}));
+        let mut car = packet(kind, metadata);
         car.workflow_version = spec.version;
         self.repo.create_job(&car).await.unwrap();
         for (order, own) in (0_i32..).zip(&spec.steps) {
             let mut step = Step::new(car.id, &own.kind, &own.title, order);
             step.spec_slug = Some(own.title.clone());
+            // Built, which is when a car is handed over.
+            step.status = match (kind, own.title.as_str()) {
+                ("ship-a-change", "opened" | "scope" | "build") => StepStatus::Completed,
+                ("ship-a-change", "gate") => StepStatus::Ready,
+                ("ship-a-change", testing_frame::LINE) if marked => StepStatus::Active,
+                _ => step.status,
+            };
             self.repo.add_step(&step).await.unwrap();
         }
         self.admit(car.id).await;
@@ -179,30 +227,57 @@ impl Floor {
     }
 
     /// Answer the frame's duties through the step doors, in order: each
-    /// must be ready when its turn comes.
+    /// must be ready when its turn comes, or answered already, by its row
+    /// or this change's own earlier visit, with the same word.
     async fn intake(&self, car: JobId, answers: &[(&str, Value)]) {
         for (duty, fields) in answers {
             let step = self.newest(car, duty).await;
+            if step.status == StepStatus::Completed {
+                assert_eq!(
+                    step.metadata["disposition"], fields["disposition"],
+                    "{duty}"
+                );
+                continue;
+            }
             assert_eq!(step.status, StepStatus::Ready, "{duty}");
             self.complete(car, step.id, Some(fields)).await;
         }
     }
 
+    /// Merge `fields` into the packet's own metadata, through its door.
+    async fn mark(&self, car: JobId, fields: &Value) {
+        let answer = reqwest::Client::new()
+            .patch(format!("{}/api/jobs/{car}/metadata", self.base))
+            .header("x-boss-user", ANALYST)
+            .json(fields)
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+    }
+
     /// The step doors as an analyst uses them: evidence, then status.
     async fn complete(&self, car: JobId, step: StepId, fields: Option<&Value>) {
-        let path = format!("{}/api/jobs/{car}/steps/{step}", self.base);
-        let http = reqwest::Client::new();
-        let done = json!({"status": "completed"});
-        let writes = [
-            fields.map(|f| http.patch(format!("{path}/metadata")).json(f)),
-            Some(http.put(&path).json(&done)),
-        ];
-        for write in writes.into_iter().flatten() {
-            let answer = write.header("x-boss-user", ANALYST).send().await.unwrap();
-            let status = answer.status();
-            let said = answer.text().await.unwrap();
-            assert!(status.is_success(), "{status}: {said}");
+        if let Some(fields) = fields {
+            self.write(car, step, fields).await;
         }
+        let path = format!("{}/api/jobs/{car}/steps/{step}", self.base);
+        let done = json!({"status": "completed"});
+        self.sent(reqwest::Client::new().put(path).json(&done))
+            .await;
+    }
+
+    async fn write(&self, car: JobId, step: StepId, fields: &Value) {
+        let path = format!("{}/api/jobs/{car}/steps/{step}/metadata", self.base);
+        self.sent(reqwest::Client::new().patch(path).json(fields))
+            .await;
+    }
+
+    async fn sent(&self, write: reqwest::RequestBuilder) {
+        let answer = write.header("x-boss-user", ANALYST).send().await.unwrap();
+        let status = answer.status();
+        let said = answer.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {said}");
     }
 
     /// The newest step of the packet with this name.
@@ -394,7 +469,7 @@ fn red(head: &str) -> Value {
 
 /// THE WHOLE WAY ROUND. A red returns naming its checks and what failed,
 /// the repair is tested at a new head on a second visit and returns
-/// green, and the car's own steps are never touched.
+/// green, and the own steps of a car without the mark are never touched.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_red_then_its_repair_come_back_through_the_frame() {
     let f = floor().await;
@@ -404,6 +479,7 @@ async fn a_red_then_its_repair_come_back_through_the_frame() {
     f.deliver(first).await.unwrap();
     f.settle(car).await.unwrap();
     assert_eq!(f.outcomes(car).await, ["red"]);
+    assert_eq!(f.step(car, "gate").await["status"], "ready");
     let held = f.held(car).await;
     assert_eq!(held["failed-checks"], "clippy");
     let carried: Value = serde_json::from_str(held["receipt"].as_str().unwrap()).unwrap();
@@ -435,7 +511,113 @@ async fn a_red_then_its_repair_come_back_through_the_frame() {
     let own = stands["steps"].as_array().unwrap().iter();
     let gate: Vec<_> = own.filter(|s| s["spec_slug"] == "gate").collect();
     assert_eq!(gate.len(), 1);
-    assert_eq!(gate[0]["status"], "pending", "the car's own gate step");
+    assert_eq!(f.step(car, "review").await["status"], "pending");
+    assert_eq!(gate[0]["status"], "ready", "the car's own gate step");
+    assert_eq!(gate[0]["metadata"].get("receipt"), None);
+}
+
+/// A MARKED CAR THE STATION PASSED IS READ AS ANY GREEN CAR IS (4d416279).
+/// Its own `gate` carries the receipt and names the run that earned it, and
+/// `review` is open under the hold, before the frame returns. A gate the car
+/// ran on its own step before it was sent to the station does not stand in
+/// the way. A later green at the dock finds the step done and refreshes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_green_at_the_station_finishes_a_marked_cars_own_gate_step() {
+    let f = floor().await;
+    let car = f.marked_car_under_test().await;
+    let gate = f.step(car, "gate").await;
+    let gate = StepId::from_uuid(Uuid::parse_str(gate["id"].as_str().unwrap()).unwrap());
+    let before = json!({"gate_run": "an-earlier-red", "gated_head": H1});
+    f.repo
+        .merge_step_metadata_at(&gate, before.as_object().unwrap(), &stamp())
+        .await
+        .unwrap();
+
+    let run = f.launch_with(car, BRANCH, H2, json!({"hold": HOLD})).await;
+    f.record(run, "green", &green(H2)).await;
+    f.deliver(run).await.unwrap();
+
+    assert!(f.outcomes(car).await.is_empty(), "not returned yet");
+    let own = f.step(car, "gate").await;
+    assert_eq!(own["status"], "completed");
+    assert_eq!(own["metadata"]["gate_run"], run.to_string());
+    assert_eq!(own["metadata"]["gated_head"], H2);
+    assert_eq!(own["metadata"]["receipt"], green(H2).to_string());
+    assert_eq!(
+        own["metadata"].get("lost_gate_run"),
+        None,
+        "nothing was lost"
+    );
+    let review = f.step(car, "review").await;
+    assert_eq!(review["status"], "ready");
+    assert_eq!(review["metadata"]["hold"], HOLD);
+    let served = f.served(car).await;
+    assert!(boss_jobs::car::is_parked(&served), "the dock holds it");
+    assert!(!boss_jobs::car::is_building(&served));
+}
+
+/// THE MARK TAKEN OFF WHILE ITS GREEN IS BEING RECORDED (review cacf4b3c
+/// F2). Before the refresh's own read, before the evidence, and in the last
+/// gap, before the write that completes the step: each leaves the car's own
+/// `gate` open and no review of it owed, and the delivery's replay brings
+/// the frame home without touching the step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_taken_off_during_the_delivery_leaves_the_cars_own_gate_open() {
+    for cut in ["review", "evidence", "completion"] {
+        let f = floor().await;
+        let car = f.marked_car_under_test().await;
+        let id = |step: Value| step["id"].as_str().unwrap().to_string();
+        let gate = id(f.step(car, "gate").await);
+        let review = id(f.step(car, "review").await);
+        let run = f.launch_with(car, BRANCH, H2, json!({"hold": HOLD})).await;
+        f.record(run, "green", &green(H2)).await;
+        let at = match cut {
+            "review" => (reqwest::Method::PATCH, format!("/steps/{review}/metadata")),
+            "evidence" => (reqwest::Method::PATCH, format!("/steps/{gate}/metadata")),
+            _ => (reqwest::Method::PUT, format!("/steps/{gate}")),
+        };
+        *f.opt_out.lock().unwrap() = Some((at.0, at.1, car));
+
+        let first = f.deliver(run).await;
+        assert_eq!(*f.opt_out.lock().unwrap(), None, "{cut}: the mark came off");
+        // The refresh writes the review before the car is read again, so
+        // only the later two are met by a refusal.
+        assert_eq!(first.is_err(), cut != "review", "{cut}: {first:?}");
+        for _ in 0..2 {
+            assert_eq!(f.step(car, "gate").await["status"], "ready", "{cut}");
+            let served = f.served(car).await;
+            assert!(
+                !boss_jobs::car::is_parked(&served),
+                "{cut}: not at the dock"
+            );
+            f.deliver(run).await.unwrap();
+        }
+        f.settle(car).await.unwrap();
+        assert_eq!(f.outcomes(car).await, ["green"], "{cut}: the frame returns");
+        assert_eq!(f.step(car, "gate").await["status"], "ready", "{cut}");
+    }
+}
+
+/// The same green delivered again to a car still marked changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_to_a_marked_car_leaves_its_finished_gate_as_it_is() {
+    let f = floor().await;
+    let car = f.marked_car_under_test().await;
+    let run = f.launch(car, BRANCH, H2).await;
+    f.record(run, "green", &green(H2)).await;
+    f.deliver(run).await.unwrap();
+    let finished = f.step(car, "gate").await;
+    assert_eq!(finished["status"], "completed");
+    f.deliver(run).await.unwrap();
+    assert_eq!(f.step(car, "gate").await, finished);
+    f.mark(car, &json!({ (testing_frame::LINE_MARK): null }))
+        .await;
+    f.deliver(run).await.unwrap();
+    assert_eq!(
+        f.step(car, "gate").await,
+        finished,
+        "finished stays finished"
+    );
 }
 
 /// The outcome is the protocol's, read from the record: what judged
@@ -533,7 +715,7 @@ async fn a_lost_gates_relaunch_answers_the_frame_its_change_came_back_to() {
     f.deliver(newer).await.unwrap();
     f.settle(car).await.unwrap();
     assert_eq!(f.outcomes(car).await, ["lost", "green"]);
-    assert_eq!(f.step(car, "gate").await["status"], "pending");
+    assert_eq!(f.step(car, "gate").await["status"], "ready");
 }
 
 /// ONLY THIS CHANGE, AT ITS PRESENT HEAD. A verdict whose gate-run was
@@ -574,32 +756,46 @@ async fn a_verdict_that_is_not_the_changes_own_answers_nothing() {
 /// A CHANGE THE INTAKE STOPS GOES BACK WITHOUT A GATE (design 79a93644,
 /// David 2026-12-16; backlog 631e65d8). Whichever duty stops it, the
 /// reason that duty's recorder wrote is the packet's, with who decided it
-/// on the step it was copied to, and the parent routes the same `refused`
-/// it always did. No gate starts at any point of it, and the repair is
+/// on the step it was copied to, and the frame returns `turned-away`, never
+/// the `refused` that sends a change back for another gate. No gate starts at any point of it, and the repair is
 /// tested on its next visit with nothing left of the first.
+///
+/// A car's kind declares no tags, so it lacks none and BOSS records that
+/// duty itself. A backlog item's does, and a judge may still stop one there.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
+async fn a_change_its_intake_returns_is_turned_away_in_the_intakes_own_words() {
     let f = floor().await;
     let found = |disposition: &str| json!({"disposition": disposition, "evidence": "read"});
     let elsewhere = json!({"disposition": "not-here", "reason": "no branch"});
-    let mut visits = 0;
     let car = f.car_under_test().await;
-    let first = f.launch(car, BRANCH, H1).await;
-    f.record(first, "lost", &json!("node bounced")).await;
-    f.deliver(first).await.unwrap();
-    f.settle(car).await.unwrap();
+    let tagged = f.under_test("backlog-item").await;
+    for (packet, stated) in [(car, true), (tagged, false)] {
+        let first = f.launch(packet, BRANCH, H1).await;
+        f.record(first, "lost", &json!("node bounced")).await;
+        f.deliver(first).await.unwrap();
+        f.settle(packet).await.unwrap();
+        let tags = f.newest(packet, "check-priority-and-tags").await;
+        let by_boss = tags.completed_by == Some(ActorId::automation("jobs"));
+        assert_eq!(by_boss, stated, "{:?}", tags.metadata);
+    }
 
-    for (stopped, answer, word) in [
-        (Some(0), elsewhere, "return"),
-        (Some(1), found("duplicate"), "return"),
-        (Some(2), found("missing"), "return"),
-        // Returned though every duty before it passed.
-        (None, json!({}), "return"),
+    for (visit, (car, stopped, answer, word)) in [
+        (car, Some(0), elsewhere, "return"),
+        (car, Some(1), found("duplicate"), "return"),
+        (tagged, Some(2), found("missing"), "return"),
+        // Returned though every duty before it passed: the reason is on the
+        // step before BOSS could record the admission.
+        (car, None, json!({}), "return"),
         // The duty that stopped it decides, whichever word follows.
-        (Some(1), found("duplicate"), "admit"),
-    ] {
-        visits += 1;
-        let why = format!("visit {visits}: not tested here");
+        (car, Some(1), found("duplicate"), "admit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = f.outcomes(car).await.len();
+        let why = format!("visit {visit}: not tested here");
+        // Another change each time, so no duty keeps its earlier answer.
+        f.mark(car, &json!({"area": why})).await;
         f.push_frame(car).await;
         let launch = async |when: &str| {
             let served = f.served(car).await;
@@ -609,13 +805,16 @@ async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
         launch("before any duty").await;
         let mut answers = admitted();
         answers.pop();
+        let decided = json!({"disposition": word, "reason": why});
         if let Some(at) = stopped {
             answers.truncate(at + 1);
             answers[at].1 = answer;
+        } else {
+            let last = f.newest(car, "record-return").await;
+            f.write(car, last.id, &decided).await;
         }
         f.intake(car, &answers).await;
         launch("before the decision is recorded").await;
-        let decided = json!({"disposition": word, "reason": why});
         f.intake(car, &[("record-return", decided)]).await;
 
         let intake = f.newest(car, "record-return").await;
@@ -650,15 +849,15 @@ async fn a_change_its_intake_returns_is_refused_in_the_intakes_own_words() {
         assert_eq!(done.0, 1, "its completion is recorded once");
 
         f.settle(car).await.unwrap();
-        assert_eq!(f.outcomes(car).await.len(), visits + 1);
-        assert_eq!(f.outcomes(car).await.last().unwrap(), "refused");
+        assert_eq!(f.outcomes(car).await.len(), before + 1);
+        assert_eq!(f.outcomes(car).await.last().unwrap(), "turned-away");
         assert_eq!(f.held(car).await, json!({"reason": why}));
         // The return delivered again returns nothing again.
         let stands = f.served(car).await;
-        let terminal = f.newest(car, "refused").await;
+        let terminal = f.newest(car, "turned-away").await;
         f.complete(car, terminal.id, None).await;
         assert_eq!(f.served(car).await["metadata"], stands["metadata"]);
-        assert_eq!(f.outcomes(car).await.len(), visits + 1);
+        assert_eq!(f.outcomes(car).await.len(), before + 1);
     }
 
     f.admit(car).await;
@@ -689,7 +888,10 @@ async fn an_admitted_changes_intake_reason_never_reaches_the_packet() {
         answered.metadata.get("intake_return"),
         unjudged.metadata.get("intake_return")
     );
-    assert_ne!(answered.metadata["reason"], "every duty passed");
+    let admitted = f.newest(car, "record-return").await;
+    assert_eq!(admitted.metadata["disposition"], "admit");
+    assert!(admitted.metadata["reason"].is_string());
+    assert_ne!(answered.metadata["reason"], admitted.metadata["reason"]);
     f.settle(car).await.unwrap();
     assert_eq!(f.outcomes(car).await, ["lost"]);
 }

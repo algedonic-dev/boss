@@ -48,6 +48,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_age_out_step::JobsAgeOutStep,
     jobs_agent_step_overdue::JobsAgentStepOverdue,
     jobs_auto_park::JobsAutoPark,
+    jobs_changes_alarm_retirement::JobsChangesAlarmRetirement,
     jobs_changes_repair_watch::JobsChangesRepairWatch,
     jobs_changes_return_the_build::JobsChangesReturnTheBuild,
     jobs_clear_waiting::JobsClearWaiting,
@@ -59,6 +60,7 @@ use boss_dispatcher_handlers::handlers::{
     jobs_dock_red_returns_the_build::JobsDockRedReturnsTheBuild,
     jobs_end_qualification_with_its_car::JobsEndQualificationWithItsCar,
     jobs_end_unlaunched_car::JobsEndUnlaunchedCar,
+    jobs_end_wait_on_flag::JobsEndWaitOnFlag,
     jobs_factory_idle_watch::JobsFactoryIdleWatch,
     jobs_flight_overdue::JobsFlightOverdue,
     jobs_hand_off_to_station::JobsHandOffToStation,
@@ -68,6 +70,8 @@ use boss_dispatcher_handlers::handlers::{
     jobs_nominate_station_seat::JobsNominateStationSeat,
     jobs_nominate_untriaged_batch::JobsNominateUntriagedBatch,
     jobs_offer_ready_batch::JobsOfferReadyBatch,
+    jobs_open_due_observations::JobsOpenDueObservations,
+    jobs_proof_only_priority::JobsProofOnlyPriority,
     jobs_receipt_overdue::JobsReceiptOverdue,
     jobs_reclaim_abandoned_step::JobsReclaimAbandonedStep,
     jobs_reconcile_readiness::JobsReconcileReadiness,
@@ -107,6 +111,7 @@ use boss_dispatcher_handlers::handlers::{
     packet_budget_cohort::PacketBudgetPoll,
     people_hire::PeopleHire,
     people_terminate::PeopleTerminate,
+    policy_apply_signed_change::PolicyApplySignedChange,
     policy_check_refusals_alarm::PolicyCheckRefusalsAlarm,
     policy_coverage_alarm::PolicyCoverageAlarm,
     pools_observe_rosters::PoolsObserveRosters,
@@ -608,6 +613,14 @@ async fn main() -> Result<()> {
                     platform_owner.clone(),
                 ),
             );
+            // An answered flag ends the step wait that named it (0c41987b).
+            handlers.register(JobsEndWaitOnFlag::new(cfg.jobs_api_url.clone()));
+            // The one write of a signed privilege change (design 71f1113a,
+            // backlog 844aa03d), asked for in the signer's name.
+            handlers.register(PolicyApplySignedChange::new(
+                cfg.jobs_api_url.clone(),
+                cfg.policy_api_url.clone(),
+            ));
             // The coverage backstop (design 1c4e42e1, backlog 47aed706):
             // hourly, read the policy service's coverage and file one
             // alarm per control no real person holds — the routes no
@@ -667,6 +680,10 @@ async fn main() -> Result<()> {
             // the rule row. Files to the platform owner like every
             // alarm handler.
             handlers.register(ChoreFileReds::new(
+                cfg.jobs_api_url.clone(),
+                platform_owner.clone(),
+            ));
+            handlers.register(ChoreFileReds::new_for_recorded_field(
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),
             ));
@@ -784,6 +801,9 @@ async fn main() -> Result<()> {
             handlers.register(JobsEndQualificationWithItsCar::new(
                 cfg.jobs_api_url.clone(),
             ));
+            // A required reading stands ready once its window has ended
+            // (design 236e5c94, backlog c1203e84).
+            handlers.register(JobsOpenDueObservations::new(cfg.jobs_api_url.clone()));
             handlers.register(JobsReceiptOverdue::new(
                 cfg.jobs_api_url.clone(),
                 platform_owner.clone(),
@@ -856,6 +876,9 @@ async fn main() -> Result<()> {
             // with landed cars or many runs asks once for a finish line.
             // Which priorities and every bound ride the rule row.
             handlers.register(JobsUrgentItemWatch::new(cfg.jobs_api_url.clone()));
+            // An urgent item owing only its proof in production goes to
+            // the rule's `to`, and back when work returns (0e13e3b4).
+            handlers.register(JobsProofOnlyPriority::new(cfg.jobs_api_url.clone()));
             // The ACTOR half beside it (861360bc): an agent holding a
             // READY urgent nomination with no run open and none moved
             // inside the bound files one alarm naming the actor, the
@@ -907,6 +930,7 @@ async fn main() -> Result<()> {
                 cfg.messages_api_url.clone(),
                 platform_owner.clone(),
             ));
+            handlers.register(JobsChangesAlarmRetirement::new(cfg.jobs_api_url.clone()));
             // The same return for a car the dock stopped re-gating after
             // two reds in a row on one check (backlog 8f3d731a): the
             // item's build back at its station, the failing check
@@ -1474,6 +1498,9 @@ async fn main() -> Result<()> {
                         // (4b175523): until this the rules list could
                         // only say "not recorded" of a scheduled rule.
                         firings: Some(firings.clone()),
+                        owed: Arc::new(boss_dispatcher::rules::owed_firings::PgOwedFirings::new(
+                            pool_rules.clone(),
+                        )),
                     });
                     let sched = {
                         let live = live_rules.clone();

@@ -153,7 +153,7 @@ pub fn alarm_body(u: &Unbound) -> Value {
         ),
         "subject": {"subject_kind": "custom", "id": "bosspipeline"},
         "owner_id": boss_core::platform_owner::NOBODY,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         // No `scope` (review F1): see [`FINDING_SCOPE`] and the module docs.
@@ -479,7 +479,14 @@ pub(crate) mod tests {
         assert_eq!(filed.len(), 1, "a crash loop files one packet");
         let b = &filed[0];
         assert_eq!(b["kind"], "backlog-item");
-        assert_eq!(b["priority"], "urgent");
+        assert_eq!(b["priority"], "critical");
+        // The number the create door reads it as: `urgent`'s own.
+        assert_eq!(
+            serde_json::from_value::<boss_core::job::Priority>(b["priority"].clone())
+                .unwrap()
+                .number(),
+            800
+        );
         assert_eq!(b["status"], "open");
         assert_eq!(b["owner_id"], "", "the jobs API resolves the owner");
         let m = &b["metadata"];

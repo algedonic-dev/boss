@@ -48,6 +48,22 @@ def fixture():
             'snapshots': snapshots, 'snapshot_crs': [], 'backups': [], 'jobs': [], 'pods': [], 'nodes': []}
 
 
+def three_replicas(b):
+    first, engine = b['replicas'][0], b['engines'][0]
+    b['volume']['spec']['numberOfReplicas'] = 3
+    addresses = {'replica-one': '10.0.0.1:10000'}
+    for number, name in ((2, 'replica-two'), (3, 'replica-three')):
+        row = copy.deepcopy(first)
+        row['metadata'].update(name=name, uid='11111111-1111-4111-8111-' + str(number).zfill(12))
+        row['spec'].update(nodeID='cp-' + str(number), diskID='disk-' + str(number))
+        b['replicas'].append(row)
+        addresses[name] = '10.0.0.' + str(number) + ':10000'
+    engine['spec']['replicaAddressMap'] = dict(addresses)
+    engine['status']['currentReplicaAddressMap'] = dict(addresses)
+    engine['status']['replicaModeMap'] = {name: 'RW' for name in addresses}
+    return b
+
+
 class Purge(unittest.TestCase):
     def test_an_oversized_single_object_still_refuses_without_lifting_the_byte_cap(self):
         import sys
@@ -115,14 +131,14 @@ print(json.dumps({'apiVersion':api,'kind':kind+'List','metadata': {
             self.assertNotIn('continue=', records[failed + 1]['argv'][4])
             self.assertEqual(native.index, len(records))
             self.assertEqual(native.total, sum(row[key]['bytes'] for row in records for key in ('stdout', 'stderr')))
-            self.assertLess(native.index * 2 + 300, 512)
+            self.assertLess(native.index * 2 + 300, purge.NATIVE_CALLS)
             self.assertLess(native.total * 2, 8 * 1024 * 1024)
             # Same native-sized failure class applies to Jobs; these are full
             # transport reads, not a replacement of Native.call or its limiter.
             job_work = work / 'jobs'; job_work.mkdir()
             jobs = purge.Native([sys.executable, str(fixture)], job_work)
             self.assertEqual(len(jobs.listing('jobs', 'Job', 'boss')), 57)
-            self.assertLess(2 * (native.index + jobs.index) + 300, 512)
+            self.assertLess(2 * (native.index + jobs.index) + 300, purge.NATIVE_CALLS)
             self.assertLess(2 * (native.total + jobs.total), 8 * 1024 * 1024)
 
     def test_typed_pod_and_job_lists_have_typemeta_only_on_the_list(self):
@@ -273,24 +289,29 @@ print(json.dumps({'apiVersion':api,'kind':kind+'List','metadata': {
 
     def test_ten_minute_completion_keeps_the_existing_native_call_and_byte_bounds(self):
         import tempfile
-        b = fixture(); plan = purge.render(b, 'boss', 'db'); now = [0]; engine_reads = [0]
+        # The one live run (2026-10-25, three replicas) spent 57 calls on each
+        # of its two inventories and seven on each round (backlog 561eb963).
+        b = three_replicas(fixture()); plan = purge.render(b, 'boss', 'db'); now = [0]; engine_reads = [0]
+        inventories = 2 * 57
         objects = {('pvc', 'db'): b['pvc'], ('pv', VOL): b['pv'],
                    ('volumes.longhorn.io', VOL): b['volume'],
                    ('engines.longhorn.io', 'engine-one'): b['engines'][0],
-                   ('replicas.longhorn.io', 'replica-one'): b['replicas'][0]}
+                   **{('replicas.longhorn.io', r['metadata']['name']): r for r in b['replicas']}}
         def command(argv, timeout):
             self.assertEqual(argv[1], 'get')
             row = copy.deepcopy(objects[(argv[2], argv[3])])
             if argv[2] == 'engines.longhorn.io':
                 engine_reads[0] += 1; complete = engine_reads[0] == 61
                 row['status']['snapshots'] = {'observed-cache': 'x' * 50000}
-                row['status']['purgeStatus'] = {'tcp://10.0.0.1:10000': {
+                row['status']['purgeStatus'] = {'tcp://' + address: {
                     'isPurging': not complete, 'state': 'complete' if complete else 'in_progress',
-                    'progress': 100 if complete else 1, 'error': ''}}
+                    'progress': 100 if complete else 1, 'error': ''}
+                    for address in row['spec']['replicaAddressMap'].values()}
             return 0, json.dumps(row).encode(), b'', True
         def sleep(seconds): now[0] += seconds
         with tempfile.TemporaryDirectory() as directory:
             native = purge.Native(['fixture-kubectl'], Path(directory))
+            native.index = inventories
             native.total = 2 * 1024 * 1024  # already-recorded pre-action inventory budget fixture
             original = purge.bounded.native_command
             try:
@@ -301,7 +322,8 @@ print(json.dumps({'apiVersion':api,'kind':kind+'List','metadata': {
                 purge.bounded.native_command = original
             self.assertEqual(result['state'], 'purge-complete')
             self.assertEqual(now[0], 600)
-            self.assertEqual(native.index, 305)
+            self.assertEqual(native.index, inventories + 61 * 7)
+            self.assertLess(native.index, purge.NATIVE_CALLS)
             self.assertLess(native.total, 8 * 1024 * 1024)
 
     def test_plan_is_purge_only_and_freezes_identity_not_head_bytes(self):

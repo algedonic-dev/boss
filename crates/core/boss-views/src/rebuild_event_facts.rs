@@ -16,6 +16,13 @@
 //! nothing below it will change. If that ever stops being true, the
 //! full rebuild is still the fallback that fixes it.
 //!
+//! The payload is NOT copied (design fc3b2692 D2, backlog 8cc35437): it
+//! is the log's, and a reader takes it from there by `audit_id`. Whole,
+//! it made this table a second log, 37.7 GB of the database's 99.4 on
+//! 2026-12-29. The column stays until a later car drops it; rows from
+//! before this one still carry a copy, and the catch-up takes those off
+//! ([`shed_copies`]).
+//!
 //! Both modes hold [`REBUILD_LOCK_KEY`] for their WHOLE run, so a full
 //! rebuild and the five-minute catch-up (`boss-views-catchup`) never
 //! interleave, and neither do two of either. It is a SESSION lock on a
@@ -120,9 +127,9 @@ async fn project_window(
 ) -> Result<u64, ViewsError> {
     let res = sqlx::query(
         "INSERT INTO event_facts \
-            (audit_id, event_id, kind, source, occurred_at, subject_kind, subject_id, payload) \
+            (audit_id, event_id, kind, source, occurred_at, subject_kind, subject_id) \
          SELECT a.id, a.event_id, a.kind, a.source, a.timestamp, \
-                sub.subject_kind, sub.subject_id, a.payload \
+                sub.subject_kind, sub.subject_id \
          FROM audit_log a \
          LEFT JOIN LATERAL ( \
              SELECT field_path, target_kind, target_kind_path \
@@ -226,8 +233,54 @@ pub async fn rebuild_event_facts(pool: &PgPool) -> Result<RebuildEventFactsRepor
 /// the lock.
 pub async fn catch_up_event_facts(pool: &PgPool) -> Result<RebuildEventFactsReport, ViewsError> {
     let mut conn = locked_session(pool).await?;
-    let run = catch_up_on(&mut conn).await;
+    let run = async {
+        shed_copies(&mut conn).await?;
+        catch_up_on(&mut conn).await
+    }
+    .await;
     end_session(conn, run).await
+}
+
+/// How long [`shed_copies`] waits for the table. Waiting, it holds back
+/// every reader that comes after it.
+const SHED_WAIT: &str = "SET LOCAL lock_timeout = '2s'";
+
+/// Empty the table while its rows still carry payload copies, for the
+/// catch-up that follows to fill again without them. TRUNCATE gives the
+/// space back at once, where an UPDATE would first write every row anew.
+///
+/// The oldest row answers for all: rows are added past the watermark, so
+/// it is the last to be without a copy, and after one emptying it never
+/// has one. A table in use (the nightly dump holds it for as long as it
+/// runs) is left as it is, for the next run to try.
+async fn shed_copies(conn: &mut PgConnection) -> Result<(), ViewsError> {
+    let copied: Option<bool> =
+        sqlx::query_scalar("SELECT payload IS NOT NULL FROM event_facts ORDER BY audit_id LIMIT 1")
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(storage)?;
+    if copied != Some(true) {
+        return Ok(());
+    }
+    let mut tx = conn.begin().await.map_err(storage)?;
+    sqlx::query(SHED_WAIT)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+    match sqlx::query("TRUNCATE event_facts").execute(&mut *tx).await {
+        Ok(_) => {
+            tx.commit().await.map_err(storage)?;
+            tracing::info!("event_facts held payload copies; emptied, and filled again now");
+            Ok(())
+        }
+        // lock_not_available
+        Err(e) if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03") => {
+            tx.rollback().await.map_err(storage)?;
+            tracing::info!("event_facts holds payload copies and is in use; the next run tries");
+            Ok(())
+        }
+        Err(e) => Err(storage(e)),
+    }
 }
 
 /// The catch-up itself, on a session already holding the lock.

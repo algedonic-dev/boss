@@ -71,11 +71,14 @@ boss_testing::adapters_agree! {
         metadata_contains,
         a_non_object_metadata_filter_is_refused,
         metadata_has,
+        unawaited_gate_runs,
+        answering_item,
         review_car,
         company_outcome,
         scope,
         partition,
         a_page_is_a_window_and_the_total_is_the_world,
+        the_named_metadata_keys,
         a_negative_page_limit_is_refused,
         a_negative_page_offset_is_refused,
     }
@@ -104,6 +107,8 @@ const _: fn(JobFilter) = |filter| {
         waiting_on: _,            // case `waiting_on`
         metadata_contains: _,     // case `metadata_contains`
         metadata_has: _,          // case `metadata_has`
+        unawaited_gate_runs: _,   // case `unawaited_gate_runs`
+        answering_item: _,        // case `answering_item`
         company_outcome: _,       // case `company_outcome`
         scope: _,                 // case `scope`
         partition: _,             // case `partition`
@@ -768,6 +773,419 @@ async fn metadata_has<R: JobsRepository>(repo: &R, adapter: &str) {
         ..Default::default()
     };
     narrows(repo, adapter, filter, &["finding", "finding-null"]).await;
+}
+
+/// The gate-runs a row by itself shows no lane awaits are left out, and
+/// nothing else is (backlog aad6c5db). The rule is stated in Rust
+/// (`yard::unawaited_on_its_row`) and in SQL, so each row below names its
+/// answer and both adapters are held to it; most rows are the odd
+/// metadata on which the two languages could part.
+///
+/// The second half is the reason the filter may exist: over the same
+/// rows, the yard's two whole rules keep the same runs, in the same
+/// order, from the narrowed read as from the whole one.
+async fn unawaited_gate_runs<R: JobsRepository>(repo: &R, adapter: &str) {
+    use JobStatus::{Cancelled, Closed, Draft, Open};
+    use boss_jobs::{stranded::is_train_gate, yard};
+    use serde_json::{Value, json};
+
+    // `spent` landed; `odd ` is a settled name a car carries trimmed;
+    // `moved` was re-railed off and no car carries it; `live` is a car's
+    // that has not settled; `7` is text a number must not match.
+    let claimed = ["spent", "odd", "live", "7"].into_iter().collect();
+    let settled = ["spent", "odd ", "moved", "7"].into_iter().collect();
+    let spent = yard::spent_branches(&claimed, &settled);
+    assert_eq!(spent, ["7", "odd ", "spent"]);
+
+    // A run with a submission: `row` is its own metadata, `source` what
+    // it was accepted with. Neither door here writes the first-write
+    // binding, so no source is readable; the bound runs are held to the
+    // whole rules beside them in `yard.rs`. Neither adapter reads it.
+    let resident = |row: Value, source: Value| {
+        let mut metadata = row;
+        metadata["gate_submission"] = json!({"contract_version": 1, "source": source});
+        metadata
+    };
+    let b = |branch: &str| json!({"branch": branch});
+    let train = json!({"branch": "t", "train_gate": true});
+    // (title, status, metadata, whether the read answers with it)
+    let rows: Vec<(&str, JobStatus, Value, bool)> = vec![
+        ("landed", Closed, b("spent"), false),
+        ("landed, spaced name", Closed, b("odd "), false),
+        ("spaced differently", Closed, b(" spent"), true),
+        ("case differs", Closed, b("Spent"), true),
+        ("unclaimed", Closed, b("moved"), true),
+        ("car open", Closed, b("live"), true),
+        ("no car", Closed, b("nobody"), true),
+        ("landed, still runs", Open, b("spent"), true),
+        ("landed, draft", Draft, b("spent"), true),
+        ("landed, cancelled", Cancelled, b("spent"), true),
+        ("train", Closed, train.clone(), false),
+        ("train, still runs", Open, train.clone(), false),
+        (
+            "train word is text",
+            Closed,
+            json!({"train_gate": "true"}),
+            true,
+        ),
+        (
+            "train word is a number",
+            Closed,
+            json!({"train_gate": 1}),
+            true,
+        ),
+        (
+            "train word is false",
+            Closed,
+            json!({"train_gate": false}),
+            true,
+        ),
+        (
+            "train word is null",
+            Closed,
+            json!({"train_gate": null}),
+            true,
+        ),
+        (
+            "train word is a list",
+            Closed,
+            json!({"train_gate": [true]}),
+            true,
+        ),
+        (
+            "train word nested",
+            Closed,
+            json!({"a": {"train_gate": true}}),
+            true,
+        ),
+        (
+            "landed, train word null",
+            Closed,
+            json!({"branch": "spent", "train_gate": null}),
+            false,
+        ),
+        ("no branch", Closed, json!({}), true),
+        ("branch is null", Closed, json!({"branch": null}), true),
+        ("branch is empty", Closed, b(""), true),
+        ("branch is a number", Closed, json!({"branch": 7}), true),
+        (
+            "branch is a list",
+            Closed,
+            json!({"branch": ["spent"]}),
+            true,
+        ),
+        (
+            "branch is an object",
+            Closed,
+            json!({"branch": {"spent": 1}}),
+            true,
+        ),
+        (
+            "resident, landed",
+            Closed,
+            resident(b("spent"), b("spent")),
+            false,
+        ),
+        (
+            "resident, still runs",
+            Open,
+            resident(b("spent"), b("spent")),
+            true,
+        ),
+        (
+            "resident, unclaimed",
+            Closed,
+            resident(b("moved"), b("moved")),
+            true,
+        ),
+        // The whole rules judge these.
+        (
+            "resident train",
+            Closed,
+            resident(train.clone(), train),
+            true,
+        ),
+        (
+            "resident, moved name",
+            Closed,
+            resident(b("spent"), b("nobody")),
+            true,
+        ),
+        (
+            "resident, source name spaced",
+            Closed,
+            resident(b("spent"), b("spent ")),
+            true,
+        ),
+        (
+            "resident, no source name",
+            Closed,
+            resident(b("spent"), json!({})),
+            true,
+        ),
+        (
+            "resident, source is text",
+            Closed,
+            resident(b("spent"), json!("branch")),
+            true,
+        ),
+        (
+            "resident, no row name",
+            Closed,
+            resident(json!({}), b("spent")),
+            true,
+        ),
+        (
+            "resident, both null",
+            Closed,
+            resident(json!({"branch": null}), json!({"branch": null})),
+            true,
+        ),
+        (
+            "submission is null",
+            Closed,
+            json!({"branch": "spent", "train_gate": true, "gate_submission": null}),
+            true,
+        ),
+        (
+            "submission is text",
+            Closed,
+            json!({"branch": "spent", "train_gate": true, "gate_submission": "spent"}),
+            true,
+        ),
+        (
+            "submission is a list",
+            Closed,
+            json!({"branch": "spent", "gate_submission": [{"source": {"branch": "spent"}}]}),
+            true,
+        ),
+        ("metadata is null", Closed, Value::Null, true),
+        (
+            "metadata is a list",
+            Closed,
+            json!(["branch", "spent", "train_gate"]),
+            true,
+        ),
+        ("metadata is text", Closed, json!("gate_submission"), true),
+        ("metadata is a number", Closed, json!(1), true),
+    ];
+    for (i, (title, status, metadata, _)) in rows.iter().enumerate() {
+        let job = with(title, |j| {
+            j.kind = "gate-run".into();
+            j.status = *status;
+            j.metadata = metadata.clone();
+        });
+        repo.create_job_at(&job, instant(i as i64), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{adapter}: seed {title}: {e}"));
+    }
+
+    let whole = JobFilter {
+        kind: Some("gate-run".into()),
+        ..Default::default()
+    };
+    let list = async |spent: Option<Vec<String>>| {
+        let filter = JobFilter {
+            unawaited_gate_runs: spent,
+            ..whole.clone()
+        };
+        let (jobs, total) = repo.list_jobs(&filter, 100, 0).await.expect("list");
+        assert_eq!(total, jobs.len() as i64, "{adapter}: the total is the set");
+        jobs
+    };
+    // Newest first, so the seed's order reversed.
+    let narrowed = list(Some(spent.clone())).await;
+    let got: Vec<&str> = narrowed.iter().map(|j| j.title.as_str()).collect();
+    let want: Vec<&str> = rows.iter().rev().filter(|r| r.3).map(|r| r.0).collect();
+    assert_eq!(got, want, "{adapter}");
+
+    // The total is the set's on every page, one that holds it all, one
+    // that ends it, one that stops short of it and one past its end: with
+    // this filter Postgres counts only where the page cannot say.
+    let set = want.len();
+    for limit in [0, 1, 7, set, set + 1] {
+        for offset in [0, 1, set - 7, set - 1, set, set + 5] {
+            let filter = JobFilter {
+                unawaited_gate_runs: Some(spent.clone()),
+                ..whole.clone()
+            };
+            let (page, total) = repo
+                .list_jobs(&filter, limit as i64, offset as i64)
+                .await
+                .expect("page");
+            let page: Vec<&str> = page.iter().map(|j| j.title.as_str()).collect();
+            let at = format!("{adapter}: {limit} from {offset}");
+            let rows: Vec<&str> = want.iter().skip(offset).take(limit).copied().collect();
+            assert_eq!((page, total), (rows, set as i64), "{at}");
+        }
+    }
+
+    let every = list(None).await;
+    assert_eq!(every.len(), rows.len(), "{adapter}: None is no filter");
+    let kept = |jobs: &[Job]| -> Vec<String> {
+        jobs.iter()
+            .filter(|j| !is_train_gate(&j.metadata))
+            .filter(|j| !yard::awaits_nothing(j, &claimed, &settled))
+            .map(|j| j.title.clone())
+            .collect()
+    };
+    assert_eq!(
+        kept(&narrowed),
+        kept(&every),
+        "{adapter}: the yard keeps the same runs"
+    );
+    assert!(
+        kept(&every).len() < narrowed.len(),
+        "case error: no row is left for the whole rules to judge"
+    );
+
+    // No branch is spent: the train gates still go, and only they do.
+    let no_cars = list(Some(vec![])).await;
+    assert_eq!(no_cars.len(), rows.len() - 2, "{adapter}: {no_cars:?}");
+}
+
+/// `list_jobs_keeping`: the whole read's rows, order and total, each row
+/// the same but for its metadata, which holds the named keys it carries
+/// and nothing else. The filter still reads the keys that are left out.
+async fn the_named_metadata_keys<R: JobsRepository>(repo: &R, adapter: &str) {
+    use serde_json::{Value, json};
+    let keys = ["branch", "origins", "o'dd \"key\""];
+    let rows = [
+        (
+            "the kept and the left out",
+            json!({"branch": "b", "receipt": "long", "origins": [{"branch": "a", "n": 1.5}]}),
+            json!({"branch": "b", "origins": [{"branch": "a", "n": 1.5}]}),
+        ),
+        (
+            "a null is a value",
+            json!({"branch": null, "receipt": 1}),
+            json!({"branch": null}),
+        ),
+        (
+            "an odd name",
+            json!({"o'dd \"key\"": {"branch": true}, "receipt": 1}),
+            json!({"o'dd \"key\"": {"branch": true}}),
+        ),
+        (
+            "only another level names it",
+            json!({"receipt": {"branch": "b"}, "Branch": "b"}),
+            json!({}),
+        ),
+        ("nothing", json!({}), json!({})),
+        ("metadata is null", Value::Null, json!({})),
+        ("metadata is a list", json!(["branch"]), json!({})),
+        ("metadata is text", json!("branch"), json!({})),
+    ];
+    for (i, (title, metadata, _)) in rows.iter().enumerate() {
+        let job = with(title, |j| {
+            j.metadata = metadata.clone();
+            j.tags = vec!["kept".into()];
+            j.owner_id = format!("emp-{i}");
+        });
+        repo.create_job_at(&job, instant(i as i64), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{adapter}: seed {title}: {e}"));
+    }
+    let same = |jobs: &[Job]| serde_json::to_value(jobs).expect("jobs serialize");
+    let receipts = JobFilter {
+        metadata_has: Some("receipt".into()),
+        ..Default::default()
+    };
+    let none = JobFilter {
+        scope: JobScope::None,
+        ..Default::default()
+    };
+    for (filter, matched) in [(JobFilter::default(), 8), (receipts, 4), (none, 0)] {
+        for (limit, offset) in [(100, 0), (3, 0), (3, 2), (3, 7), (0, 0)] {
+            let at = format!("{adapter}: {filter:?} {limit} {offset}");
+            let (whole, total) = repo.list_jobs(&filter, limit, offset).await.expect("list");
+            assert_eq!(total, matched, "{at}");
+            let mut want = whole.clone();
+            for job in &mut want {
+                let row = rows.iter().find(|r| r.0 == job.title).expect("a seed row");
+                assert_eq!(job.metadata, row.1, "{at}: the plain list keeps it whole");
+                job.metadata = row.2.clone();
+            }
+            let read = async |keys: Option<&[&str]>| {
+                repo.list_jobs_keeping(&filter, keys, limit, offset)
+                    .await
+                    .unwrap_or_else(|e| panic!("{at}: {e}"))
+            };
+            let (kept, kept_total) = read(Some(&keys)).await;
+            assert_eq!(same(&kept), same(&want), "{at}");
+            assert_eq!(kept_total, total, "{at}");
+            let (every, _) = read(None).await;
+            assert_eq!(same(&every), same(&whole), "{at}: None keeps every key");
+            let (bare, _) = read(Some(&[])).await;
+            assert_eq!(bare.len(), whole.len(), "{at}: no key named, no row lost");
+            assert!(bare.iter().all(|j| j.metadata == json!({})), "{at}");
+        }
+    }
+}
+
+async fn answering_item<R: JobsRepository>(repo: &R, adapter: &str) {
+    let item = JobId::new();
+    let other = JobId::new();
+    let case = |title, kind: &str, metadata| {
+        with(title, |job| {
+            job.kind = kind.into();
+            job.metadata = metadata;
+        })
+    };
+    let cases = [
+        case(
+            "primary",
+            "ship-a-change",
+            serde_json::json!({"backlog_item": item}),
+        ),
+        case(
+            "also",
+            "ship-a-change",
+            serde_json::json!({"also_answers": [other, item]}),
+        ),
+        case(
+            "other",
+            "ship-a-change",
+            serde_json::json!({"also_answers": [other]}),
+        ),
+        case(
+            "wrong-kind",
+            "backlog-item",
+            serde_json::json!({"backlog_item": item}),
+        ),
+        case(
+            "partial",
+            "ship-a-change",
+            serde_json::json!({"partial_item": item}),
+        ),
+        case(
+            "scalar",
+            "ship-a-change",
+            serde_json::json!({"also_answers": item}),
+        ),
+    ];
+    for job in &cases {
+        repo.create_job(job).await.expect("seed answering-car case");
+    }
+    let filter = JobFilter {
+        answering_item: Some(item),
+        ..Default::default()
+    };
+    let (rows, total) = repo.list_jobs(&filter, 1, 0).await.expect("first page");
+    assert_eq!(
+        total, 2,
+        "{adapter}: count includes exactly the answering cars"
+    );
+    assert_eq!(rows.len(), 1, "{adapter}: page limit still applies");
+    let (next, total) = repo.list_jobs(&filter, 1, 1).await.expect("second page");
+    assert_eq!(total, 2, "{adapter}: count is independent of paging");
+    let mut titles: Vec<_> = rows
+        .iter()
+        .chain(&next)
+        .map(|job| job.title.as_str())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["also", "primary"], "{adapter}: exact answer links");
 }
 
 async fn review_car<R: JobsRepository>(repo: &R, adapter: &str) {

@@ -174,20 +174,69 @@
 # root. A claim by Codex or Claude A standing OUTSIDE Engineering would be
 # refused: every run claims at build today (agent-run.toml `at`), and item
 # 38775675, which changes that, must settle it first. Nothing else changed.
+#
+# Version 14 (backlog 4d416279 slice (b2), design ac03ddee; bumped from
+# the LIVE newest, v13, read 2026-12-25): `admits_with`, Engineering's own
+# admission protocol, make-a-change. Nothing hands a packet to this station
+# yet, so nothing is admitted by it. Nothing else changed.
+#
+# Version 15 (backlog c5bb354b; bumped from the LIVE newest, v14):
+# host:w-4 10 -> 11.5. The gates take 9 of it for w-4's second bay
+# (gates.toml version 16), and the builders' float there falls from 5 to
+# 2.5, ONE worker claim: with two gates the box's 30.5Gi holds one
+# worker's 5Gi and not two. Engineering's workers are then five, four on
+# w-1 and one on w-4. Nothing else changed.
+#
+# Version 16 (backlog dbc1c114): Claude A and Codex draw their own accounts
+# from the root, as Claude B already does. Reserving the whole account here
+# prevents its capacity from being lowered independently through the pool
+# registry. The account rows still set the limits and name each claimant.
+#
+# Why w-1 holds four builder places, measured (backlog 3469d336; this row's
+# data is unchanged, so no version). 96 readings of w-1 in the 24 h to
+# 2026-12-30 22:15Z, one about every 15 minutes, 306 points on 100 workers:
+#   - a worker used 1.74 vCPU on average, 4.04 at p95 (its limit is 4), and
+#     1.5Gi of memory at the median, 8.6 at p95. Builds: 1.81 and 4.04 vCPU,
+#     1.5 and 8.8Gi. Reviews (15 points only): 0.92 and 2.96, 0.8 and 7.3Gi.
+#   - 849 pre-flights in the two weeks before averaged 3.04 vCPU, and 686
+#     workers 2.40 over their whole life. So the request stays 2.5 vCPU and
+#     5Gi: what a build takes over its life, with nothing to spare.
+#   - THE LIMIT IS CPU. By request, 31.23 of 31.95 are taken (version 9),
+#     which leaves 0.72 for a fifth worker's 2.5. By use, with four workers
+#     the node ran at 24.3 vCPU at the median, 30.9 at p95 and 32.9 at most,
+#     because a gate uses more than it asks for: 5.73 on average against
+#     4.25. A smaller request lets a fifth in, and may slow all of them.
+#   - Memory is asked for and little used: 34.5 of 62.2Gi at p95 with four.
+# All points are instants, not peaks, and none has five workers.
+#
+# THE TRIAL OF FIVE (backlog 9dda3cad; David, 2026-12-30: "Yes"; this row's
+# data is unchanged, so no version). For one day a worker asks 2 vCPU and
+# 4Gi, not 2.5 and 5Gi, so this row's float of 10 on w-1 is five claims, and
+# five ask what four asked: 10 vCPU and 20Gi. w-4's float of 2.5 is still
+# one, with half a vCPU idle for the day. The trial starts when agent-run's row bills 2. It goes back to four
+# if the median or p90 gate run on w-1 is more than 10 percent slower, or a
+# worker or gate dies for want of CPU or memory:
+#   1. at once, and by an agent: fewer builds start, on every host, with
+#      `boss station publish gates --feed-limit 6 --over <live version>`;
+#   2. David signs agent-run's version 18 again (vcpu 2.5): four places;
+#   3. then a car puts the request back in infra/dev/dev-build.py.
+# David decides from the day's readings whether five stays, and this
+# comment then says what they were.
 # ---------------------------------------------------------------------------
 
 [[station]]
 name = "engineering"
-version = 13
+version = 16
 status = "active"
 title = "Engineering — makes the change"
 kind = "group"
+admits_with = "make-a-change"
 discipline = ["priority", "age"]
 id = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5"
 parent = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 mode = "standing"
 placement = { x = 120, y = 120, w = 600, h = 420 }
-allocation = { "host:w-1" = 23, "host:w-2" = 3, "host:w-4" = 10, "robots:opus" = 0, "robots:sol" = 0, "account:openai:codex" = 8, "account:anthropic:claude-a" = 6 }
+allocation = { "host:w-1" = 23, "host:w-2" = 3, "host:w-4" = "11.5", "robots:opus" = 0, "robots:sol" = 0, "account:openai:codex" = 0, "account:anthropic:claude-a" = 0 }
 borrow_limit = { "host:w-1" = 0, "host:w-2" = 0, "host:w-4" = 0 }
 line = "engineering"
 

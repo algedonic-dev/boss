@@ -274,6 +274,30 @@ describe('sign-off v2', () => {
     expect(buttonNamed(c, 'Approve')?.disabled).toBe(false);
   });
 
+  test('a required comment is requested before the passkey', async () => {
+    const { mount, calls } = loadBundle(() => ({}));
+    for (const required of [true, false]) {
+      const step = publishStep();
+      step.fields = [{ name: 'comment', field_type: 'string', required }];
+      const c = new FakeNode();
+      mount(c, { step, jobId: 'job-1', onUpdate() {} });
+      expect(buttonNamed(c, 'Approve')?.disabled).toBe(required);
+      expect(buttonNamed(c, 'Reject')?.disabled).toBe(required);
+      expect(allText(c).includes('Fill the required field first: comment')).toBe(required);
+      if (!required) continue;
+      const box = byClass(c, 'step-signoff-comment')[0]!;
+      box.value = '   ';
+      box.fire('input');
+      expect(buttonNamed(c, 'Approve')?.disabled).toBe(true);
+      box.value = 'The node was seen offline.';
+      box.fire('input');
+      expect(buttonNamed(c, 'Approve')?.disabled).toBe(false);
+      buttonNamed(c, 'Approve')!.fire('click');
+      await settled();
+      expect(calls[0]!.body).toMatchObject({ comment: 'The node was seen offline.' });
+    }
+  });
+
   test('a pre-filled required field arrives ready to approve', () => {
     const { mount } = loadBundle(() => undefined);
     const step = publishStep();

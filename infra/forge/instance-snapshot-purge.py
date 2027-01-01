@@ -313,6 +313,13 @@ class NativeResponseTooLarge(ValueError):
     """A retained byte-capped response cannot be treated as a complete page."""
 
 
+# Calls one operation may spend. Two inventories (57 calls each when measured
+# live) and a full ten-minute wait on three replicas (61 rounds of 7) are 541;
+# the rest is room for the inventories to grow. The time and byte bounds beside
+# it are unchanged.
+NATIVE_CALLS = 1024
+
+
 class Native:
     def __init__(self, argv, work, seconds=840):
         self.argv, self.work, self.index, self.total, self.end = argv, work, 0, 0, time.monotonic() + seconds
@@ -322,7 +329,7 @@ class Native:
         # `seconds` lifts only this call's time bound, inside the operation's
         # own deadline; the filesystem trim's one action is the caller that
         # needs it (fstrim answers when it is done, backlog b1520f80).
-        require(self.index < 512 and self.total < 8 * 1024 * 1024 and time.monotonic() < self.end, 'operation read/time/byte bound reached')
+        require(self.index < NATIVE_CALLS and self.total < 8 * 1024 * 1024 and time.monotonic() < self.end, 'operation read/time/byte bound reached')
         self.index += 1
         path = self.work / ('native-' + str(self.index) + '.json')
         record = {'sequence': self.index, 'begin_monotonic': time.monotonic(),

@@ -66,6 +66,7 @@ fn checkout(text: &str) -> tempfile::TempDir {
     let file = root.path().join(RUNNERS_FILE);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, text).unwrap();
+    boss_testing::git::land_on_main(root.path());
     root
 }
 
@@ -73,7 +74,7 @@ fn checkout(text: &str) -> tempfile::TempDir {
 /// file (review 650f860c F2). The row's own `switch` is what that file says.
 fn runner(row: &RunnerRow) -> Runner {
     let root = checkout(&line(row));
-    Runner::from_checkout(root.path(), &row.pool).unwrap()
+    Runner::from_checkout_of(root.path(), root.path(), &row.pool).unwrap()
 }
 
 fn feed() -> FeedReading {
@@ -224,6 +225,12 @@ impl Launch for Launcher {
             None => Ok(self.running.contains(&attempt)),
         }
     }
+    fn holds_starts(&mut self) -> Result<bool, String> {
+        match &self.unread {
+            Some(why) => Err(why.clone()),
+            None => Ok(!self.started.is_empty()),
+        }
+    }
 }
 
 /// The receipt door: unread until a test hands it the station's answer,
@@ -307,7 +314,7 @@ fn unclaimed(request: Uuid, agent: &str, at: DateTime<Utc>) -> [SelectionReceipt
 #[track_caller]
 fn assert_unsettled(tick: Tick, attempt: u64, request: Uuid, age: TimeDelta) {
     assert!(
-        matches!(&tick, Tick::Unsettled { attempt: actual_attempt, request: actual_request, age: actual_age, reason }
+        matches!(&tick, Tick::Unsettled { attempt: actual_attempt, request: actual_request, age: actual_age, reason, .. }
         if (*actual_attempt, *actual_request, *actual_age) == (attempt, request, age) && !reason.is_empty()),
         "{tick:?}"
     );
@@ -376,7 +383,7 @@ fn only_the_runner_files_switch_column_makes_a_runner() {
     let off = row(Cli::Codex, Switch::Off);
     let root = checkout(&line(&off));
     assert_eq!(
-        Runner::from_checkout(root.path(), &off.pool).err(),
+        Runner::from_checkout_of(root.path(), root.path(), &off.pool).err(),
         Some(NotOn::SwitchedOff {
             pool: off.pool.clone()
         })
@@ -384,26 +391,159 @@ fn only_the_runner_files_switch_column_makes_a_runner() {
 
     let on = row(Cli::Codex, Switch::On);
     let root = checkout(&line(&on));
-    let made = Runner::from_checkout(root.path(), &on.pool).unwrap();
+    let made = Runner::from_checkout_of(root.path(), root.path(), &on.pool).unwrap();
     assert_eq!(made.row(), &on);
 
     // Another pool's row, a file that does not parse, no file at all.
     assert_eq!(
-        Runner::from_checkout(root.path(), "fixture-pool-z").err(),
+        Runner::from_checkout_of(root.path(), root.path(), "fixture-pool-z").err(),
         Some(NotOn::NoRow {
             pool: "fixture-pool-z".into()
         })
     );
     let bad = checkout("fixture-pool-a a@x agent-a codex /home/a maybe\n");
     assert_eq!(
-        Runner::from_checkout(bad.path(), "fixture-pool-a").err(),
+        Runner::from_checkout_of(bad.path(), bad.path(), "fixture-pool-a").err(),
         Some(NotOn::Rows(RowError::Switch { line: 1 }))
     );
     let empty = tempfile::tempdir().unwrap();
     assert!(matches!(
-        Runner::from_checkout(empty.path(), "fixture-pool-a"),
+        Runner::from_checkout_of(empty.path(), empty.path(), "fixture-pool-a"),
         Err(NotOn::Unread { .. })
     ));
+}
+
+/// Review c284f71d A2: the switch is what landed. An edit in the checkout
+/// turns a runner off, and never on.
+#[test]
+fn an_edit_that_has_not_landed_switches_a_row_off_and_never_on() {
+    let on = row(Cli::Codex, Switch::On);
+    let off = row(Cli::Codex, Switch::Off);
+    let edit = |root: &tempfile::TempDir, text: &str| {
+        std::fs::write(root.path().join(RUNNERS_FILE), text).unwrap();
+    };
+    let pool = || on.pool.clone();
+
+    let root = checkout(&line(&off));
+    edit(&root, &line(&on));
+    let made = || Runner::from_checkout_of(root.path(), root.path(), &on.pool);
+    assert_eq!(made().err(), Some(NotOn::NotLanded { pool: pool() }));
+    // Landed is what the forge's main holds; here the root is its own.
+    boss_testing::git::land_on_main(root.path());
+    assert_eq!(made().unwrap().row(), &on);
+    edit(&root, &line(&off));
+    assert_eq!(made().err(), Some(NotOn::SwitchedOff { pool: pool() }));
+
+    // Switched on in both, but another login home here.
+    let mut moved = on.clone();
+    moved.home = "/another/home".into();
+    edit(&root, &line(&moved));
+    assert_eq!(made().err(), Some(NotOn::NotLanded { pool: pool() }));
+
+    // A pool main does not name, and a main that cannot be read.
+    let root = checkout("");
+    edit(&root, &line(&on));
+    assert_eq!(
+        Runner::from_checkout_of(root.path(), root.path(), &on.pool).err(),
+        Some(NotOn::NotLanded { pool: pool() })
+    );
+    let bare = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(bare.path().join(RUNNERS_FILE).parent().unwrap()).unwrap();
+    edit(&bare, &line(&on));
+    let Err(NotOn::Unread { error }) = Runner::from_checkout_of(bare.path(), bare.path(), &on.pool)
+    else {
+        panic!("a forge with no main made a runner");
+    };
+    assert!(error.contains("the forge's main"), "{error}");
+}
+
+/// Review 4788418d F1: main is what the forge answers now. Neither a
+/// checkout that last fetched before the row was switched off, nor one
+/// whose own refs were moved, makes a runner; a new `on` is fetched.
+#[test]
+fn a_checkouts_own_copy_of_main_never_switches_a_row_on() {
+    let on = row(Cli::Codex, Switch::On);
+    let off = row(Cli::Codex, Switch::Off);
+    let edit = |root: &tempfile::TempDir, text: &str| {
+        std::fs::write(root.path().join(RUNNERS_FILE), text).unwrap();
+    };
+    let forge = checkout(&line(&on));
+    let here = checkout(&line(&on));
+    let made = || Runner::from_checkout_of(here.path(), forge.path(), &on.pool);
+    let not_landed = || {
+        Some(NotOn::NotLanded {
+            pool: on.pool.clone(),
+        })
+    };
+    assert_eq!(made().unwrap().row(), &on);
+
+    edit(&forge, &line(&off));
+    boss_testing::git::land_on_main(forge.path());
+    assert_eq!(made().err(), not_landed(), "a stale origin/main");
+    boss_testing::git::land_on_main(here.path());
+    assert_eq!(made().err(), not_landed(), "a main moved here");
+
+    edit(&forge, &line(&on));
+    boss_testing::git::land_on_main(forge.path());
+    assert_eq!(made().unwrap().row(), &on);
+
+    // A forge that does not answer switches nothing on, and an edit here
+    // still switches off without it.
+    std::fs::remove_dir_all(forge.path().join(".git")).unwrap();
+    assert!(matches!(made().err(), Some(NotOn::Unread { .. })));
+    edit(&here, &line(&off));
+    assert!(matches!(made().err(), Some(NotOn::SwitchedOff { .. })));
+}
+
+/// Review b21febf3 F1: git serves an object it holds by the name it is
+/// filed under, so a checkout can answer for main's true commit with bytes
+/// of its own. Those bytes make no runner.
+#[test]
+fn a_checkout_that_forges_mains_file_never_switches_a_row_on() {
+    let on = row(Cli::Codex, Switch::On);
+    let off = row(Cli::Codex, Switch::Off);
+    let git = |root: &std::path::Path, args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(root).args(args);
+        let out = boss_testing::git::git_config_isolated(&mut command)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let name = format!("HEAD:{RUNNERS_FILE}");
+    let forge = checkout(&line(&on));
+    let held_on = git(forge.path(), &["rev-parse", &name]);
+    std::fs::write(forge.path().join(RUNNERS_FILE), line(&off)).unwrap();
+    boss_testing::git::land_on_main(forge.path());
+    let held_off = git(forge.path(), &["rev-parse", &name]);
+
+    let parent = tempfile::tempdir().unwrap();
+    let here = parent.path().join("here");
+    let from = forge.path().to_str().unwrap();
+    git(
+        parent.path(),
+        &["clone", "-q", "--no-hardlinks", from, "here"],
+    );
+    let object = |id: &str| here.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    std::fs::remove_file(object(&held_off)).unwrap();
+    std::fs::copy(object(&held_on), object(&held_off)).unwrap();
+    std::fs::write(here.join(RUNNERS_FILE), line(&on)).unwrap();
+    // The checkout names main's own commit, and shows the row as `on`.
+    let commit = |root| git(root, &["rev-parse", "HEAD"]);
+    assert_eq!(commit(&here), commit(forge.path()));
+    assert_eq!(
+        git(&here, &["cat-file", "blob", &name]),
+        line(&on).trim(),
+        "the fixture forges nothing"
+    );
+
+    assert_eq!(
+        Runner::from_checkout_of(&here, forge.path(), &on.pool).err(),
+        Some(NotOn::NotLanded {
+            pool: on.pool.clone()
+        })
+    );
 }
 
 /// Review 650f860c F3: a robot's environment is an allowlist. Of the
@@ -1738,6 +1878,121 @@ impl Launch for Host {
     fn seen_running(&mut self, attempt: u64) -> Result<bool, String> {
         self.launcher.seen_running(attempt)
     }
+    fn holds_starts(&mut self) -> Result<bool, String> {
+        self.launcher.holds_starts()
+    }
+}
+
+/// Review 6f4c8d3b N3: a journal begun again beside a ledger that already
+/// holds starts would hand out their attempt numbers a second time.
+#[test]
+fn a_lost_journal_starts_nothing_beside_a_ledger_that_holds_starts() {
+    for ended in [false, true] {
+        let row = row(Cli::Codex, Switch::On);
+        let mut runner = runner(&row);
+        let mut seen = Seen::free(&row, 0, 6);
+        let mut store = Store::default();
+        let mut door = Door::default();
+        let mut host = Host::new(&row);
+        let Tick::Started { attempt, request } =
+            runner.tick(&mut seen, &mut store, &mut door, &mut host)
+        else {
+            panic!("a pool with no journal and no start pulls");
+        };
+        if ended {
+            host.finish_pull(attempt, request);
+        }
+        store.saved = None;
+        assert_eq!(
+            runner.tick(&mut seen, &mut store, &mut door, &mut host),
+            Tick::JournalLost
+        );
+        assert_eq!(store.saved, None, "no journal is begun");
+    }
+}
+
+#[test]
+fn a_lost_journal_beside_a_ledger_that_does_not_read_starts_nothing() {
+    let row = row(Cli::Codex, Switch::On);
+    let mut store = Store::default();
+    let mut launcher = Launcher {
+        unread: Some("fixture ledger unread".into()),
+        ..Launcher::default()
+    };
+    assert_eq!(
+        runner(&row).tick(
+            &mut Seen::free(&row, 0, 6),
+            &mut store,
+            &mut Door::default(),
+            &mut launcher,
+        ),
+        Tick::RobotsUnread("fixture ledger unread".into())
+    );
+    assert_eq!(store.saved, None);
+    assert!(launcher.started.is_empty());
+}
+
+/// Review 2db7555c F1: an empty record says "no start" only of this
+/// pool's own ledger. Anything else would commit a reservation for a robot
+/// the launcher then refuses.
+#[test]
+fn an_empty_ledger_that_is_not_this_pools_reserves_nothing() {
+    let row = row(Cli::Codex, Switch::On);
+    let another = r#"{"account":"another","agent":"another","pool":"another"}"#;
+    for owner in [Some("not a record"), Some(another), None] {
+        let mut host = Host::new(&row);
+        let ledger = host.root.path().join("ledger");
+        let record = ledger.join("ledger.json");
+        match owner {
+            Some(owner) => std::fs::write(&record, owner).unwrap(),
+            None => std::fs::remove_file(&record).unwrap(),
+        }
+        let mut store = Store::default();
+        let tick = runner(&row).tick(
+            &mut Seen::free(&row, 0, 6),
+            &mut store,
+            &mut Door::default(),
+            &mut host,
+        );
+        assert!(matches!(tick, Tick::RobotsUnread(_)), "{owner:?}: {tick:?}");
+        assert_eq!(store.saved, None, "{owner:?}: nothing is reserved");
+        assert_eq!(
+            std::fs::read_dir(ledger.join("robots")).unwrap().count(),
+            0,
+            "{owner:?}: nothing starts"
+        );
+    }
+}
+
+/// Only a read that failed lengthens the runner's wait (item 5f7fd06c): a
+/// robot still at work is an answer.
+#[test]
+fn an_unsettled_pull_says_whether_a_read_failed() {
+    let row = row(Cli::Codex, Switch::On);
+    let mut runner = runner(&row);
+    let mut seen = Seen::free(&row, 0, 6);
+    let mut store = Store::default();
+    let mut door = Door::default();
+    let mut launcher = Launcher::default();
+    let mut tick = |seen: &mut Seen, door: &mut Door, launcher: &mut Launcher| {
+        runner.tick(seen, &mut store, door, launcher)
+    };
+    assert!(matches!(
+        tick(&mut seen, &mut door, &mut launcher),
+        Tick::Started { .. }
+    ));
+    let unread = tick(&mut seen, &mut door, &mut launcher);
+    assert!(unread.read_failed(), "{unread:?}");
+
+    door.none_selected = true;
+    let working = tick(&mut seen, &mut door, &mut launcher);
+    assert!(matches!(working, Tick::Unsettled { .. }), "{working:?}");
+    assert!(!working.read_failed(), "{working:?}");
+
+    launcher.running.clear();
+    seen.resend_interval = Err("fixture station unread".into());
+    let interval = tick(&mut seen, &mut door, &mut launcher);
+    assert!(interval.read_failed(), "{interval:?}");
 }
 
 #[test]

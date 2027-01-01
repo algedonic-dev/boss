@@ -88,6 +88,10 @@ pub const CRATE_PIN_TEST_PATTERN: &str = "CRATE_PIN_TEST_PATTERN";
 /// (backlog 136d6b5b).
 pub const CRATE_PIN_FILE_PATTERN: &str = "CRATE_PIN_FILE_PATTERN";
 
+/// The gate.sh variable holding the marker of a tree-wide pin that
+/// `--lint` runs as well (backlog 46e496d6).
+pub const PREFLIGHT_PIN_FILE_PATTERN: &str = "PREFLIGHT_PIN_FILE_PATTERN";
+
 /// A tree-wide pin marker's pattern — the ERE `infra/gate.sh` assigns as
 /// `<name>='<ERE>'` and runs the pins by (`tree_wide_pins`) — read out
 /// of the gate under [`repo_root`].

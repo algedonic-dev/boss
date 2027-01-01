@@ -24,17 +24,18 @@ at the create, the job PUT and the priority door, stored, and served as
 itself with `priority_band` beside it. The TEXT `jobs.priority` column
 stays only because it is NOT NULL behind a CHECK of the four old words:
 it holds the old word at or below the number
-(`boss_jobs::priority::stored_word`), which only `boss-views` still reads
-(a saved view shows and filters on that word; review 6108c1ac A2), until
-the car that drops it. `boss job priority` takes a number 0..=1000, a
-band's name (which sets its `default`: `high` sets 500) or, until the car
-that refuses them (D4), an old word; it and the bundle parent raise send
-the priority as the wire serialises it, the number
-(note_raise_parent_wire). As of 2026-12-17 the wire itself reads the same
-three — so the create, the job PUT and the priority door take `critical`
-or `high` from a string writer, as the band's default — and refuses any
-other text naming the bands; a value read from a name is stored and
-recorded as its number, so no event spells a band.
+(`boss_jobs::priority::stored_word`), which nothing reads, until the car
+that drops it. A saved view shows the number and filters on it; a band's
+name or an old word in its filter is read as the numbers it names
+(`boss_core::priority::numbers_named`). `boss job priority` takes a number 0..=1000 or a
+band's name (which sets its `default`: `high` sets 500); it and the
+bundle parent raise send the priority as the wire serialises it, the
+number (note_raise_parent_wire). The create, the job PUT and the priority
+door take the same two from any caller. They refuse `emergency`, `urgent`
+and `scheduled` 422, naming the band and the number to send (D4,
+`boss_core::priority::refuse_old_word`), and any other text naming the
+bands. A value read from a name is stored and recorded as its number, so
+no event spells a band.
 
 What orders by the number: the station queue's discipline and the
 bundle raise (car b1a0a277), the CLI's drain order — NEEDS YOU, MY WORK,
@@ -133,16 +134,12 @@ as the Rust region does (backlog cff9ba35). What reads the directory:
 The rest of the plan (D7) is owed on backlog 9ca42fe5, as of
 2026-12-13:
 
-- the string writers that say `urgent` (handlers and scripts) move to
-  band names or numbers — the wire reads both as of 2026-12-17 — then
-  the doors refuse the old words (D4);
 - the variant-named consts are deleted, keeping the word each number was
   recorded under (`boss_core::priority::word`), which a bounded close's
   digest is reproduced with;
-- `boss-views` reads the TEXT `jobs.priority` column, so a view still
-  shows and filters on the old word; it moves to the number, and the TEXT
-  column and its trigger are dropped once every image a deploy can roll
-  back to writes `priority_number` itself;
+- the TEXT `jobs.priority` column and its trigger are dropped once every
+  image a deploy can roll back to reads and writes `priority_number`
+  alone (`boss-views`, its last reader, moved to the number);
 - car 3, the 2026-10-31 sweep's items move to High, each by the
   priority verb, and the per-handler band choice.
 
@@ -162,6 +159,8 @@ as D2 defines it.
 | `outranks_standard` | the band is listed on the top board and in `boss orient`'s outranks row — a board flag, not the drain order: High drains before Standard by its number with this flag false |
 | `triggers_escalation` | the escalation router fires for it |
 | `first_dispatch_guard` | the URGENT FIRST guard: a dispatch of work below this band is refused while the actor holds ready work in it |
+| `expires_after_hours` | optional: how long a priority in the band holds after it was last set or reaffirmed. Past it, an open backlog item with no car in flight lapses to the band below (`jobs.urgent_item_watch`, hourly), except an alarm a machine filed whose fault no machine has read ended. Left out, the band never lapses |
+| `max_open` | optional: how many open backlog items the band holds. A person or an agent filing or raising one more is refused, and the refusal lists the items that could be lowered to make room. An alarm a machine files is let in, and its record says by how much the band is over. Nothing is lowered to get back under. Left out, the band has no limit |
 | `[migrates_from]` | each word of the old closed enum this band absorbs, and the number it becomes |
 
 ## The rules a set of bands keeps
@@ -169,7 +168,8 @@ as D2 defines it.
 The bands must cover the range with no gap and no overlap: the lowest
 floor is 0, each default and each migrated number sits inside its own
 band, and every word of the old enum (emergency, urgent, standard,
-scheduled) migrates into exactly one band. **Adding a band is dropping
+scheduled) migrates into exactly one band. A window that could not work,
+of 0 hours or on the lowest band, is refused too, and so is a limit of 0. **Adding a band is dropping
 a file in**; the wide gaps between floors are there so a new band fits
 without renumbering a packet.
 

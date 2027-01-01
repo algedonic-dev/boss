@@ -338,8 +338,8 @@ fn a_mount_that_would_open_a_login_or_an_ssh_folder_is_seen_and_refused() {
     }
 }
 
-/// Launched with nothing chosen, the loop refuses rather than run the first
-/// row of seats.tsv under somebody else's binding.
+/// The unbound template refuses before a roster read, even when the
+/// published list is unavailable.
 #[test]
 fn the_template_starts_no_seat_until_a_launcher_names_one() {
     let seat = template();
@@ -357,10 +357,16 @@ fn the_template_starts_no_seat_until_a_launcher_names_one() {
     let script = program
         .strip_prefix("/work/boss/")
         .expect("a script of the checkout");
-    let run = std::process::Command::new("bash")
+    let work = scratch_dir("factory-seat-pod");
+    boss_testing::write_exec(&work.join("boss"), "#!/bin/bash\nexit 1\n");
+    let path = format!("{}:/usr/bin:/bin", work.display());
+    let run = std::process::Command::new("timeout")
+        .args(["-k", "1", "10", "bash"])
         .arg(repo_root().join(script))
         .arg(seat_name)
-        .env("HOME", scratch_dir("factory-seat-pod"))
+        .env("PATH", path)
+        .env("HOME", work)
+        .env_remove("FACTORY_SEATS")
         .env("FACTORY_CLI", "/bin/false")
         .output()
         .expect("bash runs the loop");

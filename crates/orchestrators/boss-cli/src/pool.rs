@@ -245,7 +245,7 @@ pub(crate) async fn publish_on(
 // back from the packet and refuses any that do not hash to it.
 
 /// The protocol whose packet this files, and the step it adds for pools.
-const REQUEST_KIND: &str = "publish-a-protocol";
+pub(crate) const REQUEST_KIND: &str = "publish-a-protocol";
 const POOL_STEP: &str = "publish-pool";
 
 /// Refuse a name the publish-pool verb would refuse, judged by the
@@ -364,7 +364,7 @@ pub(crate) fn request_body(
     })
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
         .iter()
@@ -373,7 +373,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 /// The commit the file's checkout stands at, or why there is none.
-fn tree_sha_of(path: &std::path::Path) -> String {
+pub(crate) fn tree_sha_of(path: &std::path::Path) -> String {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -538,7 +538,9 @@ mod door_tests {
     }
 
     async fn seeded() -> (Arc<InMemoryPools>, crate::steps::Wire) {
-        let pools = Arc::new(InMemoryPools::default());
+        // The door judges a pool write against the stations: here, none.
+        let stations = boss_jobs::InMemoryStations::new();
+        let pools = Arc::new(InMemoryPools::default().with_stations(&stations));
         let spec: PoolSpec = serde_json::from_value(serde_json::json!({
             "name":"robots:door","version":1,"status":"active","unit":"slot","kind":"flow",
             "capacity":{"state":"configured","amount":"4"}

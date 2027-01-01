@@ -1,0 +1,23 @@
+{
+  "about": "READ-ONLY: renders what `publish-factory-seats` WOULD publish, and does nothing (infra/ops/publish-factory-seats.sh --plan <revision> <draft_sha256>; design 1bd241ef Q1, backlog 37e71bb1). It reads the saved draft from the jobs API (GET /api/factory-seats/drafts/<revision>/<draft_sha256>), checks that the document hashes to the digest the request names, and prints the default seat and every seat it holds: name, id, agent, CLI, pull, pause and interactive twin, so whoever signs reads the seats and not a digest. Then the one POST, and what the jobs API judges in the publishing transaction. A malformed request, or one run without OPS_REQUEST_ID, renders nothing (exit 78); a draft that cannot be read, or that hashes to something else, renders nothing (exit 1). It cannot say which revision is published now, because no door reads that: the publish door refuses a revision that is not the next one. No clock in the bytes; their sha256 is printed on stderr as `plan-sha256:`, and that hash is what David's passkey signs (design 17835005 q1). Timeout 60.",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/ops/publish-factory-seats.sh",
+    "--plan",
+    "{1}",
+    "{2}"
+  ],
+  "params": [
+    {
+      "name": "revision",
+      "pattern": "^[1-9][0-9]{0,14}$"
+    },
+    {
+      "name": "draft_sha256",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  ],
+  "timeout": 60
+}

@@ -36,6 +36,8 @@ pub trait CadenceRepository: Send + Sync {
 
     /// Whole original records in descending (fired_at, firing_id) order.
     /// Cursor is exclusive; unsupported adapters refuse rather than invent history.
+    /// A full page costs about a page. A page the rule cannot fill with rows
+    /// that carry `observation_key` costs its whole history.
     async fn firing_history(
         &self,
         _rule: &str,

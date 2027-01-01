@@ -127,7 +127,11 @@ pub const JOB_PUSHABLE: crate::pushdown::PushableColumns = &[
         "subject_id",
         crate::pushdown::ColumnType::Text,
     ),
-    ("priority", "priority", crate::pushdown::ColumnType::Text),
+    (
+        "priority",
+        "priority_number",
+        crate::pushdown::ColumnType::Number,
+    ),
     (
         "created_at",
         "created_at",
@@ -182,6 +186,7 @@ enum Decode {
     OptDate,
     OptTextArray,
     OptUuidArray,
+    Int2,
     Int4,
     Int8,
     OptJson,
@@ -213,7 +218,8 @@ const JOB_FIELDS: SourceFields = &[
     ("title", "title", Decode::OptText),
     ("owner_id", "owner_id", Decode::OptText),
     ("status", "status", Decode::Text),
-    ("priority", "priority", Decode::OptText),
+    // The number, not the word kept beside it (backlog 9ca42fe5).
+    ("priority", "priority_number", Decode::Int2),
     ("opened_on", "opened_on", Decode::OptDate),
     ("closed_on", "closed_on", Decode::OptDate),
     ("tags", "tags", Decode::OptTextArray),
@@ -244,7 +250,13 @@ const STEP_FIELDS: SourceFields = &[
 
 /// Reads the `event_facts` projection, not audit_log: `kind` and the
 /// subject columns are real columns there, so a filter naming them is
-/// an index scan instead of a capped sequential read.
+/// an index scan instead of a capped sequential read. The payload alone
+/// is the log's own, by the log row each fact names (design fc3b2692
+/// D2): the projection keeps no copy.
+const EVENTS: &str = "(SELECT f.audit_id, f.event_id, f.kind, f.source, f.occurred_at, \
+     f.subject_kind, f.subject_id, a.payload \
+     FROM event_facts f LEFT JOIN audit_log a ON a.id = f.audit_id) AS events";
+
 const EVENT_FIELDS: SourceFields = &[
     ("id", "audit_id", Decode::Int8),
     ("event_id", "event_id", Decode::Uuid),
@@ -260,6 +272,7 @@ const EVENT_FIELDS: SourceFields = &[
 
 /// Everything the resolver knows about one source, in one place.
 struct SourceShape {
+    /// What the row is read FROM: a table, or a named subquery.
     table: &'static str,
     fields: SourceFields,
     pushable: crate::pushdown::PushableColumns,
@@ -295,7 +308,7 @@ fn shape_of(source: ViewSource) -> SourceShape {
             newest_first: "created_at DESC",
         },
         ViewSource::Events => SourceShape {
-            table: "event_facts",
+            table: EVENTS,
             fields: EVENT_FIELDS,
             pushable: EVENT_PUSHABLE,
             owner_column: None,
@@ -366,6 +379,7 @@ fn decode(r: &PgRow, col: &str, how: Decode) -> Result<Value, ViewsError> {
                 .map_err(dec)?
                 .map(uuids)
         ),
+        Decode::Int2 => json!(r.try_get::<i16, _>(col).map_err(dec)?),
         Decode::Int4 => json!(r.try_get::<i32, _>(col).map_err(dec)?),
         Decode::Int8 => json!(r.try_get::<i64, _>(col).map_err(dec)?),
         Decode::OptJson => r.try_get::<Option<Value>, _>(col).map_err(dec)?.into(),
@@ -498,6 +512,7 @@ impl PgViewResolver {
                 crate::pushdown::Bound::Text(s) => q.bind(s.clone()),
                 crate::pushdown::Bound::TextList(v) => q.bind(v.clone()),
                 crate::pushdown::Bound::Timestamp(ts) => q.bind(*ts),
+                crate::pushdown::Bound::Number(n) => q.bind(*n),
             };
         }
         let rows = q
@@ -533,7 +548,7 @@ impl ViewResolver for PgViewResolver {
         user: &User,
         limit: usize,
     ) -> Result<ViewResults, ViewsError> {
-        let compiled = filter::compile(&view.filter)?;
+        let compiled = filter::compile_for(&view.filter, view.source)?;
         // Push what SQL can answer into the query; keep the WHOLE
         // predicate as the residual below. Pushdown is an optimization
         // and never a substitute — an extractor that misses a term

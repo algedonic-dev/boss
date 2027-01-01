@@ -5,7 +5,7 @@
 # gives it all three flags; the two legacy words it absorbs keep their
 # old order inside it, emergency above urgent.
 name = "critical"
-version = 1
+version = 3
 label = "Critical"
 floor = 700
 default = 800
@@ -13,6 +13,12 @@ meaning = "The job is required for factory operations to come back online normal
 outranks_standard = true
 triggers_escalation = true
 first_dispatch_guard = true
+# David, design fe4a08fc Q2: a priority here holds 72 hours after it was
+# last set or reaffirmed, then lapses to High unless a car is in flight.
+expires_after_hours = 72
+# David, design fe4a08fc Q1: at most ten open backlog items are Critical
+# at once. An alarm a machine files is let in above it, and recorded.
+max_open = 10
 
 [migrates_from]
 emergency = 900

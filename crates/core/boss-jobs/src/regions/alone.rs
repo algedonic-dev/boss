@@ -118,47 +118,25 @@ impl Stations {
 /// reading the handler would build from this one row, handed to
 /// [`place`]. Every read answers (an unread region would place nothing,
 /// which is a different question).
+///
+/// The stations are asked of the packet WHATEVER ITS FAMILY, as the live
+/// read asks them of every open packet: a car being built and one that
+/// landed and owes its review are claimed by no region of their own, so
+/// the live partition stands them in marshalling. This asked only for the
+/// inbound and stationed families until backlog c7b94734, so the walk
+/// stood those cars nowhere and their moves in and out of marshalling
+/// read as undeclared, 42 in one day.
+///
+/// A new gate-run stands at the gates at once, here as on the live board,
+/// which reads the open packets first and the gate-runs after them. A
+/// marshalling -> gates move is therefore a hand-off, from the car of a
+/// change on Engineering's line, and handoffs.toml declares it.
 pub fn place_alone(
     packet: &(Job, Vec<Step>),
     family: Family,
     stations: &Stations,
     now: Instant,
     window_hours: i64,
-) -> Placed {
-    place_one(packet, family, stations, now, window_hours, false)
-}
-
-/// [`place_alone`], with the stations judged over the packet WHATEVER
-/// ITS FAMILY — as the live read judges them, over every open packet
-/// (backlog 15418f03). A merged car whose `landed-review` is ready is
-/// claimed by no region of a car's own (not the dock, not the garage,
-/// not the shed) and stands at the landed-review station, so the live
-/// partition places it in marshalling, and its review run is dispatched
-/// from there; [`place_alone`] asked the stations only of the inbound
-/// and stationed families and placed that car nowhere.
-///
-/// WHY A SIBLING, NOT AN EDIT TO [`place_alone`]: when this was written
-/// the derivation (`crate::routes`) was the move-diagnosis model's
-/// frozen content (see `crate::routes_every_stand`'s module note); that
-/// model is retired (backlog a9c424ee). The live readers' dispatch
-/// origins take this one.
-pub fn place_alone_at_every_station(
-    packet: &(Job, Vec<Step>),
-    family: Family,
-    stations: &Stations,
-    now: Instant,
-    window_hours: i64,
-) -> Placed {
-    place_one(packet, family, stations, now, window_hours, true)
-}
-
-fn place_one(
-    packet: &(Job, Vec<Step>),
-    family: Family,
-    stations: &Stations,
-    now: Instant,
-    window_hours: i64,
-    every_family_at_stations: bool,
 ) -> Placed {
     let (job, steps) = packet;
     let one = std::slice::from_ref(packet);
@@ -195,8 +173,7 @@ fn place_one(
     );
     // The live stations are judged over the OPEN packets only (a station
     // predicate's universe), so a closed packet stands at none.
-    let judged = every_family_at_stations || matches!(family, Family::Inbound | Family::Stationed);
-    let at_stations: Vec<StationReading> = if judged && open {
+    let at_stations: Vec<StationReading> = if open {
         stations
             .others
             .iter()
@@ -211,6 +188,7 @@ fn place_one(
                 flow_folded: false,
                 opened: Default::default(),
                 standing: Vec::new(),
+                blocked: Default::default(),
             })
             .collect()
     } else {

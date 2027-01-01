@@ -115,7 +115,7 @@ describe('the trail: Home, then the path from the root to the station being view
     const cases: ReadonlyArray<[string, ReadonlyArray<string>]> = [
       ['/finance', ['company', 'finance']],
       ['/engineering/registry', ['company', 'engineering']],
-      ['/engineering/design', ['company', 'engineering', 'design']],
+      ['/engineering/architecture', ['company', 'engineering', 'architecture']],
       ['/engineering/gates', ['company', 'engineering', 'gates']],
     ];
     for (const [path, want] of cases) {

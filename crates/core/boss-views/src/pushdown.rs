@@ -87,6 +87,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 pub enum ColumnType {
     Text,
     Timestamp,
+    /// An integer column that is never NULL: every comparison pushes.
+    Number,
     /// A JSONB column. A filter reaches inside it with a dotted path
     /// (`payload.sku`), which `#>>` extracts as text.
     Json,
@@ -98,6 +100,7 @@ pub enum Bound {
     Text(String),
     TextList(Vec<String>),
     Timestamp(DateTime<Utc>),
+    Number(i64),
 }
 
 /// A condition SQL can serve, as a tree.
@@ -159,6 +162,14 @@ pub enum Pushdown {
         lower: bool,
         value: DateTime<Utc>,
     },
+    /// `<column> >= <n>` or `<column> <= <n>`. A strict bound is the
+    /// next integer's, so nothing is widened.
+    Bounded {
+        column: &'static str,
+        /// True for `>=`, false for `<=`.
+        lower: bool,
+        value: i64,
+    },
     All(Vec<Pushdown>),
     Any(Vec<Pushdown>),
 }
@@ -170,7 +181,8 @@ impl Pushdown {
             Pushdown::Eq { .. }
             | Pushdown::Neq { .. }
             | Pushdown::JsonEq { .. }
-            | Pushdown::Range { .. } => 1,
+            | Pushdown::Range { .. }
+            | Pushdown::Bounded { .. } => 1,
             // One term per value: `pushed_down` counts what the filter
             // author wrote, and they wrote N equalities.
             Pushdown::In { values, .. } => values.len(),
@@ -223,6 +235,17 @@ impl Pushdown {
                 value,
             } => {
                 binds.push(Bound::Timestamp(*value));
+                let op = if *lower { ">=" } else { "<=" };
+                let s = format!("{column} {op} ${next_param}");
+                *next_param += 1;
+                s
+            }
+            Pushdown::Bounded {
+                column,
+                lower,
+                value,
+            } => {
+                binds.push(Bound::Number(*value));
                 let op = if *lower { ">=" } else { "<=" };
                 let s = format!("{column} {op} ${next_param}");
                 *next_param += 1;
@@ -294,27 +317,31 @@ pub fn extract(expr: &Expr, pushable: PushableColumns) -> Option<Pushdown> {
                 _ => None,
             }
         }
-        Expr::BinaryOp(BinaryOp::Eq, lhs, rhs) => as_eq(lhs, rhs, pushable),
-        Expr::BinaryOp(BinaryOp::Neq, lhs, rhs) => as_eq(lhs, rhs, pushable).map(|p| match p {
-            Pushdown::Eq { column, value } => Pushdown::Neq { column, value },
-            Pushdown::JsonEq {
-                column,
-                path,
-                value,
-                ..
-            } => Pushdown::JsonEq {
-                column,
-                path,
-                value,
-                negated: true,
-            },
-            other => other,
-        }),
+        Expr::BinaryOp(BinaryOp::Eq, lhs, rhs) => {
+            as_eq(lhs, rhs, pushable).or_else(|| as_number(BinaryOp::Eq, lhs, rhs, pushable))
+        }
+        Expr::BinaryOp(BinaryOp::Neq, lhs, rhs) => as_eq(lhs, rhs, pushable)
+            .map(|p| match p {
+                Pushdown::Eq { column, value } => Pushdown::Neq { column, value },
+                Pushdown::JsonEq {
+                    column,
+                    path,
+                    value,
+                    ..
+                } => Pushdown::JsonEq {
+                    column,
+                    path,
+                    value,
+                    negated: true,
+                },
+                other => other,
+            })
+            .or_else(|| as_number(BinaryOp::Neq, lhs, rhs, pushable)),
         Expr::BinaryOp(
             op @ (BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte),
             lhs,
             rhs,
-        ) => as_range(*op, lhs, rhs, pushable),
+        ) => as_range(*op, lhs, rhs, pushable).or_else(|| as_number(*op, lhs, rhs, pushable)),
         // NOT, function calls, bare terms: residual. Every BinaryOp
         // variant is handled above, so there is deliberately no
         // catch-all for them here — adding a new operator to the DSL
@@ -470,8 +497,47 @@ fn as_range(op: BinaryOp, lhs: &Expr, rhs: &Expr, pushable: PushableColumns) -> 
     })
 }
 
+/// `<identifier> <op> <integer>` against an integer column.
+fn as_number(op: BinaryOp, lhs: &Expr, rhs: &Expr, pushable: PushableColumns) -> Option<Pushdown> {
+    let (path, value, op) = match (lhs, rhs) {
+        (Expr::Identifier(p), Expr::Literal(Value::Int(n))) => (p, *n, op),
+        (Expr::Literal(Value::Int(n)), Expr::Identifier(p)) => (p, *n, flip(op)),
+        _ => return None,
+    };
+    let [name] = path.as_slice() else {
+        return None;
+    };
+    let column = pushable
+        .iter()
+        .find(|(filter_name, _, ty)| filter_name == name && *ty == ColumnType::Number)
+        .map(|(_, col, _)| *col)?;
+    let bound = |lower, value: Option<i64>| {
+        value.map(|value| Pushdown::Bounded {
+            column,
+            lower,
+            value,
+        })
+    };
+    let (below, above) = (value.checked_sub(1), value.checked_add(1));
+    match op {
+        BinaryOp::Gte => bound(true, Some(value)),
+        BinaryOp::Gt => bound(true, above),
+        BinaryOp::Lte => bound(false, Some(value)),
+        BinaryOp::Lt => bound(false, below),
+        BinaryOp::Eq => Some(Pushdown::All(vec![
+            bound(true, Some(value))?,
+            bound(false, Some(value))?,
+        ])),
+        BinaryOp::Neq => Some(Pushdown::Any(vec![
+            bound(false, below)?,
+            bound(true, above)?,
+        ])),
+        _ => None,
+    }
+}
+
 /// The operator as seen from the column's side.
-fn flip(op: BinaryOp) -> BinaryOp {
+pub(crate) fn flip(op: BinaryOp) -> BinaryOp {
     match op {
         BinaryOp::Lt => BinaryOp::Gt,
         BinaryOp::Lte => BinaryOp::Gte,
@@ -492,7 +558,39 @@ mod tests {
         ("subject_kind", "subject_kind", ColumnType::Text),
         ("subject_id", "subject_id", ColumnType::Text),
         ("timestamp", "occurred_at", ColumnType::Timestamp),
+        ("amount_n", "amount_number", ColumnType::Number),
     ];
+
+    /// Every comparison of an integer column is exact, on either side of
+    /// the literal, and text against it is left to the residual: Postgres
+    /// would refuse the statement.
+    #[test]
+    fn an_integer_column_pushes_exact_bounds() {
+        for (filter, sql, values) in [
+            ("amount_n >= 5", "amount_number >= $1", vec![5]),
+            ("amount_n > 5", "amount_number >= $1", vec![6]),
+            ("amount_n < 5", "amount_number <= $1", vec![4]),
+            ("5 >= amount_n", "amount_number <= $1", vec![5]),
+            (
+                "amount_n = 5",
+                "(amount_number >= $1 AND amount_number <= $2)",
+                vec![5, 5],
+            ),
+            (
+                "amount_n != 5",
+                "(amount_number <= $1 OR amount_number >= $2)",
+                vec![4, 6],
+            ),
+        ] {
+            let (got, binds) = sql_of(filter);
+            assert_eq!(got, sql, "{filter}");
+            let want: Vec<Bound> = values.into_iter().map(Bound::Number).collect();
+            assert_eq!(binds, want, "{filter}");
+        }
+        for residual in ["amount_n = \"5\"", "kind = 5", "NOT amount_n = 5"] {
+            assert_eq!(ex(residual), None, "{residual}");
+        }
+    }
 
     fn ex(s: &str) -> Option<Pushdown> {
         extract(&boss_expr::parse(s).expect("parses"), EVENT_COLUMNS)

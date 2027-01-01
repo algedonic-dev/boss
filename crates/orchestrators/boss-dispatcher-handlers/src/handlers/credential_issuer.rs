@@ -1158,6 +1158,19 @@ pub struct AccessAppSpec {
     pub session_duration: String,
 }
 
+impl AccessAppSpec {
+    /// The request that creates it. A signed plan prints this value, so
+    /// what David read is what is sent.
+    pub fn body(&self) -> JsonValue {
+        json!({
+            "name": self.name,
+            "domain": self.domain,
+            "type": self.app_type,
+            "session_duration": self.session_duration,
+        })
+    }
+}
+
 /// What a declared policy is created as, on one application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPolicySpec {
@@ -1173,6 +1186,18 @@ pub struct AccessPolicySpec {
     /// caller chooses one above every precedence the ACCOUNT lists,
     /// which satisfies either reading of the rule.
     pub precedence: u32,
+}
+
+impl AccessPolicySpec {
+    /// The request that creates it; see [`AccessAppSpec::body`].
+    pub fn body(&self) -> JsonValue {
+        json!({
+            "name": self.name,
+            "decision": self.decision,
+            "include": self.include,
+            "precedence": self.precedence,
+        })
+    }
 }
 
 /// Whether a policy's decision lets its members past Access unasked.
@@ -1197,8 +1222,10 @@ pub fn is_bypass(decision: &str) -> bool {
 /// is corrected FROM THE READ (fix the declaration or the dashboard),
 /// and an UNDECLARED one is reported — the observer creates what is
 /// declared, closed and absent, and nothing else. A policy whose
-/// decision is bypass is refused by the create itself, for any caller:
-/// opening a front door is a person's act in the dashboard.
+/// decision is bypass is refused by the create itself, for any caller
+/// of this port. The one act that makes a bypass and deletes an
+/// application is signed by David and has a port of its own,
+/// [`ExceptionWrites`], which the observer does not hold.
 #[async_trait]
 pub trait AccessApps: Send + Sync {
     async fn access_apps(&self, account_id: &str) -> Result<Vec<AccessApp>, String>;
@@ -1226,6 +1253,25 @@ pub trait AccessApps: Send + Sync {
     /// Generates the application's CA; returns its public key.
     async fn create_short_lived_ca(&self, account_id: &str, app_id: &str)
     -> Result<String, String>;
+}
+
+/// The two Access writes of a signed exception (design a85730d5 Q1):
+///   POST   /accounts/{a}/access/apps/{id}/policies   — one bypass for everyone
+///   DELETE /accounts/{a}/access/apps/{id}
+/// Apart from [`AccessApps`] so that holding the observer's port is never
+/// enough to open an address or to delete a door.
+#[async_trait]
+pub trait ExceptionWrites: Send + Sync {
+    /// Refuses, before any request, a policy that is not exactly a bypass
+    /// for everyone.
+    async fn create_everyone_bypass(
+        &self,
+        account_id: &str,
+        app_id: &str,
+        spec: &AccessPolicySpec,
+    ) -> Result<(), String>;
+    /// Refuses, before any request, an id that is not one path segment.
+    async fn delete_access_app(&self, account_id: &str, app_id: &str) -> Result<(), String>;
 }
 
 /// The one shape the connector accepts: `cloudflared`'s
@@ -1296,6 +1342,17 @@ impl CloudflareApi {
         format!("{}{path}", self.base.trim_end_matches('/'))
     }
 
+    /// The same, with a query whose values are encoded. A zone, tunnel
+    /// or record name is rule-argument data, and joined into the URL as
+    /// text a `&` or `#` in it changes which rows the root token asks
+    /// for (backlog 2c6af6a8).
+    fn url_with(&self, path: &str, query: &[(&str, &str)]) -> Result<String, String> {
+        let url = self.url(path);
+        reqwest::Url::parse_with_params(&url, query)
+            .map(String::from)
+            .map_err(|e| format!("GET {url}: {e}"))
+    }
+
     /// Send, then unwrap the v4 envelope `{success, errors, result}`.
     /// EVERY failure names method + URL + status + body: Cloudflare
     /// error bodies carry codes and messages, never a secret (the only
@@ -1318,6 +1375,59 @@ impl CloudflareApi {
             return Err(format!("{what}: success=false: {}", clip(&text)));
         }
         Ok(body.get("result").cloned().unwrap_or(JsonValue::Null))
+    }
+
+    /// Unjudged: each port that ends here says first which policies it
+    /// sends.
+    async fn post_policy(
+        &self,
+        account_id: &str,
+        app_id: &str,
+        spec: &AccessPolicySpec,
+    ) -> Result<(), String> {
+        let url = self.url(&format!(
+            "/accounts/{account_id}/access/apps/{app_id}/policies"
+        ));
+        self.call(
+            self.client.post(&url).json(&spec.body()),
+            &format!("POST {url}"),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+#[async_trait]
+impl ExceptionWrites for CloudflareApi {
+    async fn create_everyone_bypass(
+        &self,
+        account_id: &str,
+        app_id: &str,
+        spec: &AccessPolicySpec,
+    ) -> Result<(), String> {
+        if spec.decision != "bypass" || spec.include != [json!({"everyone": {}})] {
+            return Err(format!(
+                "refused before any request: policy {:?} is not a bypass for everyone",
+                spec.name
+            ));
+        }
+        self.post_policy(account_id, app_id, spec).await
+    }
+
+    async fn delete_access_app(&self, account_id: &str, app_id: &str) -> Result<(), String> {
+        let one_segment = !app_id.is_empty()
+            && app_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !one_segment {
+            return Err(format!(
+                "refused before any request: {app_id:?} is not an application id"
+            ));
+        }
+        let url = self.url(&format!("/accounts/{account_id}/access/apps/{app_id}"));
+        self.call(self.client.delete(&url), &format!("DELETE {url}"))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -1348,13 +1458,15 @@ fn tunnel_from(v: &JsonValue) -> Option<TunnelInfo> {
 #[async_trait]
 impl CloudflareTunnels for CloudflareApi {
     async fn zone(&self, zone_name: &str) -> Result<ZoneInfo, String> {
-        let url = self.url(&format!("/zones?name={zone_name}"));
+        let url = self.url_with("/zones", &[("name", zone_name)])?;
         let result = self
             .call(self.client.get(&url), &format!("GET {url}"))
             .await?;
         let zone = result
             .as_array()
-            .and_then(|a| a.first())
+            .into_iter()
+            .flatten()
+            .find(|z| z.get("name").and_then(|v| v.as_str()) == Some(zone_name))
             .ok_or_else(|| format!("GET {url}: zone {zone_name} not visible to the root token"))?;
         let zone_id = zone
             .get("id")
@@ -1376,9 +1488,10 @@ impl CloudflareTunnels for CloudflareApi {
         account_id: &str,
         name: &str,
     ) -> Result<Option<TunnelInfo>, String> {
-        let url = self.url(&format!(
-            "/accounts/{account_id}/cfd_tunnel?name={name}&is_deleted=false"
-        ));
+        let url = self.url_with(
+            &format!("/accounts/{account_id}/cfd_tunnel"),
+            &[("name", name), ("is_deleted", "false")],
+        )?;
         let result = self
             .call(self.client.get(&url), &format!("GET {url}"))
             .await?;
@@ -1475,9 +1588,10 @@ impl CloudflareTunnels for CloudflareApi {
         record_type: &str,
         name: &str,
     ) -> Result<Option<DnsRecord>, String> {
-        let url = self.url(&format!(
-            "/zones/{zone_id}/dns_records?type={record_type}&name={name}"
-        ));
+        let url = self.url_with(
+            &format!("/zones/{zone_id}/dns_records"),
+            &[("type", record_type), ("name", name)],
+        )?;
         let result = self
             .call(self.client.get(&url), &format!("GET {url}"))
             .await?;
@@ -1704,14 +1818,11 @@ impl AccessApps for CloudflareApi {
         spec: &AccessAppSpec,
     ) -> Result<String, String> {
         let url = self.url(&format!("/accounts/{account_id}/access/apps"));
-        let body = json!({
-            "name": spec.name,
-            "domain": spec.domain,
-            "type": spec.app_type,
-            "session_duration": spec.session_duration,
-        });
         let result = self
-            .call(self.client.post(&url).json(&body), &format!("POST {url}"))
+            .call(
+                self.client.post(&url).json(&spec.body()),
+                &format!("POST {url}"),
+            )
             .await?;
         result
             .get("id")
@@ -1732,18 +1843,7 @@ impl AccessApps for CloudflareApi {
                 spec.name
             ));
         }
-        let url = self.url(&format!(
-            "/accounts/{account_id}/access/apps/{app_id}/policies"
-        ));
-        let body = json!({
-            "name": spec.name,
-            "decision": spec.decision,
-            "include": spec.include,
-            "precedence": spec.precedence,
-        });
-        self.call(self.client.post(&url).json(&body), &format!("POST {url}"))
-            .await
-            .map(|_| ())
+        self.post_policy(account_id, app_id, spec).await
     }
 
     /// A CA names its application by `aud`, not by id, so the
@@ -3212,6 +3312,58 @@ mod cloudflare_tests {
         assert!(err.contains(r#"{"surprise":1}"#), "{err}");
     }
 
+    /// A name that carries query syntax is asked for whole, and a row
+    /// answered under another name is not taken for it (backlog
+    /// 2c6af6a8). The stub answers what a real one would to the query
+    /// it was sent, beside one row nobody asked for.
+    #[tokio::test]
+    async fn a_name_cannot_change_the_query_it_stands_in() {
+        use axum::extract::RawQuery;
+        use axum::{Json as AxJson, Router, routing::get};
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let answer = |rows: &[&str]| {
+            let rows: Vec<JsonValue> = rows
+                .iter()
+                .map(|name| {
+                    json!({"id": format!("id-of-{name}"), "name": name, "type": "CNAME",
+                           "content": "c", "account": {"id": "acct"}})
+                })
+                .collect();
+            let asked = asked.clone();
+            get(move |RawQuery(query): RawQuery| async move {
+                asked.lock().unwrap().push(query.unwrap_or_default());
+                AxJson(json!({"success": true, "errors": [], "result": rows}))
+            })
+        };
+        let odd = "a&name=b#c d+%2e";
+        let app = Router::new()
+            .route("/zones", answer(&["other", odd]))
+            .route("/accounts/{a}/cfd_tunnel", answer(&["other", odd]))
+            .route("/zones/{z}/dns_records", answer(&["other", odd]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = CloudflareApi::new(format!("http://{addr}/"), "token");
+
+        let id = format!("id-of-{odd}");
+        assert_eq!(api.zone(odd).await.unwrap().zone_id, id);
+        assert_eq!(api.find_tunnel("acct", odd).await.unwrap().unwrap().id, id);
+        let record = api.find_dns_record("z", "CNAME", odd).await.unwrap();
+        assert_eq!(record.unwrap().id, id);
+        let encoded = "name=a%26name%3Db%23c+d%2B%252e";
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                encoded.to_string(),
+                format!("{encoded}&is_deleted=false"),
+                format!("type=CNAME&{encoded}"),
+            ]
+        );
+
+        let missing = api.zone("absent.example").await.unwrap_err();
+        assert!(missing.contains("not visible"), "{missing}");
+    }
+
     /// No caller makes a bypass through this broker (design 8b43be21
     /// A6): the adapter refuses it before a request exists, whatever
     /// the case it is spelled in. The control is the same call with
@@ -3253,5 +3405,50 @@ mod cloudflare_tests {
             .await
             .unwrap();
         assert_eq!(sent.lock().unwrap().len(), 1, "the control is sent");
+
+        // The signed act's port sends one bypass for everyone, as the plan
+        // printed it, and nothing wider or narrower.
+        let everyone = spec("bypass");
+        let mut to_one = everyone.clone();
+        to_one.include = vec![json!({"email": {"email": "a@example.dev"}})];
+        let mut to_two = everyone.clone();
+        to_two.include.push(json!({"everyone": {}}));
+        for other in [spec("allow"), spec("Bypass"), to_one, to_two] {
+            let said = api.create_everyone_bypass("acct", "app", &other).await;
+            assert!(said.unwrap_err().contains("not a bypass for everyone"));
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1, "none of those is sent");
+        api.create_everyone_bypass("acct", "app", &everyone)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap()[1], everyone.body());
+    }
+
+    /// An empty id would name the account's whole list.
+    #[tokio::test]
+    async fn one_application_is_deleted_by_its_id() {
+        use axum::{Json as AxJson, Router, http::Method, http::Uri};
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            seen.lock().unwrap().push(format!("{method} {uri}"));
+            async { AxJson(json!({"success": true, "errors": [], "result": {"id": "x"}})) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = CloudflareApi::new(format!("http://{addr}"), "token");
+        for id in ["", "/", "..", "a/b", "a?b", "a%2fb"] {
+            let said = api.delete_access_app("acct", id).await.unwrap_err();
+            assert!(said.contains("not an application id"), "{id:?}: {said}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+        api.delete_access_app("acct", "f174e90a-fafe")
+            .await
+            .unwrap();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["DELETE /accounts/acct/access/apps/f174e90a-fafe"]
+        );
     }
 }

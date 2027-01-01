@@ -3,6 +3,64 @@
 //! robot slots the claim door draws.
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The display-only slot totals from accounts selected by the claim door
+/// (design 43dae74a D1, backlog fb2592ae). A model's legacy registry row
+/// may still authorize fallback claims. Its authored bound contributes
+/// to the floor's existing total where applicable, independently of
+/// these account measures.
+pub(crate) fn account_slot_measures(
+    pools: &[crate::pools::PoolSpec],
+    agents: &[crate::agents::AgentRow],
+) -> Vec<Measure> {
+    let accounts: BTreeMap<_, _> = pools
+        .iter()
+        .filter(|pool| {
+            pool.status == crate::registry::WorkflowStatus::Active
+                && crate::flow_resources::is_account_slot(&pool.name)
+        })
+        .map(|pool| (pool.name.as_str(), pool))
+        .collect();
+    if accounts.is_empty() {
+        return Vec::new();
+    }
+    let mut by_class: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for agent in agents {
+        let Some(class) = agent.model_class.as_deref() else {
+            continue;
+        };
+        let claimant = crate::flow_resources::Claimant {
+            agent: &agent.id,
+            class,
+        };
+        if let Ok(pool) = crate::build_pool_draw::slot_pool(claimant, pools)
+            && accounts.contains_key(pool.as_str())
+        {
+            by_class.entry(class).or_default().insert(pool);
+        }
+    }
+    by_class
+        .into_iter()
+        .map(|(class, names)| {
+            let total = names.iter().try_fold(0usize, |total, name| {
+                total.checked_add(configured_slots(accounts.get(name.as_str())?)?)
+            });
+            measure(
+                &format!("{class} account slots"),
+                total.and_then(count_value),
+                "slots",
+            )
+        })
+        .collect()
+}
+
+fn configured_slots(pool: &crate::pools::PoolSpec) -> Option<usize> {
+    match &pool.capacity {
+        crate::pools::PoolCapacity::Configured { amount } => amount.to_string().parse().ok(),
+        crate::pools::PoolCapacity::Unknown {} => None,
+    }
+}
 
 /// THE FLOOR'S BOUND: how many runs may be BUILDING at once — the
 /// configured capacity of every active pool a run's robot slot is drawn
@@ -66,15 +124,7 @@ pub fn run_capacity(
     if counted.is_empty() {
         return None;
     }
-    counted
-        .iter()
-        .map(|p| match &p.capacity {
-            crate::pools::PoolCapacity::Configured { amount } => {
-                amount.to_string().parse::<usize>().ok()
-            }
-            crate::pools::PoolCapacity::Unknown {} => None,
-        })
-        .sum()
+    counted.into_iter().map(configured_slots).sum()
 }
 
 /// THE SHOP FLOOR: what is being BUILT — the runs in flight, with the

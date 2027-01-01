@@ -40,6 +40,14 @@
 #     somebody could start: one that waits on an open packet, or that an
 #     open car carries, is listed and not in it. A set that changed files
 #     at once. A day, as the idle-actor alarm beside it declares.
+#   - refile_same_percent, 75 (v5, backlog 62304379): how much of what
+#     stands now a closed alarm must have named to answer for it. A
+#     board of about 25 pins was filed seven times between 00:03Z and
+#     10:05Z on 2026-12-16; the first two had moved by five pins and by
+#     two. Each was an urgent item that held the coordinator's other
+#     starts. A new pin is
+#     then seen at the next filing, at most refile_hours after the close. A
+#     short list that changes by one still files at once.
 #
 # AN UNREADABLE CONDITION NEVER YIELDS. A row the CLI cannot read, a gate
 # verdict it cannot read or a wait it cannot parse leaves the item holding
@@ -60,13 +68,13 @@ telemetry item for its station, naming each pin, its holder and the
 reason the record gives, appends a newer pin to it, and holds it open
 RECOVERED for the default window when none is left. A line names the open
 car that carries its item, and an alarm closed by hand is not filed again
-for the same pins inside refile_hours. The same row carries
+for mostly the same pins inside refile_hours. The same row carries
 `yields`, the exits boss dispatch reads, so the skip and its alarm are
 one declaration.
 """
-version = 3
+version = 5
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
 schedule = { cadence = "hourly", anchor_date = "2026-11-30" }
 [[rule.do]]
 handler = "jobs.urgent_pin_watch"
-args = { station = "\"algedonic\"", kinds = "\"backlog-item,user-feedback\"", priorities = "\"urgent,emergency\"", pinned_hours = "6", refile_hours = "24", yields = "\"red-gate,human-only\"" }
+args = { station = "\"algedonic\"", kinds = "\"backlog-item,user-feedback\"", priorities = "\"critical\"", pinned_hours = "6", refile_hours = "24", refile_same_percent = "75", yields = "\"red-gate,human-only\"" }

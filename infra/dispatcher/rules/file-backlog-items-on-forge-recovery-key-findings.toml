@@ -1,0 +1,17 @@
+[[rule]]
+name = "file-backlog-items-on-forge-recovery-key-findings"
+version = 1
+station = "9660c60f-eb47-4405-ae08-fcbb30c71e5f"
+why = """
+A CROSS-PROTOCOL REACTOR: the forge's completed recovery-key audit
+carries its own findings out of converge and into backlog-item. The
+audit judges the kit reader's lines and recorded keys, leaving ordinary
+login keys outside its scope. It files one item per finding on a
+complete read and never removes a line. A clean read clears only
+findings this rule filed (39bae465 Q3).
+"""
+on_event = "step.done.task"
+when = 'workflow_kind = "maintenance-forge-converge" AND spec_slug = "run" AND (metadata.recovery_key_verdict = "findings" OR metadata.recovery_key_verdict = "clean")'
+[[rule.do]]
+handler = "maintenance.chore.file_recorded_field_reds"
+args = { step = "\"run\"", design = "\"39bae465\"", area = "\"credentials\"", output_field = "\"recovery_key_output\"", one_item_per = "\"finding\"", clean_field = "\"recovery_key_verdict\"", clean_value = "\"clean\"" }

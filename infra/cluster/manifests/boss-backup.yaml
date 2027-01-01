@@ -118,50 +118,24 @@
 # decrypts it. The leg, its check and its restore line go when
 # e9703d8f's car retires credentials.toml.
 #
-# THE VOLUME IT WRITES IS boss-backups-2 (backlog aa52a676, car 2 of 3;
-# designs 4cafc140 Q2 and 9ec9f701 Q1). The claim below, boss-backups,
-# came to hold 227 GiB in Longhorn on a 100 GiB claim, in snapshot layers
-# no door can shed while it is detached, so the backup moved to a fresh
-# claim (longhorn-durable-pair.yaml). The claim, both filesystem samples
-# and infra/estate/mounted-volume-sources.json name it together; the
-# observer reads a sample only under its own claim's name.
+# THE VOLUME IT WRITES IS boss-backups-2 (backlog aa52a676; designs
+# 4cafc140 Q2 and 9ec9f701 Q1), declared in longhorn-durable-pair.yaml.
+# The claim before it, boss-backups, came to hold 227 GiB in Longhorn on
+# a 100 GiB claim, in snapshot layers no door can shed while it is
+# detached. Nothing declares it since three dumps on this one were read
+# back whole from the bucket (2026-12-17, 12-24 and 12-25), and
+# retire-volume-claim removes it under David's passkey. The claim, both
+# filesystem samples and infra/estate/mounted-volume-sources.json name
+# the volume together; the observer reads a sample only under its own
+# claim's name. 100Gi is the expansion door's ceiling, so the volume is
+# kept by retention, not by growing it.
 #
-# THE FIRST NIGHT THERE needs no exception. The `.latest` check guards
-# the one verified dump before a prune, and it judges only a volume that
-# holds dumps; an empty one has none to guard and nothing to prune. That
-# night writes `.latest`, and the next is checked against it like any
-# other. Until then the last verified dump is still on the old claim and
-# in the bucket. The same holds for `.latest-files-objects`: the first
+# A FIRST NIGHT ON AN EMPTY VOLUME needs no exception. The `.latest`
+# check guards the one verified dump before a prune, and it judges only a
+# volume that holds dumps; an empty one has none to guard and nothing to
+# prune. That night writes `.latest`, and the next is checked against it
+# like any other. The same holds for `.latest-files-objects`: the first
 # archive there is held to the live store's count alone.
-# The recovery sheet's in-cluster road (infra/recovery/re-entry.toml)
-# reads the claim off this file, so until that first verified dump it
-# names an empty volume: the last in-cluster dump is on boss-backups.
----
-# NOTHING MOUNTS THIS SINCE THE MOVE ABOVE. It stays declared, with the
-# last dump written to it, until three verified dumps stand on
-# boss-backups-2 and have been read back from the bucket; then car 3
-# undeclares it and retire-volume-claim removes it under David's passkey.
-# Until then the volume observer rightly reports it as unread.
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: boss-backups
-  namespace: boss
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      # 100Gi since ops-request 3503e33b (expand-instance-volume,
-      # 2026-11-28), whose tree write-back failed and is written here by
-      # design 494c442d Q3 (backlog f4f6576b); 80Gi before it, from
-      # a6bb0366 (2026-11-06, alarm cddc5a07). 100Gi is the expansion
-      # door's ceiling, so this volume is now kept by retention, not by
-      # growing it (see the header). The policy is exact, so this line
-      # must equal the live claim or every instance-volumes comparison
-      # reads drift; it never shrinks, which Kubernetes refuses and
-      # which stops the converge. Pinned by
-      # the_file_store_rides_a_declared_volume.rs.
-      storage: 100Gi
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -173,7 +147,12 @@ spec:
   timeZone: Etc/UTC        # 723c0828: the lower plan can fence this schedule without guessing the controller's zone.
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 3
+  # ONE, NOT THREE. A kept Job goes on naming the claims its pods mounted,
+  # and retire-volume-claim.sh refuses a claim any Job names. Two failures
+  # from October 2026 held boss-backups that way in December. The last
+  # failed Job stays for inspection. The estate alarm records failures
+  # even when the Job never opens its backup packet (de244c79).
+  failedJobsHistoryLimit: 1
   jobTemplate:
     spec:
       backoffLimit: 1
@@ -472,8 +451,36 @@ spec:
                     echo "REFUSED: KEEP_DUMPS=$KEEP_DUMPS would prune the only verified dump before its replacement exists" >&2; exit 1
                   fi
                   PRUNE=$(mktemp "${TMPDIR:-/tmp}/pg-retention.XXXXXX")
+                  PIPE_RC=$(mktemp "${TMPDIR:-/tmp}/pg-pipe-rc.XXXXXX")
                   PENDING=
-                  trap 'rm -f "$PRUNE"; if [ -n "$PENDING" ]; then rm -f -- "$PENDING"; fi' EXIT
+                  trap 'rm -f "$PRUNE" "$PIPE_RC"; if [ -n "$PENDING" ]; then rm -f -- "$PENDING"; fi' EXIT
+                  # EVERY VERIFYING READ COUNTS (backlog 902135d3). On 2026-12-27
+                  # a dump passed `gzip -t`, the next whole read of it printed
+                  # "gzip: crc error", and it was published as verified: that
+                  # read stood on the left of a pipe, where `set -e` does not
+                  # look. So the left side writes its status to PIPE_RC, as
+                  # infra/forge/restore-drill-pod.sh does, and a status that is
+                  # missing refuses like a bad one. Two whole reads, as before: a
+                  # file that reads clean once and dirty once is not a verified
+                  # copy. `tail` reads to the end, so gzip never meets a closed
+                  # pipe on a good dump.
+                  verify_dump() {
+                    rc=0
+                    gzip -t "$1" || rc=$?
+                    if [ "$rc" -ne 0 ]; then
+                      echo "REFUSED: $1 is not a verified dump: gzip -t exited $rc" >&2; exit 1
+                    fi
+                    : > "$PIPE_RC"
+                    END=$({ rc=0; gzip -dc "$1" || rc=$?; echo "$rc" > "$PIPE_RC"; } | tail -5)
+                    rc=$(cat "$PIPE_RC")
+                    if [ "$rc" != 0 ]; then
+                      echo "REFUSED: $1 is not a verified dump: gzip -t passed, then gzip -dc exited ${rc:-without a status}" >&2; exit 1
+                    fi
+                    case "$END" in
+                      *'PostgreSQL database dump complete'*) ;;
+                      *) echo "REFUSED: $1 is not a verified dump: it reads whole but does not end with pg_dump's trailer" >&2; exit 1 ;;
+                    esac
+                  }
                   find /backup -maxdepth 1 -type f -name 'boss-*.sql.gz' > "$PRUNE"
                   LC_ALL=C sort -r -o "$PRUNE" "$PRUNE"
                   GOOD=
@@ -490,8 +497,7 @@ spec:
                     if [ ! -f "$GOOD" ] || [ -L "$GOOD" ]; then
                       echo 'REFUSED: verified dump is absent or not a regular nonsymlink file' >&2; exit 1
                     fi
-                    gzip -t "$GOOD"
-                    gzip -dc "$GOOD" | tail -5 | grep -q 'PostgreSQL database dump complete'
+                    verify_dump "$GOOD"
                     others=$((KEEP_DUMPS - 2))
                     while IFS= read -r old; do
                       if [ "$old" = "$GOOD" ]; then continue; fi
@@ -504,21 +510,22 @@ spec:
                   # candidate. EXIT removes only this attempt's file.
                   PENDING=$(mktemp "/backup/.boss-${STAMP}.partial.XXXXXX")
                   OUT=$PENDING
-                  pg_dump "$DATABASE_URL" | gzip > "$OUT"
-                  # VERIFY THE ARTEFACT, NOT THE EXIT CODE. `set -e` does
+                  # VERIFY THE ARTEFACT AND BOTH EXIT CODES. `set -e` does
                   # not fire for the LEFT side of a pipe, so a pg_dump that
                   # died mid-stream left a truncated .gz here and the Job
                   # reported success — a backup that is worse than none
-                  # because it looks present. gzip -t proves the stream is
-                  # whole and pg_dump's own trailer proves it ran to the
-                  # end; nothing ships or uploads until both hold.
-                  gzip -t "$OUT"
-                  # No leading "--" in the pattern: grep reads a pattern
-                  # that starts with dashes as an OPTION and exits with a
-                  # usage error, which under set -e fails the Job every
-                  # night. Caught by running this check against a real
-                  # gzip before shipping it.
-                  gzip -dc "$OUT" | tail -5 | grep -q 'PostgreSQL database dump complete'
+                  # because it looks present. Its status is read first; then
+                  # gzip proves the stream is whole and pg_dump's own trailer
+                  # proves it ran to the end. Nothing ships or uploads until
+                  # all of them hold.
+                  : > "$PIPE_RC"
+                  gzrc=0
+                  { rc=0; pg_dump "$DATABASE_URL" || rc=$?; echo "$rc" > "$PIPE_RC"; } | gzip > "$OUT" || gzrc=$?
+                  rc=$(cat "$PIPE_RC")
+                  if [ "$rc" != 0 ] || [ "$gzrc" -ne 0 ]; then
+                    echo "REFUSED: $OUT is not a whole dump: pg_dump exited ${rc:-without a status}, gzip exited $gzrc" >&2; exit 1
+                  fi
+                  verify_dump "$OUT"
                   SIZE=$(du -h "$OUT" | cut -f1)
                   echo "dumped $OUT ($SIZE), verified complete"
                   mv -- "$OUT" "$FINAL"

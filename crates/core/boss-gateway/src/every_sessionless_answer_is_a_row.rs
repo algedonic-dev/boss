@@ -57,6 +57,7 @@ sim = false
 "assets.entity_singular" = "vessel"
 [gateway]
 public_reads = ["/api/jobs/live"]
+passkey_apps = ["ABCDE12345.test.fixture.app"]
 [messages]
 events_retention_days = 90
 [job_rates.a-kind]
@@ -87,6 +88,9 @@ const DELIVERED: [&str; 4] = [
     "instance-config/a/deeper.js",
     "instance-config/no-extension",
 ];
+
+/// Where Apple asks a site which apps it knows.
+const APPLE_ASKS: &str = "/.well-known/apple-app-site-association";
 
 /// What the manifest carries, whichever of its two doors answers it.
 const MANIFEST: [&str; 4] = ["display_name", "labels", "modules", "tenant_id"];
@@ -575,6 +579,7 @@ fn assert_whole(found: &BTreeSet<String>) {
         "/api/jobs/{*rest}",
         "/api/workflows",
         "/api/tenant/manifest",
+        APPLE_ASKS,
         "/api/gateway/perf",
         "/api/gateway/actor-role-reports",
         "/api/finance/revenue-categories",
@@ -729,7 +734,14 @@ async fn the_manifest_answers_only_the_fields_its_row_names() {
         assert!(row.why.contains(field), "the row does not name {field}");
     }
     let text = String::from_utf8_lossy(&body);
-    for other in ["public_reads", "edit_level", "job_rates", "retention"] {
+    for other in [
+        "public_reads",
+        "passkey_apps",
+        "ABCDE12345",
+        "edit_level",
+        "job_rates",
+        "retention",
+    ] {
         assert!(TENANT.contains(other), "the fixture lost {other}");
         assert!(!text.contains(other), "the manifest carries {other}");
     }
@@ -746,6 +758,41 @@ async fn the_manifest_answers_only_the_fields_its_row_names() {
                 .all(|v| v.is_string()),
         "modules are switches and labels are strings"
     );
+}
+
+/// ONE PATH, NOT A FAMILY (backlog 3d42567d). The association file is
+/// answered with no session and with no redirect, as Apple requires, and
+/// every other name under `/.well-known` is answered as before: a browser
+/// is sent to sign in, and a file that is not there is not there.
+#[tokio::test]
+async fn the_association_file_is_the_one_well_known_path_a_stranger_reads() {
+    if !in_its_own_process("the_association_file_is_the_one_well_known_path_a_stranger_reads") {
+        return;
+    }
+    let (app, _, _) = gateway(false, None).await;
+    assert_eq!(
+        body_of(&app, APPLE_ASKS, &[]).await,
+        r#"{"webcredentials":{"apps":["ABCDE12345.test.fixture.app"]}}"#
+    );
+    let browser = [("accept", "text/html")];
+    // A last segment with a dot is asked for as a file.
+    let (status, _) = send(&app, INSTANCE, "GET", "/.well-known", &browser, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for beside in [
+        "/.well-known/apple-app-site-association/",
+        "/.well-known/apple-app-site-association/x",
+        "/.well-known/openid-configuration",
+        "/apple-app-site-association",
+    ] {
+        let (status, _) = send(&app, INSTANCE, "GET", beside, &[], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{beside}");
+        let (status, h) = send(&app, INSTANCE, "GET", beside, &browser, "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{beside}");
+        let to = h[header::LOCATION].to_str().unwrap();
+        assert!(to.starts_with("/login?next="), "{beside}: {to}");
+    }
+    let (status, _) = send(&app, INSTANCE, "POST", APPLE_ASKS, &[], "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
 /// What GET `path` answers `headers`, whole.

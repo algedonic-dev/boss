@@ -402,6 +402,8 @@ async fn the_gate_door_authenticates_one_held_value_presented_alone() {
 /// directory its launcher door resolves from. No test runs a binary, so the
 /// composition is held as text here and as behaviour in the launch route's
 /// composed-router tests.
+// crate pin — it reads the jobs binary's source, so an edit there can red
+// it (backlog 9cda1e26)
 #[test]
 fn the_jobs_binary_gives_its_machine_gate_the_launcher_door() {
     let binary = include_str!("../bin/boss_jobs_api.rs");

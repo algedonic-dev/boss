@@ -260,7 +260,6 @@ fn it_reports_each_devices_mean_write_and_flush_latency_and_names_the_drive() {
     let nvme = block(&stdout, "nvme0n1");
     for want in [
         "SAMSUNG MZALQ256HBJD-00BL2",
-        "serial TESTSERIAL0001",
         "256 GB",
         "nvme",
         "writes 1000",
@@ -277,6 +276,7 @@ fn it_reports_each_devices_mean_write_and_flush_latency_and_names_the_drive() {
             "nvme0n1 says {want:?}:\n{nvme}\n--\n{stdout}"
         );
     }
+    assert!(!stdout.contains("TESTSERIAL0001"), "{stdout}");
 
     // The Longhorn volume's block device, as the consumer's node sees it:
     // the 8 s flush is a figure, not an inference.
@@ -424,18 +424,19 @@ fn a_32_bit_millisecond_wrap_is_named_a_wrap_and_a_reset_stays_a_reset() {
     // nvme0n1 wraps write ms, weighted ms and flush ms while its writes
     // and flushes advance: modulo 2^32 the deltas are the very ones the
     // first test uses (+2500 ms over +1000 writes, +8000 ms over +200
-    // flushes), so the means are 2.50 and 40.00 ms.
+    // flushes), so the means are 2.50 and 40.00 ms. Weighted time
+    // includes 3 ms of extra rounding remainder at the second read.
     // sda is a genuine reset: its counts fell as well as its times.
     // sdb's write ms fell while it completed nothing: a wrap needs time
     // to accrue, and time accrues only as requests finish, so that is no
     // wrap. sdc's write ms fell from a value no 32-bit field can hold.
-    let read_1 = " 259 0 nvme0n1 100 0 800 50 900000 5000 80000000 4294967000 2 3000000 4294967000 0 0 0 0 100000 4294966296
+    let read_1 = " 259 0 nvme0n1 100 0 800 50 900000 5000 80000000 4294967000 2 3000000 4294966050 0 0 0 0 100000 4294966296
    8 0 sda 10 0 80 5 900 0 7200 1800 0 1000 1805 0 0 0 0 10 50
    8 16 sdb 10 0 80 5 50 0 400 4294967000 0 100 4294967005 0 0 0 0 0 0
    8 32 sdc 10 0 80 5 50 0 400 5000000000 0 100 5000000005 0 0 0 0 0 0
 ";
     let read_2 =
-        " 259 0 nvme0n1 110 0 880 53 901000 5000 80040000 2204 1 3000900 9704 0 0 0 0 100200 7000
+        " 259 0 nvme0n1 110 0 880 53 901000 5000 80040000 2204 1 3000900 9260 0 0 0 0 100200 7000
    8 0 sda 10 0 80 5 100 0 800 200 0 100 205 0 0 0 0 1 5
    8 16 sdb 10 0 80 5 50 0 400 100 0 100 105 0 0 0 0 0 0
    8 32 sdc 10 0 80 5 60 0 480 100 0 110 105 0 0 0 0 0 0
@@ -483,7 +484,7 @@ fn a_32_bit_millisecond_wrap_is_named_a_wrap_and_a_reset_stays_a_reset() {
 }
 
 #[test]
-fn a_recreated_device_is_not_a_wrap_and_busy_time_is_bounded_by_the_interval() {
+fn a_recreated_device_or_an_uncorroborated_wrap_has_no_summary() {
     let e = Estate::new(
         "talos-read-diskstats-recreated",
         "8 0 sda 10 0 80 5 50 0 400 900 0 100 905 0 0 0 0 5 60\n",
@@ -498,13 +499,11 @@ fn a_recreated_device_is_not_a_wrap_and_busy_time_is_bounded_by_the_interval() {
     assert!(!out.contains("worst mean write: sda"), "{out}");
     assert!(!out.contains("worst mean flush: sda"), "{out}");
 
-    // Strict half-range: exactly 2^31 cannot distinguish a wrap from a
-    // reset. Just below it remains a wrap; summed request time is NOT
-    // bounded by wall time, but the device's busy milliseconds are.
-    for (end, reset) in [("0", true), ("0", false)] {
-        let start = if reset { "2147483648" } else { "2147483649" };
+    // Even below the strict half-range, weighted time has to corroborate
+    // a wrap in summed request time before it can appear in the headline.
+    for (start, end, reset) in [("2147483648", "0", true), ("3000000000", "50", false)] {
         let before = format!("8 0 sda 10 0 80 5 50 0 400 {start} 0 100 905 0 0 0 0 5 60\n");
-        let after = format!("8 0 sda 20 0 160 6 60 0 480 {end} 0 2100 2905 0 0 0 0 6 70\n");
+        let after = format!("8 0 sda 20 0 160 6 60 0 480 {end} 0 150 2905 0 0 0 0 6 70\n");
         let e = Estate::new("talos-read-diskstats-half-range", &before, &after);
         let o = e.run(&["w-2"], &[]);
         let out = text(&o);
@@ -513,9 +512,52 @@ fn a_recreated_device_is_not_a_wrap_and_busy_time_is_bounded_by_the_interval() {
         if reset {
             assert!(b.contains("reset or re-created"), "{out}");
         } else {
-            assert!(b.contains("2147483647 ms spent"), "{out}");
-            assert!(b.contains("busy 100.0%"), "{out}");
+            assert!(b.contains("weighted io ms does not corroborate"), "{out}");
         }
+        assert!(!b.contains("mean"), "{out}");
+        assert!(!out.contains("worst mean write: sda"), "{out}");
+    }
+}
+
+#[test]
+fn busy_time_names_one_tick_of_slack_and_withholds_implausible_percentages() {
+    let e = Estate::new(
+        "talos-read-diskstats-busy-delta",
+        "8 0 sda 10 0 80 5 50 0 400 900 0 100 905\n\
+         8 16 sdb 10 0 80 5 50 0 400 900 0 100 905\n\
+         8 32 sdc 10 0 80 5 50 0 400 900 0 4294967000 905\n\
+         8 48 sdd 10 0 80 5 50 0 400 900 0 4294967000 905\n",
+        "8 0 sda 10 0 80 5 60 0 480 920 0 1105 925\n\
+         8 16 sdb 10 0 80 5 60 0 480 920 0 500100 925\n\
+         8 32 sdc 10 0 80 5 60 0 480 920 0 500 925\n\
+         8 48 sdd 10 0 80 5 60 0 480 920 0 499704 925\n",
+    );
+    write_exec(
+        &e.dir.join("bin/date"),
+        r#"#!/bin/sh
+case "$1:$(cat "$STUB_STATE/reads")" in
+    +%s%N:1) printf '1000000000\n' ;;
+    +%s%N:2) printf '2000000000\n' ;;
+    *) exec /bin/date "$@" ;;
+esac
+"#,
+    );
+    let o = e.run(&["w-2"], &[]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    let sda = block(&out, "sda");
+    assert!(sda.contains("1005 ms capped to 1000 ms"), "{out}");
+    assert!(sda.contains("busy 100.0%"), "{out}");
+    let sdc = block(&out, "sdc");
+    assert!(sdc.contains("io ms (field 13) wrapped"), "{out}");
+    assert!(sdc.contains("busy 79.6%"), "{out}");
+    for device in ["sdb", "sdd"] {
+        let b = block(&out, device);
+        assert!(b.contains("busy unread"), "{out}");
+        assert!(b.contains("500000 ms exceeds"), "{out}");
+        assert!(!b.contains("busy 100.0%"), "{out}");
+        assert!(!b.contains("wrapped"), "{out}");
+        assert!(b.contains("mean write 2.00 ms"), "{out}");
     }
 }
 

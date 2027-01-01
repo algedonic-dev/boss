@@ -651,6 +651,23 @@ case "$arc:$averdict" in
 esac
 rm -f "$alog"
 
+# Prepare the empty jump account before auditing recovery keys.
+jump_installer="${BOSS_GCP_CONVERGE_INFRA:-$(dirname "$0")/..}/gcp/install-recovery-kit-jump.sh"
+if [ "$ROOT_MODE" = 1 ] && [ -f "$jump_installer" ]; then
+    if bash "$jump_installer"; then
+        run_summary_field recovery_key_jump_account ready
+    else
+        run_summary_field recovery_key_jump_account unverified
+    fi
+fi
+# The recovery-key audit has its own report and filing rule. An absent
+# account or unpublished registry is unverified and does not stop converge.
+recovery_audit="${BOSS_GCP_CONVERGE_INFRA:-$(dirname "$0")/..}/gcp/audit-recovery-kit-keys.sh"
+if [ "$ROOT_MODE" = 1 ] && [ -f "$recovery_audit" ]; then
+    run_summary_field recovery_key_verdict unverified
+    timeout -k 5 25 bash "$recovery_audit" hub || true
+fi
+
 # IS THIS HOST'S STAMPED CALL ADMITTED? (design-doc bdc60b65, question
 # gcp-push; backlog 88379df3). The estate machine token is pushed here
 # every ten minutes by the cluster's boss-machine-token-push CronJob,

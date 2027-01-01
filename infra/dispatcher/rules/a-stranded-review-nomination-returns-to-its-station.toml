@@ -29,12 +29,11 @@
 # `built_by` has it stamped from the builder run first, so the station
 # pull's own-review exclusion keeps the builder out of the queue too.
 #
-# ONE ROUND IT RETURNS TO A NAME (be65f8ef, design 077a05c6 §4 #1): a
-# claim whose run closed with CHANGES at a head the hold has since moved
-# past — the repair is in — goes back to `ready` NOMINATED to the same
-# reviewer, so the re-review stays with whoever asked for the changes;
-# unless that reviewer is now the car's latest editor (L10), when it
-# goes back nobody's and the hold twin nominates another seat.
+# A CHANGES ITS REPAIR HAS ANSWERED (802e207d): a claim whose run closed
+# with CHANGES at a head the hold has since moved past goes back to
+# `ready` and nobody's, for any eligible seat's pull. From be65f8ef to
+# efe5454e it went back named to the reviewer who asked for the changes,
+# which kept every other eligible seat off it (car a4abddc8, 2026-12-25).
 #
 # A RELEASE ITS CAR HAS MOVED PAST (70192032): a claim whose run closed
 # with RELEASE at one head, on a car a later green holds at another, goes
@@ -62,9 +61,9 @@ held 7.6 to 13.9 h by a nominee that never claimed them, 40 of them
 named to the agent that built the car. It adds no routing beyond the
 return, which puts a nomination back in the state its station holds
 unplaced work in — `ready`, nobody's — for any admissible reviewer to
-pull, and claims nothing. One return keeps a name: a repaired CHANGES
-round goes back nominated to the reviewer who asked for the changes,
-unless that reviewer is now the car's latest editor (be65f8ef, L10).
+pull, and claims nothing. No return keeps a name (efe5454e): a repaired
+CHANGES round goes back nobody's too, and the claim door keeps the car's
+latest editor off it (L10).
 """
 version = 3
 station = "00b04483-90c6-46b9-b911-8e19d2a0b410"

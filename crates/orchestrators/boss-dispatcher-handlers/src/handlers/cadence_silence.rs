@@ -1329,7 +1329,7 @@ pub fn alarm_body(
         // The platform owner as the registry answers it, or nobody for
         // the jobs API to resolve from the kind's owner_role (3c23662d).
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": super::common::with_lane(Value::Object(metadata), InputChannel::Telemetry),
@@ -2723,7 +2723,7 @@ mod tests {
             "{title}"
         );
         assert!(title.starts_with("CADENCE SILENT:"), "{title}");
-        assert_eq!(body["priority"], json!("urgent"));
+        assert_eq!(body["priority"], json!("critical"));
         assert_eq!(body["metadata"]["expected_interval_minutes"], json!(5));
         assert_eq!(body["metadata"]["silent_for_minutes"], json!(6165));
         assert_eq!(
@@ -3601,7 +3601,7 @@ mod tests {
             posts[0]["metadata"]["unfinished_job"],
             json!(KILLED_AUDIT_RUN)
         );
-        assert_eq!(posts[0]["priority"], json!("urgent"));
+        assert_eq!(posts[0]["priority"], json!("critical"));
 
         let standing = json!({
             "id": "alarm-6aa6",

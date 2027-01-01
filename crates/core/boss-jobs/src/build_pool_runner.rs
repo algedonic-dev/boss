@@ -21,8 +21,9 @@
 //! separate act). The rows live in [`RUNNERS_FILE`]; its `switch` column
 //! is the one switch. A [`Runner`] is made only by
 //! [`Runner::from_checkout`], which reads that file and refuses every row
-//! whose switch is not `on`, so a caller holding a [`RunnerRow`] it set
-//! `on` in memory cannot make one (review 650f860c F2). Every row ships
+//! whose switch is not `on`, here and on the forge's main alike, so neither a
+//! [`RunnerRow`] set `on` in memory (review 650f860c F2) nor an edit that
+//! has not landed (review c284f71d A2) makes one. Every row ships
 //! `off`, and the boss-testing pin `the_pool_runners_ship_switched_off`
 //! holds them there and holds the boot wiring clear of the file, so
 //! turning a pool on is a reviewed car that changes that row and that pin.
@@ -35,6 +36,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::Command;
 use std::time::Instant;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -353,9 +355,9 @@ pub trait Settle {
 
 /// One robot, as the launcher must start it: `pull`, then `run` fed the
 /// brief `pull` printed, both in [`RobotCommand::environment`] and nothing
-/// else: the launcher clears its own environment first (`env_clear`), so
-/// no name the runner carries reaches a robot unless it is allowlisted
-/// (review 650f860c F3).
+/// else but the launcher's own mark of the start: the launcher clears its
+/// own environment first (`env_clear`), so no name the runner carries
+/// reaches a robot unless it is allowlisted (review 650f860c F3).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RobotCommand {
     pub attempt: u64,
@@ -435,6 +437,11 @@ pub trait Launch {
     /// receipt already shows it claimed nothing. An error is robots that
     /// could not be looked for at all.
     fn seen_running(&mut self, attempt: u64) -> Result<bool, String>;
+    /// Whether a start of any attempt is on record. Asked when the pool
+    /// has no journal: a new one counts attempts from the first again,
+    /// over the numbers those starts used (review 6f4c8d3b N3). No default
+    /// answer, because either one would be a guess.
+    fn holds_starts(&mut self) -> Result<bool, String>;
 }
 
 /// What one tick did. At most one robot starts per tick.
@@ -462,6 +469,9 @@ pub enum Tick {
         request: Uuid,
         age: TimeDelta,
         reason: String,
+        /// Whether a read failed, rather than answered that it is not
+        /// settled yet.
+        unread: bool,
     },
     /// The last pull claimed nothing and could be asked again `overdue`
     /// ago, but its robot is seen running. No claim counts that robot's
@@ -514,6 +524,10 @@ pub enum Tick {
     },
     Blocked(Block),
     StoreUnread(StoreError),
+    /// The pool has no journal, yet the launcher's record holds starts, so
+    /// the journal was lost. Nothing is reserved until a person restores
+    /// the journal that belongs to those starts.
+    JournalLost,
     /// Another writer moved the journal; nothing was started.
     Raced,
     /// The reservation stands committed but the robot did not start. It
@@ -528,6 +542,43 @@ pub enum Tick {
     },
 }
 
+impl Tick {
+    /// Whether this pass stopped on a read that failed, which is what
+    /// lengthens the wait before the next
+    /// ([`crate::build_pool_pause::Pause`]). Every tick is named, so a new
+    /// one has to say.
+    pub fn read_failed(&self) -> bool {
+        match self {
+            Self::StoreUnread(_)
+            | Self::RobotsUnread(_)
+            | Self::ReservationUnread
+            | Self::Held(Hold::AccountUnread | Hold::FeedUnread) => true,
+            Self::Unsettled { unread, .. } => *unread,
+            Self::Held(
+                Hold::WrongAccount
+                | Hold::AccountResting { .. }
+                | Hold::AccountOff
+                | Hold::AccountFull
+                | Hold::FeedFull
+                | Hold::Empty { .. }
+                | Hold::PriorPullUnread { .. }
+                | Hold::PriorPullRefused { .. },
+            )
+            | Self::Started { .. }
+            | Self::Settled { .. }
+            | Self::StillRunning { .. }
+            | Self::Resent { .. }
+            | Self::Limited { .. }
+            | Self::LimitUnread { .. }
+            | Self::Resting { .. }
+            | Self::Blocked(_)
+            | Self::JournalLost
+            | Self::Raced
+            | Self::LaunchFailed { .. } => false,
+        }
+    }
+}
+
 /// Why no runner was made for a pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NotOn {
@@ -539,6 +590,93 @@ pub enum NotOn {
     NoRow { pool: String },
     /// The pool's row is switched off.
     SwitchedOff { pool: String },
+    /// The checkout's row is `on`, and the forge's main holds another.
+    NotLanded { pool: String },
+}
+
+/// The estate file that spells the forge, as this binary was built with it:
+/// no edit of the checkout or of its remotes says who is asked for main.
+const ESTATE: &str = include_str!("../../../../infra/estate/estate.toml");
+const MAIN: &str = "refs/heads/main";
+/// How long one git command may take, in seconds, for `timeout`.
+const GIT_SECONDS: &str = "30";
+
+/// The company's own repository on the forge.
+fn company_forge() -> Result<String, String> {
+    let estate: toml::Table =
+        toml::from_str(ESTATE).map_err(|error| format!("estate.toml does not parse: {error}"))?;
+    let named = |key: &str| {
+        estate
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| format!("estate.toml names no {key}"))
+    };
+    Ok(format!(
+        "{}/{}",
+        named("forge_url")?,
+        named("forge_repository")?
+    ))
+}
+
+/// What git, run in `at`, printed. It never asks a person, never outlives
+/// [`GIT_SECONDS`], and reads no repository or object store that the
+/// caller's shell names instead.
+fn git(at: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("timeout");
+    command
+        .args(["--kill-after=5", GIT_SECONDS, "git", "-C"])
+        .arg(at)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(name);
+    }
+    let out = command
+        .output()
+        .map_err(|error| format!("git did not run: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed ({}): {}",
+            args.first().unwrap_or(&""),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|error| error.to_string())
+}
+
+/// The rows main holds at `forge` NOW, read without the checkout (reviews
+/// 4788418d and b21febf3 F1). Main's commit and the file come out of one
+/// fetch into an empty store made for this read. Git computes the id of
+/// each object it fetches from the object's own bytes, and trusts one it
+/// already holds: a checkout can hold other bytes under a true id, an empty
+/// store cannot. An address the caller's git settings send elsewhere is
+/// refused. Only this file's bytes are fetched, not the whole tree's.
+fn landed(forge: &str) -> Result<Vec<RunnerRow>, String> {
+    let store = tempfile::tempdir().map_err(|error| format!("no store to read into: {error}"))?;
+    let git = |args: &[&str]| git(store.path(), args);
+    let asked = git(&["ls-remote", "--get-url", forge])?;
+    if asked.trim_end() != forge {
+        return Err("git's settings send the forge's address elsewhere".into());
+    }
+    git(&["init", "--quiet", "--bare", "--template="])?;
+    git(&[
+        "fetch",
+        "--quiet",
+        "--depth=1",
+        "--filter=blob:none",
+        "--no-tags",
+        "--no-auto-gc",
+        forge,
+        MAIN,
+    ])?;
+    let text = git(&["cat-file", "blob", &format!("FETCH_HEAD:{RUNNERS_FILE}")])?;
+    parse_rows(&text).map_err(|error| format!("does not parse: {error:?}"))
 }
 
 #[derive(Clone, Copy)]
@@ -551,6 +689,8 @@ struct ObservedEnd {
 
 pub struct Runner {
     row: RunnerRow,
+    /// Where main was read, and is read again before each pass.
+    forge: String,
     /// The latest exit on a limit, or with its limit unread, that no pool
     /// reading has followed yet. Only a newer availability reading clears
     /// it.
@@ -562,22 +702,55 @@ impl Runner {
     /// The runner for `pool`, read out of `root`'s [`RUNNERS_FILE`] — the
     /// only way to make one, so the file's `switch` column is the one
     /// switch and no row set `on` in memory can start a robot (review
-    /// 650f860c F2). Every row not `on` is refused.
+    /// 650f860c F2). Every row not `on` is refused, and so is one that is
+    /// not the row the forge's main holds at this moment: switching a pool
+    /// on is a landed change, never an edit (review c284f71d A2) and never
+    /// what this checkout last fetched (review 4788418d F1). A forge that
+    /// does not answer makes no runner. The checkout's own `off` is read
+    /// first and needs nothing else, so an edit still stops one.
     pub fn from_checkout(root: &Path, pool: &str) -> Result<Self, NotOn> {
+        Self::read(root, pool, company_forge)
+    }
+
+    /// [`Runner::from_checkout`] with main read at `forge`, a fixture's
+    /// repository. Test-support only: nothing built for production may name
+    /// another forge.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_checkout_of(root: &Path, forge: &Path, pool: &str) -> Result<Self, NotOn> {
+        Self::read(root, pool, || Ok(forge.display().to_string()))
+    }
+
+    /// This runner's row, read again as it was read when it was made.
+    pub(crate) fn reread(&self, root: &Path) -> Result<RunnerRow, NotOn> {
+        Self::read(root, &self.row.pool, || Ok(self.forge.clone())).map(|now| now.row)
+    }
+
+    fn read(
+        root: &Path,
+        pool: &str,
+        forge: impl FnOnce() -> Result<String, String>,
+    ) -> Result<Self, NotOn> {
         let text =
             std::fs::read_to_string(root.join(RUNNERS_FILE)).map_err(|error| NotOn::Unread {
                 error: error.to_string(),
             })?;
-        let row = parse_rows(&text)
-            .map_err(NotOn::Rows)?
-            .into_iter()
-            .find(|row| row.pool == pool)
+        let named = |rows: Vec<RunnerRow>| rows.into_iter().find(|row| row.pool == pool);
+        let row = named(parse_rows(&text).map_err(NotOn::Rows)?)
             .ok_or_else(|| NotOn::NoRow { pool: pool.into() })?;
         if row.switch != Switch::On {
             return Err(NotOn::SwitchedOff { pool: row.pool });
         }
+        let unread = |why| NotOn::Unread {
+            error: format!("{RUNNERS_FILE} on the forge's main: {why}"),
+        };
+        let forge = forge().map_err(unread)?;
+        let main = landed(&forge).map_err(unread)?;
+        if named(main).as_ref() != Some(&row) {
+            return Err(NotOn::NotLanded { pool: row.pool });
+        }
         Ok(Self {
             row,
+            forge,
             limited_at: None,
             observed_end: None,
         })
@@ -621,6 +794,15 @@ impl Runner {
             Ok(saved) => saved,
             Err(error) => return Tick::StoreUnread(error),
         };
+        // A journal is committed before its first robot starts, so starts
+        // with no journal are a journal that was lost.
+        if saved.is_none() {
+            match launch.holds_starts() {
+                Ok(false) => {}
+                Ok(true) => return Tick::JournalLost,
+                Err(why) => return Tick::RobotsUnread(why),
+            }
+        }
         let journal = saved.clone().unwrap_or_else(|| PullJournal::new(identity));
 
         if let (Some(request), Some(reserved_at)) =
@@ -628,12 +810,14 @@ impl Runner {
         {
             let attempt = journal.attempt();
             let age = observe.now() - reserved_at;
-            let unsettled = |reason| Tick::Unsettled {
+            let stands = |reason, unread| Tick::Unsettled {
                 attempt,
                 request,
                 age,
                 reason,
+                unread,
             };
+            let unsettled = |reason| stands(reason, false);
             // A served pass begins before the tick. Keep the first observation
             // so a later pass can clear the reservation (review 2c95c371 F1).
             // A later start or an inconclusive read invalidates that floor.
@@ -668,7 +852,7 @@ impl Runner {
                 }
                 Answer::Receipt(receipt) => receipt,
                 Answer::AwaitingEnd => return awaiting_end(),
-                Answer::Unread(why) => return unsettled(why),
+                Answer::Unread(why) => return stands(why, true),
                 Answer::NoSelection | Answer::ClaimStillHeld => {
                     if launch.running(attempt) {
                         return unsettled("the pull's robot may still be running".into());
@@ -689,7 +873,7 @@ impl Runner {
                                 "the station's resend interval must be positive".into(),
                             );
                         }
-                        Err(why) => return unsettled(why),
+                        Err(why) => return stands(why, true),
                     };
                     let now = observe.now();
                     let Some(retry_at) = journal
@@ -863,5 +1047,17 @@ fn rest(
             None
         }
         _ => Some(since),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every shipped row is off, so nothing else asks for this address
+    /// before a pool is switched on.
+    #[test]
+    fn the_company_forge_is_the_estates_repository() {
+        let forge = super::company_forge().unwrap();
+        assert!(forge.starts_with("http"), "{forge}");
+        assert!(forge.ends_with("/boss.git"), "{forge}");
     }
 }

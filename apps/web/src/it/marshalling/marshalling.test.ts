@@ -3,6 +3,7 @@ import {
   answeredHours,
   constraintOf,
   drainHours,
+  fullFeedLines,
   joinSidings,
   longestWaits,
   overlapLine,
@@ -550,5 +551,43 @@ describe('waitText', () => {
   test('under a day reads in hours', () => {
     const w = { ...parseQueueAge(QUEUE_AGE).waits[1]!, waitingDays: 0.25 };
     expect(waitText(w)).toBe('6 h');
+  });
+});
+
+// f8ae2894, design 09bf454d Q3: a full feed still passes one urgent build,
+// and the page says whether the next one would pass.
+describe('what a full feed does to the next build', () => {
+  const lines = (feed: Record<string, unknown>) => {
+    const row = parseStationLoad({
+      data: [{
+        station: 'gates', kind: 'automation', depth: 3,
+        feed: {
+          limit: 6, count: 6, room: 0, may_start: false, fed_by: ['build'], unread: [],
+          read_at: '2026-12-01T13:51:19Z', ...feed,
+        },
+      }],
+    })[0];
+    if (row === undefined || row.feed === null) throw new Error('the row carries its feed');
+    return fullFeedLines(row.feed);
+  };
+  const waits = 'A new build or repair waits until there is room';
+
+  test('says an urgent build may start while the one urgent place is free', () => {
+    expect(lines({ urgent_pass: { held_by: null } })).toEqual([waits, 'One urgent build may still start']);
+  });
+  test('names the run that has the urgent place', () => {
+    expect(lines({ urgent_pass: { held_by: '9078241f-157b-4bc3-89f8-46009e2efd25' } })).toEqual([
+      waits, 'No urgent build may start either: run 9078241f has the one urgent place',
+    ]);
+  });
+  test('never reads an unserved holder as a free place', () => {
+    expect(lines({})).toEqual([waits, 'Whether an urgent build may start was not reported']);
+  });
+  test('gives no urgent place at a limit of 0', () => {
+    expect(lines({ limit: 0, urgent_pass: { held_by: null } })).toEqual([waits, 'No urgent build may start either']);
+  });
+  test('refuses nothing at a limit no station feeds, and says nothing of an open feed', () => {
+    expect(lines({ fed_by: [] })).toEqual(['At its limit; nothing is refused']);
+    expect(lines({ may_start: true, room: 1, count: 5 })).toEqual([]);
   });
 });

@@ -42,6 +42,10 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
+
+use crate::dispatch_launch::{StopOnDrop, stop_group};
 
 /// The script the act runs, relative to the main checkout.
 pub(crate) const SCRIPT: &str = "infra/dev/dev-session.sh";
@@ -147,15 +151,14 @@ pub(crate) fn note(s: &Start<'_>) -> Value {
 }
 
 /// `$BOSS_DEV_ROOT`, `/work` when it is unset.
-fn dev_root() -> PathBuf {
+pub(crate) fn dev_root() -> PathBuf {
     std::env::var_os("BOSS_DEV_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/work"))
 }
 
-/// Run `<dev_root>/boss/infra/dev/dev-session.sh --detached <option>` with
-/// no terminal, handing it the same `BOSS_DEV_ROOT` it was found under.
-pub(crate) async fn launch(dev_root: &Path, option: &str) -> Result<Launched> {
+/// `<dev_root>/boss/infra/dev/dev-session.sh <args>` with no terminal, handed the same `BOSS_DEV_ROOT` it was found under.
+fn menu(dev_root: &Path, args: &[&str]) -> Result<tokio::process::Command> {
     let script = crate::factory::main_checkout(Some(dev_root.into())).join(SCRIPT);
     if !script.is_file() {
         bail!(
@@ -165,19 +168,89 @@ pub(crate) async fn launch(dev_root: &Path, option: &str) -> Result<Launched> {
             script.display()
         );
     }
-    let out = tokio::process::Command::new("bash")
-        .arg(&script)
-        .args(["--detached", option])
+    let mut menu = tokio::process::Command::new("bash");
+    menu.arg(&script)
+        .args(args)
         .env("BOSS_DEV_ROOT", dev_root)
         .stdin(Stdio::null())
+        .kill_on_drop(true);
+    Ok(menu)
+}
+
+fn said(code: std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> Launched {
+    Launched {
+        code: code.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(stdout).to_string(),
+        stderr: String::from_utf8_lossy(stderr).to_string(),
+    }
+}
+
+/// Run the menu once and wait for it.
+pub(crate) async fn launch(dev_root: &Path, args: &[&str]) -> Result<Launched> {
+    let out = menu(dev_root, args)?
         .output()
         .await
-        .with_context(|| format!("running {}", script.display()))?;
-    Ok(Launched {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-    })
+        .with_context(|| format!("running {SCRIPT}"))?;
+    Ok(said(out.status, &out.stdout, &out.stderr))
+}
+
+/// [`launch`], unless `ended` answers first: then the menu is stopped with
+/// every shell it started, and `Err` is what `ended` said. The menu starts a
+/// session from a shell of its own, so ending the one process would leave that
+/// shell to start it later (review ba9a6eda F1). A session tmux already made
+/// is the tmux server's, outside this group, and stays.
+pub(crate) async fn launch_until(
+    dev_root: &Path,
+    args: &[&str],
+    ended: impl Future<Output = String>,
+) -> Result<std::result::Result<Launched, String>> {
+    let mut child = menu(dev_root, args)?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("running {SCRIPT}"))?;
+    let leader = child.id();
+    let mut group = StopOnDrop(leader);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+    let answered = async {
+        let (code, _, _) = tokio::try_join!(
+            child.wait(),
+            read_all(&mut stdout, &mut out),
+            read_all(&mut stderr, &mut err)
+        )?;
+        std::io::Result::Ok(code)
+    };
+    let end = tokio::select! {
+        code = answered => Ok(code),
+        why = ended => Err(why),
+    };
+    let answer = match end {
+        Ok(code) => Ok(said(code.context("waiting for the menu")?, &out, &err)),
+        Err(why) => {
+            let stop = stop_group(&mut child, leader, STOP_GRACE).await;
+            Err(match stop["signal_error"].as_str() {
+                Some(e) => format!("{why}, and stopping the menu failed ({e})"),
+                None => why,
+            })
+        }
+    };
+    group.0 = None;
+    Ok(answer)
+}
+
+/// How long the menu's shells get to end on TERM before they are killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+async fn read_all(
+    from: &mut Option<impl tokio::io::AsyncRead + Unpin>,
+    to: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if let Some(from) = from {
+        from.read_to_end(to).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn run(agent: Agent, why: &str) -> Result<()> {
@@ -190,7 +263,7 @@ pub(crate) async fn run(agent: Agent, why: &str) -> Result<()> {
     let spellings = crate::factory::registered(&http, target.actor).await?;
     let session = crate::factory::record_session(&http, target.actor, &spellings).await?;
 
-    let launched = launch(&dev_root(), target.option).await?;
+    let launched = launch(&dev_root(), &["--detached", target.option]).await?;
     eprint!("{}", launched.stderr);
     let now = boss_clock_client::wall_now();
     let key = record_key(now);
@@ -404,7 +477,7 @@ mod tests {
             &dir.join("dev-session.sh"),
             "#!/usr/bin/env bash\n[ -t 0 ] && echo tty\necho \"args $*\"\necho \"root $BOSS_DEV_ROOT\"\necho \"codex 4242\"\necho said >&2\nexit 0\n",
         );
-        let l = launch(&root, "2").await.unwrap();
+        let l = launch(&root, &["--detached", "2"]).await.unwrap();
         assert_eq!(l.code, 0);
         assert_eq!(
             l.stdout,
@@ -414,7 +487,10 @@ mod tests {
         assert_eq!(launched_pid(&l.stdout, "codex").as_deref(), Some("4242"));
 
         let empty = boss_testing::scratch_dir("session-start-no-menu");
-        let e = launch(&empty, "5").await.err().expect("refused");
+        let e = launch(&empty, &["--detached", "5"])
+            .await
+            .err()
+            .expect("refused");
         assert!(format!("{e:#}").contains("nothing started"), "{e:#}");
 
         let src = tree("crates/orchestrators/boss-cli/src/session_start.rs");

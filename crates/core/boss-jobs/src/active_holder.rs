@@ -177,6 +177,10 @@ pub fn declared_executor(
     let slug = spec_slug?;
     let step = pinned.steps.iter().find(|s| s.title == slug)?;
     match step.audience.as_ref()? {
+        // A bound audience (`{metadata.decider}`, backlog 65396fb4) names
+        // whoever the FILER wrote on the packet — not the protocol — so
+        // it grants no one the claim-for this declaration carries.
+        a @ crate::audience::Audience::Individual(_) if a.bound_field().is_some() => None,
         crate::audience::Audience::Individual(id) => named(Some(id)).map(str::to_string),
         _ => None,
     }
@@ -315,8 +319,15 @@ mod tests {
                 step("review", Some(Audience::Role("platform-admin".into()))),
                 step("blank", Some(Audience::Individual(" ".into()))),
                 step("plain", None),
+                step(
+                    "bound",
+                    Some(Audience::Individual("{metadata.decider}".into())),
+                ),
             ],
         );
+        // Bound to a packet field (65396fb4): the filer named them, the
+        // protocol did not, so no claim-for comes with it.
+        assert_eq!(declared_executor(&row, Some("bound")), None);
         assert_eq!(
             declared_executor(&row, Some("run")),
             Some("automation:boss-step".into())

@@ -52,6 +52,7 @@ use boss_policy_client::CurrentUser;
 use boss_policy_client::coverage::{self, Key, Person, TIER_COUNTS_PATH, WorkflowFacts};
 use boss_policy_client::engine::PolicyEngine;
 use boss_policy_client::port::PolicyRepository;
+use boss_policy_client::role_reader::RegistryRoles;
 use boss_policy_client::types::{AccessTier, UserOverride};
 
 /// The path this router answers.
@@ -85,6 +86,16 @@ pub trait CoverageSources: Send + Sync {
     async fn keys(&self) -> Result<Vec<Key>, String>;
     /// The active workflows.
     async fn workflows(&self) -> Result<Vec<WorkflowFacts>, String>;
+    /// One packet, whole, for the door a signed change is written through
+    /// (`crate::signed_change`). `None` when there is no such packet.
+    async fn packet(&self, _id: uuid::Uuid) -> Result<Option<Value>, String> {
+        Err("reads no packet".into())
+    }
+    /// The role the registries give `actor` now, for the same door: agents,
+    /// automations and active people, which [`Self::roster`] is a part of.
+    async fn role_of(&self, _actor: &str) -> Result<Option<String>, String> {
+        Err("reads no role".into())
+    }
 }
 
 pub struct CoverageApiState<R: PolicyRepository> {
@@ -296,6 +307,13 @@ impl HttpCoverageSources {
     }
 
     async fn get(&self, url: &str) -> Result<Value, String> {
+        self.find(url)
+            .await?
+            .ok_or_else(|| format!("GET {url} answered 404 Not Found"))
+    }
+
+    /// [`Self::get`], with a 404 read as "there is none".
+    async fn find(&self, url: &str) -> Result<Option<Value>, String> {
         let resp = self
             .http
             .get(url)
@@ -304,11 +322,15 @@ impl HttpCoverageSources {
             .await
             .map_err(|e| format!("GET {url}: {}", with_causes(&e)))?;
         let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !status.is_success() {
             return Err(format!("GET {url} answered {status}"));
         }
         resp.json()
             .await
+            .map(Some)
             .map_err(|e| format!("GET {url} answered no JSON: {e}"))
     }
 }
@@ -425,6 +447,24 @@ impl CoverageSources for HttpCoverageSources {
             .into_iter()
             .map(|w| serde_json::from_value(w).map_err(|e| format!("GET /api/workflows row: {e}")))
             .collect()
+    }
+
+    async fn packet(&self, id: uuid::Uuid) -> Result<Option<Value>, String> {
+        self.find(&format!("{}/api/jobs/{id}", self.jobs_base))
+            .await
+    }
+
+    async fn role_of(&self, actor: &str) -> Result<Option<String>, String> {
+        let (jobs, people) = (&self.jobs_base, &self.people_base);
+        let roles = RegistryRoles::from_sources(
+            self.get(&format!("{jobs}/api/agents")).await?,
+            self.get(&format!("{jobs}/api/agents/automations")).await?,
+            self.get(&format!("{people}/api/people?status=active"))
+                .await?,
+        )
+        .map_err(|e| e.to_string())?;
+        let record = roles.lookup(actor).map_err(|e| e.to_string())?;
+        Ok(record.and_then(|r| r.role))
     }
 }
 
@@ -894,5 +934,73 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The signed-change door's two reads, over the wire. A packet that is
+    /// not there is `None`; a service that errors, or answers half a list,
+    /// is an error and never `None`.
+    #[tokio::test]
+    async fn the_signed_change_reads_tell_absent_from_unreadable() {
+        let row = |id: &str, role: &str| json!({"id": id, "role": role, "aliases": [], "status": "active"});
+        let list = |row: Value, total: u32| json!({"data": [row], "total": total});
+        let there = uuid::Uuid::from_u128(1);
+        let broken = uuid::Uuid::from_u128(2);
+        let serve = |agents: u32| async move {
+            let app = Router::new()
+                .route(
+                    "/api/jobs/{id}",
+                    get(
+                        move |axum::extract::Path(id): axum::extract::Path<uuid::Uuid>| async move {
+                            match id {
+                                id if id == there => Json(json!({"id": id})).into_response(),
+                                id if id == broken => StatusCode::BAD_GATEWAY.into_response(),
+                                _ => StatusCode::NOT_FOUND.into_response(),
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/api/agents",
+                    get(move || async move { Json(list(row("agent-a", "builder"), agents)) }),
+                )
+                .route(
+                    "/api/agents/automations",
+                    get(move || async move {
+                        Json(list(row("automation:reader", "audit-readonly"), 1))
+                    }),
+                )
+                .route(
+                    "/api/people",
+                    get(move || async move { Json(json!([row("emp-a", "month-closer")])) }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            HttpCoverageSources::with_timeout(
+                base.clone(),
+                base,
+                std::time::Duration::from_secs(30),
+            )
+        };
+
+        let sources = serve(1).await;
+        assert_eq!(sources.packet(there).await, Ok(Some(json!({"id": there}))));
+        assert_eq!(sources.packet(uuid::Uuid::from_u128(3)).await, Ok(None));
+        let err = sources.packet(broken).await.unwrap_err();
+        assert!(err.contains("502"), "{err}");
+        for (who, role) in [
+            ("agent-a", Some("builder")),
+            ("automation:reader", Some("audit-readonly")),
+            ("emp-a", Some("month-closer")),
+            ("emp-nobody", None),
+        ] {
+            assert_eq!(
+                sources.role_of(who).await,
+                Ok(role.map(String::from)),
+                "{who}"
+            );
+        }
+        let err = serve(2).await.role_of("emp-a").await.unwrap_err();
+        assert!(err.contains("incomplete"), "{err}");
     }
 }

@@ -280,7 +280,9 @@ where
 /// One follow-up as it is appended: the filing whole — its title, its
 /// priority and subject when given, and every metadata key it carried —
 /// copied, not summarised, because an entry is the only place on the
-/// packet the follow-up's own words live.
+/// packet the follow-up's own words live. Its priority is the one a fresh
+/// filing would send (`job::filed_priority`): a decimal token as its
+/// number, any other as typed (review 48d91cdd F1).
 pub(crate) fn entry(
     title: &str,
     priority: Option<&str>,
@@ -289,7 +291,7 @@ pub(crate) fn entry(
 ) -> Value {
     let mut e = json!({ "title": title, "metadata": md });
     if let Some(p) = priority {
-        e["priority"] = json!(p);
+        e["priority"] = crate::job::filed_priority(p);
     }
     if let Some(s) = subject_id {
         e["subject_id"] = json!(s);
@@ -500,16 +502,41 @@ pub(crate) async fn write(
 
 /// PURE: the line a follow-up owes when the priority it asked is not the
 /// item's, or `None` when it asked none or asked what the item holds.
-/// Both are read as served, word or number, and spelt alike (design
-/// 67f17da0 D3, 2026-12-08), so an item served `800` already holds a
-/// follow-up's `urgent`.
+/// Both are read as served, word, number or band name, and spelt alike
+/// (design 67f17da0 D3/D4), so an item served `800` already holds a
+/// follow-up's `urgent` and its `critical`, and one served `500` its
+/// `high`. A band name is said as the operator typed it, with the number
+/// it reads as.
+///
+/// An asked priority nothing reads is NAMED (review c74399ea A1,
+/// 2026-12-17): no server reads a follow-up's priority — the entry copies
+/// it into the log — so this line is the only place it can be seen, and
+/// it was dropped here in silence, as `high` was until the reader took
+/// band names.
 fn priority_differs(id: &str, asked: &Value, held: &Value) -> Option<String> {
-    let asked = boss_core::priority::spelt(asked)?;
+    if asked.is_null() {
+        return None;
+    }
+    let typed = asked
+        .as_str()
+        .map_or_else(|| asked.to_string(), str::to_string);
     let held = boss_core::priority::spelt(held).unwrap_or_else(|| "?".into());
-    (asked != held).then(|| {
+    let Some(reads) = boss_core::priority::spelt(asked) else {
+        return Some(format!(
+            "\n  the follow-up asked `{typed}`, which is no priority (a number 0..={}, a band's \
+             name or a stored word), and was logged as typed; the item is {held}",
+            boss_core::priority::MAX
+        ));
+    };
+    (reads != held).then(|| {
+        let said = if typed == reads {
+            reads.clone()
+        } else {
+            format!("{typed} ({reads})")
+        };
         format!(
-            "\n  the follow-up asked {asked}; the item is {held} — `boss job priority {id} \
-             {asked} --why …` moves it"
+            "\n  the follow-up asked {said}; the item is {held} — `boss job priority {id} \
+             {typed} --why …` moves it"
         )
     })
 }
@@ -543,6 +570,57 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("boss job priority f4b0ad41 urgent"), "{said}");
+    }
+
+    /// Review c74399ea A1 (2026-12-17): `boss job file --priority high`
+    /// that lands as a follow-up is judged against the item, as a fresh
+    /// filing of `high` would have been stored at 500 (D4). It was read
+    /// through a reader that knew no band names, so the note was dropped
+    /// in silence. And an asked priority nothing reads is named, never
+    /// dropped: no server reads a follow-up's, so this line is the only
+    /// place it can be seen.
+    #[test]
+    fn a_follow_up_asking_a_band_name_or_nonsense_is_never_dropped() {
+        let id = "f4b0ad41";
+        assert_eq!(priority_differs(id, &json!("high"), &json!(500)), None);
+        assert_eq!(priority_differs(id, &json!("critical"), &json!(800)), None);
+        let said = priority_differs(id, &json!("high"), &json!(200)).expect("they differ");
+        assert!(
+            said.contains("the follow-up asked high (500); the item is standard"),
+            "{said}"
+        );
+        assert!(said.contains("boss job priority f4b0ad41 high"), "{said}");
+        let said = priority_differs(id, &json!("loud"), &json!(200)).expect("unreadable");
+        assert!(
+            said.contains("the follow-up asked `loud`, which is no priority"),
+            "{said}"
+        );
+    }
+
+    /// Review 48d91cdd F1 (2026-12-18): `boss job file --priority 650`
+    /// that joins an item as a follow-up was logged as the STRING "650",
+    /// which no priority reader takes, so the note told the filer a
+    /// number the help offers was no priority. The entry carries a
+    /// decimal token as the number it is; any other token stays the text
+    /// typed, so a band name or word is logged as the operator said it.
+    #[test]
+    fn a_follow_up_filed_with_a_number_is_logged_and_judged_as_that_number() {
+        let id = "f4b0ad41";
+        let e = entry("t", Some("650"), None, &json!({}));
+        assert_eq!(e["priority"], json!(650), "{e}");
+        let said = priority_differs(id, &e["priority"], &json!(500)).expect("they differ");
+        assert!(!said.contains("no priority"), "{said}");
+        assert!(said.contains("boss job priority f4b0ad41 650"), "{said}");
+        assert_eq!(
+            priority_differs(
+                id,
+                &entry("t", Some("650"), None, &json!({}))["priority"],
+                &json!(650)
+            ),
+            None
+        );
+        let e = entry("t", Some("high"), None, &json!({}));
+        assert_eq!(e["priority"], json!("high"), "{e}");
     }
 
     #[test]

@@ -20,7 +20,7 @@ label = "Approval"
 category = "platform"
 subject_kinds = ["custom"]
 owning_team = "platform"
-description = "A second set of eyes, or an answer to a question, as a packet of its own (David, 2026-08-14: \"a small but useful sub-job protocol ... it just encodes some data from another person into the job\"). Anyone — human or agent — who needs a decision they should not make alone opens one of these instead of guessing, staging a note somewhere unread, or completing a step on someone else's behalf. It exists because the alternative kept being invisible: a question parked in job metadata is only found by opening the job. This lands in the answerer's queue like any other work. Delegable: a `delegate-subjob` step naming `subworkflow: approval` spawns one and pauses until it closes, and the verdict is written back into the parent step as `subjob_outcome`. The decide step is an `answer-question` step so it renders the asker's markdown context beside the question and its proposed answer, rather than a bare metadata form."
+description = "A second set of eyes, or an answer to a question, as a packet of its own (David, 2026-08-14: \"a small but useful sub-job protocol ... it just encodes some data from another person into the job\"). Anyone — human or agent — who needs a decision they should not make alone opens one of these instead of guessing, staging a note somewhere unread, or completing a step on someone else's behalf. It exists because the alternative kept being invisible: a question parked in job metadata is only found by opening the job. This lands in the answerer's queue like any other work. It names who decides when it is filed (`boss job file --kind approval --decider <person>`), so a `delegate-subjob` step cannot open one: the rule that opens a delegated packet names no decider, and admission refuses it. The decide step is an `answer-question` step so it renders the asker's markdown context beside the question and its proposed answer, rather than a bare metadata form."
 metadata = { owner = "00b04483-90c6-46b9-b911-8e19d2a0b410", department = "it", owner_role = "platform-admin" }
 
 [[workflow.step]]
@@ -30,11 +30,20 @@ ready_when = "true"
 title_template = "Asked"
 metadata_defaults = { trigger_kind = "operator", trigger_name = "someone-asks" }
 
+# WHO DECIDES is named at filing, on the packet's `decider` field, and
+# the decide step opens put to them (backlog 65396fb4). Until this was
+# declared the step had no audience at all: approval 06c7bef9 sat 48
+# minutes on 2026-12-14 in the role queue no desk reads, and was answered
+# four minutes after someone was nominated by hand. The bound audience
+# makes admission refuse a filing that names no one, a machine, an actor
+# no registry holds, or the filer itself (crates/core/boss-jobs/src/
+# bound_audience.rs); `boss job file --decider <id>` fills the field.
 [[workflow.step]]
 title = "decide"
 kind = "answer-question"
 ready_when = "steps.asked.done"
 title_template = "Answer the question"
+audience = { individual = "{metadata.decider}" }
 metadata_defaults = { notify_on_done = true }
 fields = [
   { name = "verdict", field_type = "approved|declined|answered", required = true },

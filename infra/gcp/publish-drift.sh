@@ -616,7 +616,9 @@ if [ "$MODE" = "--file-held" ] && { [ "${#HELD_AHEAD[@]}" -gt 0 ] || [ "${#EQUAL
         say "cannot answer: the known-answer read (GET /api/jobs?kind=ops-request) did not show the request this run answers, so a listing of publish-a-protocol packets could not be trusted to be whole — nothing filed (packet ${OPS_REQUEST_ID:-none}). $(head -c 300 "$TMP/api.err" | tr '\n' ' ')"
         exit 75
     fi
-    # Every publish-a-protocol packet, every status, every page.
+    # Read every page. A closed request explicitly replaced at the
+    # superseded terminal no longer stands for these bytes. An open
+    # request or a closed decision still does (design d5dd2720).
     : > "$TMP/asked.tsv"
     offset=0
     while :; do
@@ -638,7 +640,15 @@ if [ "$MODE" = "--file-held" ] && { [ "${#HELD_AHEAD[@]}" -gt 0 ] || [ "${#EQUAL
         case "${rows:-x}:${total:-x}" in
             *[!0-9:]*|:*|*:) say "cannot answer: the publish-a-protocol listing answered a page at offset $offset that is not rows (no data array of jobs with ids, or no total) — nothing filed (packet ${OPS_REQUEST_ID:-none})"; exit 75 ;;
         esac
-        if ! jq -r '.data[] | select((.metadata.registry // "workflow") == "workflow") | [.id, (.status // ""), (.metadata.protocol_kind // ""), (.metadata.spec_sha256 // "")] | @tsv' \
+        if ! jq -r '
+            def replaced_request:
+                .status == "closed" and .metadata.outcome == "superseded"
+                and (.metadata.superseded_by | type == "string" and length > 0);
+            .data[]
+            | select((.metadata.registry // "workflow") == "workflow")
+            | select(replaced_request | not)
+            | [.id, (.status // ""), (.metadata.protocol_kind // ""), (.metadata.spec_sha256 // "")]
+            | @tsv' \
             "$TMP/page.json" >> "$TMP/asked.tsv" 2>"$TMP/page.err"; then
             say "cannot answer: the publish-a-protocol page at offset $offset could not be read as rows ($(head -c 200 "$TMP/page.err" | tr '\n' ' ')) — nothing filed (packet ${OPS_REQUEST_ID:-none})"
             exit 75

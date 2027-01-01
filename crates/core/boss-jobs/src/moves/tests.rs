@@ -23,6 +23,7 @@ fn closed(f: Facts) -> Facts {
 fn snapshot(places: &[(&str, &'static str)], known: &[(&str, Facts)]) -> Snapshot {
     Snapshot {
         dispatch: BTreeMap::new(),
+        settling: BTreeSet::new(),
         places: places.iter().map(|(p, r)| ((*p).to_string(), *r)).collect(),
         facts: known
             .iter()
@@ -1002,6 +1003,48 @@ fn a_car_that_closes_in_the_shed_leaves_by_its_terminal_not_aboard_its_train() {
         .collect();
     assert_eq!(rows, [("car-1", Some("shed"), None, None)]);
     assert_eq!(described_ids(&out), ["car-1"], "its terminal is read back");
+}
+
+/// A CAR READ BETWEEN ITS PROOF AND ITS CLOSE HAS NOT MOVED (backlog
+/// c7b94734): it keeps the shed for that reading, rides nothing, and
+/// leaves once, by its terminal, when the close is read.
+#[test]
+fn a_car_read_between_its_proof_and_its_close_leaves_the_shed_once() {
+    let car = facts("ship-a-change", Some("fix/x"), &[]);
+    let train = closed(facts("pr-train", None, &[(CARRIES, "car-1")]));
+    let known = [("car-1", car.clone()), ("train-1", train.clone())];
+    let at_arrivals = [("train-1", "arrivals")];
+    let first = Baseline {
+        cursor: 1,
+        snapshot: snapshot(&[("car-1", "shed"), ("train-1", "arrivals")], &known),
+    };
+    let half = Tick {
+        head: 2,
+        causes: vec![cause(2, "car-1", "jobs.job.updated")],
+        truncated: false,
+        snapshot: Snapshot {
+            settling: BTreeSet::from(["car-1".to_string()]),
+            ..snapshot(&at_arrivals, &known)
+        },
+    };
+    let (kept, read) = advance(Some(&first), half);
+    assert_eq!(read, Reading::Moves(vec![]), "nothing crossed yet");
+    assert_eq!(kept.snapshot.place("car-1"), Where::At("shed"));
+
+    let done = Tick {
+        head: 3,
+        causes: vec![cause(3, "car-1", "jobs.job.closed")],
+        truncated: false,
+        snapshot: snapshot(&at_arrivals, &[("car-1", closed(car)), ("train-1", train)]),
+    };
+    let (_, Reading::Moves(rows)) = advance(Some(&kept), done) else {
+        panic!("the close is judged");
+    };
+    let ends: Vec<_> = rows
+        .iter()
+        .map(|m| (m.packet.as_str(), m.from.as_deref(), m.to.as_deref()))
+        .collect();
+    assert_eq!(ends, [("car-1", Some("shed"), None)]);
 }
 
 /// A HAND-OFF WHERE THE PACKET STOOD IS NO MOVE (backlog 47880c86): a

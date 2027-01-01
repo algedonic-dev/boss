@@ -18,6 +18,7 @@ fn the_machine_activity_rows_declare_the_reviewed_group() {
         "maintenance-cluster-watchdog",
         "maintenance-codebase-metrics",
         "maintenance-conservation-invariants",
+        "maintenance-database-integrity",
         "maintenance-dev-scratch-reclaim",
         "maintenance-disk-floor-sweep",
         "maintenance-estate-observe-host",

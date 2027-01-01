@@ -284,7 +284,7 @@ async fn a_body_that_differs_from_the_admitted_packet_in_any_field_the_caller_se
             b["metadata"]["parent_step_id"] = "parent-step-2".into()
         }),
         ("partition", |b| b["simulated"] = true.into()),
-        ("priority", |b| b["priority"] = "urgent".into()),
+        ("priority", |b| b["priority"] = "critical".into()),
         ("tags", |b| b["tags"] = serde_json::json!(["hand-filed"])),
         ("owner_id", |b| b["owner_id"] = "emp-someone-else".into()),
     ];

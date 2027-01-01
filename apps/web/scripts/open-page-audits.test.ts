@@ -75,7 +75,7 @@ describe('the roster is the catalog', () => {
     expect(by.has('/ux/support')).toBe(false);
     expect(by.get('/watchlist')).toBe('sales');
     expect(by.get('/finance/vendors')).toBe('finance');
-    expect(by.get('/engineering/design')).toBe('it');
+    expect(by.get('/engineering/architecture')).toBe('it');
     // The /it spelling of a hosted page is no route at all now.
     expect(by.has('/it/design')).toBe(false);
     // f7f515ee: retiring Views removes it from the audit march too;

@@ -108,7 +108,7 @@ impl ViewsRepo for PgViewsRepo {
         // Reject a malformed filter before it reaches storage, so it
         // fails for its author rather than for whoever opens it later.
         refuse_unstorable(Some(owner_id), input)?;
-        filter::compile(&input.filter)?;
+        filter::check(&input.filter, input.source)?;
         let sql = format!(
             "INSERT INTO views (id, owner_id, title, source, filter, columns, layout, visibility) \
              VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, $7) RETURNING {COLS}"
@@ -134,7 +134,7 @@ impl ViewsRepo for PgViewsRepo {
         input: &ViewInput,
     ) -> Result<View, ViewsError> {
         refuse_unstorable(None, input)?;
-        filter::compile(&input.filter)?;
+        filter::check(&input.filter, input.source)?;
         // `owner_id` is a WHERE term, never a SET term: it scopes the
         // update to a View this caller owns and cannot transfer
         // ownership. Shared means readable, not writable.

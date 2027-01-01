@@ -490,7 +490,7 @@ pub(crate) fn red_train_alert_body(tid: &str, alert: &RedTrainAlert, owner: &str
         "owner_id": owner,
         "status": "open",
         "tags": [],
-        "priority": "urgent",
+        "priority": "critical",
         "metadata": {
             "title": alert.title,
             "train_alert": tid,

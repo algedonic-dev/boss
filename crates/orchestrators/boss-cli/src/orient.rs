@@ -403,7 +403,10 @@ fn queued_lane(
         })
         .and_then(|_| {
             rows.iter()
-                .map(|(_, place)| *place)
+                .map(|(g, place)| {
+                    let tie = boss_jobs::gate_move::tie_breaker(&id(g), &g["metadata"]);
+                    place.map(|place| (place, tie))
+                })
                 .collect::<Option<Vec<_>>>()
         });
     let mut out = vec![gate_queue_pressure_line(crate::gate::gate_queue_age(
@@ -1124,11 +1127,12 @@ pub(crate) fn rebased_flakes(gate_runs: &[Value]) -> BTreeMap<String, usize> {
     };
     // Every closed run of a branch, oldest first — the builder's too, so
     // a builder's gate BETWEEN two dock re-gates breaks the pair: the
-    // change may have moved there.
+    // change may have moved there. A measurement is no gate of the change.
     let mut by_branch: BTreeMap<String, Vec<(String, &Value)>> = BTreeMap::new();
     for r in gate_runs
         .iter()
         .filter(|r| r.get("status").and_then(Value::as_str) == Some("closed"))
+        .filter(|r| !boss_jobs::stranded::is_measurement(&r["metadata"]))
     {
         let Some(branch) = md(r, "branch") else {
             continue;
@@ -1238,13 +1242,12 @@ fn held_greens(gate_runs: &[Value], car_branches: &BTreeSet<String>) -> Vec<(Str
 ///
 /// Each line carries what the operator's next move needs: the branch,
 /// the packet, how long nobody has held it, whether a car is owed, and
-/// the verb that recovers it. The recovery carries no `--park-*` flag on
-/// purpose — a re-gate REUSES the open packet (`reusable_packet`) and an
-/// empty `ParkIntent` stamps nothing, so the `park_*` keys already on
-/// the packet survive; only a branch that has LANDED has them cleared
-/// (610537b2). Pinned by gate.rs's
-/// `a_bare_regate_stamps_nothing_so_a_reused_packets_intent_survives`,
-/// because this is advice a tired operator will follow verbatim.
+/// the verb that recovers it. A re-gate REUSES the open packet
+/// (`reusable_packet`), but what it submits is this command's own car
+/// text and nothing the packet had saved (`gate::submitted_park`). So
+/// where a car is owed the recovery asks for that text again and names
+/// where it is still readable (backlog 94b19ac0): this is advice a tired
+/// operator will follow verbatim, and the bare verb filed no car.
 ///
 /// IT CARRIES `--rebase`, AND A LANDED PLACE GETS NO RECOVERY AT ALL
 /// (backlog e9cdd83f, 2026-09-24). The bare verb this line printed was
@@ -1265,6 +1268,12 @@ fn held_greens(gate_runs: &[Value], car_branches: &BTreeSet<String>) -> Vec<(Str
 /// for gate-run 8c2f644a and `boss gate` refused it for exactly that
 /// reason; such a place gets the withdraw door instead, and the settle
 /// that withdraws it on its own (8d7d0a2b).
+fn unsubmitted_filing_report(run: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let packet = run.get("id")?.as_str()?;
+    let line = crate::gate::unsubmitted_filing_line(run, packet, now)?;
+    Some(format!("    {}  {line}", md_str(run, "branch")))
+}
+
 fn abandoned_report(
     places: &[AbandonedPlace],
     landed: &BTreeMap<String, String>,
@@ -1274,7 +1283,7 @@ fn abandoned_report(
         return Vec::new();
     }
     let mut out = vec![format!(
-        "\n  ABANDONED IN THE QUEUE — {} queued gate-run(s) NO PROCESS HOLDS. A queued \
+        "\n  ABANDONED IN THE QUEUE — {} legacy queued gate-run(s) NO PROCESS HOLDS. A queued \
          run is launched by the `--wait` process holding its place, so a waiter that \
          died leaves an open packet with no Job and nothing to start it (76d41004):",
         places.len()
@@ -1287,7 +1296,7 @@ fn abandoned_report(
             // it is stranded.
             None => format!("idle unknown — an unreadable queued_at ({})", p.queued_at),
         };
-        let owed = if p.park_intent {
+        let owed = if p.owed_car.is_some() {
             "  (park intent stamped — a car is owed on green)"
         } else {
             ""
@@ -1325,11 +1334,20 @@ fn abandoned_report(
                 crate::train::ORPHAN_GATE_RUN_MINUTES
             ));
         } else if !p.branch.is_empty() {
+            let restate = p.owed_car.as_ref().map_or_else(String::new, |flags| {
+                format!(
+                    " {flags} --park-file <file>  — state the car again: a gate submits only \
+                     what its command states, and deletes what this packet saved. The flags are \
+                     the saved ones; put its text in the file (read it first: boss-api GET \
+                     /api/jobs/{})",
+                    p.packet
+                )
+            });
             out.push(format!(
-                "      recover: boss gate {} --wait --rebase  — reuses this packet and keeps \
-                 its park intent; --rebase replays onto origin/main INSIDE the verb, after \
-                 the packet is matched on the head it queued at (a hand rebase first moves \
-                 the head and files a new packet with no intent)",
+                "      recover: boss gate {} --wait --rebase{restate}  — reuses this packet; \
+                 --rebase replays onto origin/main INSIDE the verb, after the packet is \
+                 matched on the head it queued at (a hand rebase first moves the head and \
+                 files a new packet)",
                 p.branch
             ));
         }
@@ -2049,10 +2067,16 @@ fn recovery_observation_text(row: &Value) -> String {
     format!(" — {text}")
 }
 
-fn assignment_blocker(row: &Value) -> Option<&str> {
-    row.get("blocked_on")
-        .and_then(Value::as_str)
-        .filter(|label| !label.is_empty())
+/// What holds a row's packet back: another packet, or a deferral.
+fn assignment_blocker(row: &Value) -> Option<String> {
+    let label = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .filter(|label| !label.is_empty())
+    };
+    label("blocked_on")
+        .map(|on| format!("blocked-on {on}"))
+        .or_else(|| label("deferred").map(str::to_string))
 }
 
 /// The MY WORK listing lines: rows deduplicated by step id (one step
@@ -2172,7 +2196,7 @@ pub(crate) fn my_work_lines(
             if let Some(blocker) = assignment_blocker(r) {
                 let car = carried_by(r).map_or(String::new(), |state| format!(" — {state}"));
                 out.push(format!(
-                    "      {id8} {kind} {slug} {}{outcome} — blocked-on {blocker}{car}{}{observation}",
+                    "      {id8} {kind} {slug} {}{outcome} — {blocker}{car}{}{observation}",
                     title.trim_end(),
                     carried.partial_note(job)
                 ));
@@ -3052,23 +3076,99 @@ fn unowned_worker_lines(inventory: &Value) -> Vec<String> {
     lines
 }
 
-fn unowned_worker_section() -> Vec<String> {
+/// How long the worker inventory may take. It answered in 7 to 49 s on
+/// 2026-12-28, and held a whole orient back for minutes when its helper
+/// stood in an uninterruptible wait (backlog bf860da3).
+const WORKER_INVENTORY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The published controller's inventory helper, or the line that says why
+/// there is none to ask.
+fn worker_inventory_helper() -> std::result::Result<std::process::Command, String> {
     let controller = match crate::door_env::dev_worker_route() {
         crate::door_env::DevChild::Local => {
-            return vec![
+            return Err(
                 "DEV WORKERS WITHOUT RUNS UNKNOWN — dev controller is not activated here".into(),
-            ];
+            );
         }
         crate::door_env::DevChild::Refuse(why) => {
-            return vec![format!("DEV WORKERS WITHOUT RUNS UNKNOWN — {why}")];
+            return Err(format!("DEV WORKERS WITHOUT RUNS UNKNOWN — {why}"));
         }
         crate::door_env::DevChild::Forward(path) => path,
     };
     // Fixed published metadata verb, never candidate code or exec-auto.
-    let result = crate::door_env::published_controller(&controller)
-        .arg("owned-runs")
-        .output();
-    match result {
+    let mut helper = crate::door_env::published_controller(&controller);
+    helper.arg("owned-runs");
+    Ok(helper)
+}
+
+/// The inventory's lines, read in a task that also answers a stop of this
+/// whole verb. The helper leads a process group of its own, so a Ctrl-C at
+/// the terminal reaches `boss orient` and not the helper: the stop is
+/// passed on through the same bounded cleanup the time limit uses, and the
+/// verb then ends by that signal (backlog bf860da3, review 9a7ca8ed F1).
+///
+/// The task goes on listening after the helper is gone, because from
+/// [`Stops::listen`] on nothing else ends this process on a signal. It is
+/// a task of its own so that a section busy with a blocking read cannot
+/// delay it. A second stop during the cleanup changes nothing: the cleanup
+/// is bounded, and it is what the first one asked for.
+///
+/// [`Stops::listen`]: crate::dispatch_launch::Stops::listen
+fn workers_or_stopped(
+    helper: std::result::Result<std::process::Command, String>,
+    limit: std::time::Duration,
+) -> std::io::Result<impl Future<Output = Vec<String>>> {
+    use crate::dispatch_launch::{Stops, end_by_stop, ignored_stops};
+    async fn heeded(stops: &mut Stops, ignored: &[&str]) -> &'static str {
+        loop {
+            let signal = stops.next().await;
+            if !ignored.contains(&signal) {
+                return signal;
+            }
+        }
+    }
+    let ignored = ignored_stops();
+    let mut stops = Stops::listen()?;
+    let (answer, lines) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut stopped = None;
+        let lines = match helper {
+            Ok(helper) => {
+                let stop = async { *stopped.insert(heeded(&mut stops, &ignored).await) };
+                worker_inventory_lines(helper, cut_off(limit, stop)).await
+            }
+            Err(line) => vec![line],
+        };
+        let signal = match stopped {
+            Some(signal) => signal,
+            None => {
+                let _ = answer.send(lines);
+                heeded(&mut stops, &ignored).await
+            }
+        };
+        end_by_stop(signal)
+    });
+    Ok(async {
+        lines.await.unwrap_or_else(|_| {
+            vec!["DEV WORKERS WITHOUT RUNS UNKNOWN — its reader ended without an answer".into()]
+        })
+    })
+}
+
+/// Why the helper is given up on, once it is: its time ran out, or this
+/// verb was stopped.
+async fn cut_off(limit: std::time::Duration, stop: impl Future<Output = &'static str>) -> String {
+    tokio::select! {
+        () = tokio::time::sleep(limit) => format!("no answer within {}s", limit.as_secs_f32()),
+        signal = stop => format!("stopped by {signal}"),
+    }
+}
+
+async fn worker_inventory_lines(
+    helper: std::process::Command,
+    cut_off: impl Future<Output = String>,
+) -> Vec<String> {
+    match bounded_output(helper, cut_off).await {
         Ok(out) if out.status.success() => match serde_json::from_slice(&out.stdout) {
             Ok(inventory) => unowned_worker_lines(&inventory),
             Err(error) => vec![format!(
@@ -3084,6 +3184,80 @@ fn unowned_worker_section() -> Vec<String> {
             "DEV WORKERS WITHOUT RUNS UNKNOWN — controller unread: {error}"
         )],
     }
+}
+
+/// `helper`'s output, or an error once `cut_off` answers. That covers the
+/// READING as well as the exit, because a process the helper started can
+/// hold its pipes open after the helper is gone. The helper leads a
+/// process group of its own, so the stop reaches those too, and
+/// [`crate::dispatch_launch::stop_group`] is itself bounded: a process in
+/// an uninterruptible wait takes its KILL only when that wait ends.
+///
+/// THE LEADER IS REAPED LAST (review 9a7ca8ed F2). The group's number is
+/// the leader's pid, and only an unreaped leader keeps it from being given
+/// to another process. So the pipes are read to their end first and the
+/// exit is taken after: while anything can still be cut off, and so
+/// signalled, the leader has not been reaped.
+async fn bounded_output(
+    helper: std::process::Command,
+    cut_off: impl Future<Output = String>,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+    async fn drained(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+        let mut read = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut read).await?;
+        }
+        Ok(read)
+    }
+    let mut child = tokio::process::Command::from(helper)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    // The one stop for every early way out. Declared after the child, so
+    // it drops first, while the leader is still unreaped.
+    let leader = child.id();
+    let mut group = crate::dispatch_launch::StopOnDrop(leader);
+    let (out_pipe, err_pipe) = (child.stdout.take(), child.stderr.take());
+    let answer = async {
+        let (stdout, stderr) = tokio::try_join!(drained(out_pipe), drained(err_pipe))?;
+        let status = child.wait().await;
+        // Reaped, or not ours to wait for: the number is not signalled again.
+        group.0 = None;
+        Ok(std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
+        })
+    };
+    let why = tokio::select! {
+        answer = answer => return answer,
+        why = cut_off => why,
+    };
+    let grace = std::time::Duration::from_secs(1);
+    let stop = crate::dispatch_launch::stop_group(&mut child, leader, grace).await;
+    group.0 = None;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("{why}; stopping its helper: {stop}"),
+    ))
+}
+
+/// The sections print as they are read. The worker inventory is read
+/// beside them and printed after them, so a slow one holds none back
+/// (backlog bf860da3), and it still prints when a section's read fails.
+async fn sections_beside_workers(
+    sections: impl Future<Output = Result<()>>,
+    workers: impl Future<Output = Vec<String>>,
+) -> Result<()> {
+    let (workers, oriented) = tokio::join!(workers, sections);
+    for line in workers {
+        println!("{line}");
+    }
+    oriented
 }
 
 /// THE BACKLOG'S INFLOW AGAINST ITS OUTFLOW (backlog eaa23544): the
@@ -3194,13 +3368,70 @@ fn shared_role_lines(read: &Result<Value, String>, all: bool) -> Vec<String> {
     lines
 }
 
+async fn freshness_ref_lines(repo: &std::path::Path) -> Vec<String> {
+    match read_freshness_refs(repo).await {
+        Ok((0, _)) => Vec::new(),
+        Ok((count, names)) => {
+            let mut lines = vec![format!(
+                "  FRESHNESS REFS — {count} private refs present, showing {} (active reads may hold them)",
+                names.len()
+            )];
+            lines.extend(names.into_iter().map(|name| format!("    {name}")));
+            lines
+        }
+        Err(why) => vec![format!("  FRESHNESS REFS — unread: {why}")],
+    }
+}
+
+async fn read_freshness_refs(repo: &std::path::Path) -> Result<(usize, Vec<String>)> {
+    use anyhow::Context as _;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    // A local count only. Names can belong to a live freshness read, so
+    // this census never classifies or removes an individual ref.
+    let mut child = tokio::process::Command::new("git")
+        .current_dir(repo)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            crate::freshness::PRIVATE_REFS,
+        ])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting git for-each-ref")?;
+    let mut refs = BufReader::new(
+        child
+            .stdout
+            .take()
+            .context("opening the private-ref list")?,
+    );
+    let mut line = Vec::new();
+    let mut count = 0;
+    let mut names = Vec::new();
+    while refs.read_until(b'\n', &mut line).await? != 0 {
+        count += 1;
+        if names.len() < 5 {
+            let name = line.strip_suffix(b"\n").unwrap_or(&line);
+            names.push(String::from_utf8_lossy(name).into_owned());
+        }
+        line.clear();
+    }
+    let status = child.wait().await?;
+    anyhow::ensure!(status.success(), "git for-each-ref ended with {status}");
+    Ok((count, names))
+}
+
 pub async fn run(all: bool) -> Result<()> {
+    let workers = workers_or_stopped(worker_inventory_helper(), WORKER_INVENTORY_LIMIT)?;
+    sections_beside_workers(sections(all), workers).await
+}
+
+async fn sections(all: bool) -> Result<()> {
     let http = crate::sor_client::machine_client()?;
 
     println!("boss orient — the approach, before you build");
-    for line in unowned_worker_section() {
-        println!("{line}");
-    }
     println!(
         "  jobs api  {}",
         std::env::var("BOSS_JOBS_URL").unwrap_or_default()
@@ -3496,6 +3727,20 @@ pub async fn run(all: bool) -> Result<()> {
         }
     })
     .await?;
+    // A marked filing is neither a legacy queue place nor a native Job.
+    let now = boss_clock_client::wall_now();
+    let (filings, gating): (Vec<_>, Vec<_>) = gating
+        .into_iter()
+        .partition(|run| crate::gate::unsubmitted_filing(run, now).is_some());
+    if !filings.is_empty() {
+        println!("\n  UNSUBMITTED FILINGS");
+        for line in filings
+            .iter()
+            .filter_map(|run| unsubmitted_filing_report(run, now))
+        {
+            println!("{line}");
+        }
+    }
     // A QUEUED run is not gating: it is waiting for a slot and has no
     // Job at all (boss_jobs::yard::QUEUED_AT). Reporting it as GATING
     // would overstate what the node is doing by exactly the number of
@@ -3547,7 +3792,6 @@ pub async fn run(all: bool) -> Result<()> {
     // waiter; `wall_now()` is the sanctioned source (the no-wallclock
     // lint's rule 1) and keeps this read-only verb's signature out of
     // the contended boundary in main.rs.
-    let now = boss_clock_client::wall_now();
     let in_line = queue_order(&gating, now, crate::gate::QUEUE_PLACE_TTL_SECS);
     let abandoned = abandoned_places(&gating, now, crate::gate::QUEUE_PLACE_TTL_SECS);
     // The car gates' age bound, off the policy the supervisor and the
@@ -4144,6 +4388,10 @@ pub async fn run(all: bool) -> Result<()> {
         }
     }
 
+    for line in freshness_ref_lines(std::path::Path::new(".")).await {
+        println!("{line}");
+    }
+
     // BUNDLES (5449111c) — a versioned bundle file the live lineage has
     // moved past. An author bumps the version FROM THE FILE, so a file
     // behind live turns "bump the version" into a collision the seed
@@ -4239,6 +4487,56 @@ pub async fn run(all: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn freshness_ref_inventory_counts_every_ref_and_samples_five() {
+        let repo = boss_testing::scratch_dir("orient-freshness-refs");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet"]);
+        assert!(super::freshness_ref_lines(&repo).await.is_empty());
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ]);
+        let head = git(&["rev-parse", "HEAD"]);
+        for n in 1..=7 {
+            git(&[
+                "update-ref",
+                &format!("refs/boss-freshness/test-{n}/head"),
+                &head,
+            ]);
+        }
+        git(&["update-ref", "refs/boss-freshness-other/test/head", &head]);
+        let lines = super::freshness_ref_lines(&repo).await;
+        assert!(lines[0].contains("7 private refs present"), "{lines:?}");
+        assert!(lines[0].contains("active reads may hold them"), "{lines:?}");
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert!(lines[1].ends_with("refs/boss-freshness/test-1/head"));
+        assert!(lines[5].ends_with("refs/boss-freshness/test-5/head"));
+        assert_eq!(
+            git(&["for-each-ref", "--format=%(refname)", "refs/boss-freshness"])
+                .lines()
+                .count(),
+            7
+        );
+        let unread = super::freshness_ref_lines(&repo.join("missing")).await;
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert!(unread[0].contains("FRESHNESS REFS — unread"), "{unread:?}");
+    }
+
     #[test]
     fn an_unanswered_bundle_member_names_the_parent_and_closing_car() {
         use boss_jobs::item_bundle::PARENT_CLOSED_UNANSWERED;
@@ -4476,6 +4774,390 @@ mod tests {
         assert!(shown.contains("stop-unowned"));
         assert!(shown.contains("native liveness UNKNOWN"));
         assert!(shown.contains("native identity unread; no retirement authority"));
+    }
+
+    /// A stand-in for the published controller's inventory helper.
+    fn inventory_helper(script: &str) -> std::process::Command {
+        let mut helper = std::process::Command::new("/bin/sh");
+        helper.args(["-c", script]);
+        helper
+    }
+
+    /// Where a stand-in helper leaves what it did, and the FIFO its
+    /// processes read. They end by themselves once the test drops this,
+    /// passed or failed, so no test signals one by its number.
+    struct Stalled {
+        dir: std::path::PathBuf,
+        _writer: std::fs::File,
+    }
+
+    impl Stalled {
+        fn new(name: &str) -> Stalled {
+            let dir = boss_testing::scratch_dir(name);
+            let hold = dir.join("hold");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &hold,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .expect("the fifo is made");
+            // Read and write: a write-only open waits for a reader.
+            let _writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(hold)
+                .expect("the fifo opens");
+            Stalled { dir, _writer }
+        }
+
+        /// The script of a helper that starts `cat` on the FIFO, holding
+        /// the helper's own output open, runs `then`, writes both pids
+        /// (child first) in one rename, and does `last`.
+        fn script(&self, before: &str, then: &str, last: &str) -> String {
+            format!(
+                "cd '{}' || exit 1; {before} cat hold & {then} echo $! > new; echo $$ >> new; \
+                 mv new pids; {last}",
+                self.dir.display()
+            )
+        }
+
+        /// The child's pid and the helper's, once both are written.
+        fn pids(&self) -> Option<(String, String)> {
+            let pids = std::fs::read_to_string(self.dir.join("pids")).ok()?;
+            let (child, leader) = pids.trim().split_once('\n')?;
+            Some((child.into(), leader.into()))
+        }
+
+        fn running(&self) -> Vec<String> {
+            let (child, leader) = self.pids().expect("the helper started");
+            [child, leader].into_iter().filter(|p| running(p)).collect()
+        }
+    }
+
+    impl Drop for Stalled {
+        fn drop(&mut self) {
+            // First, so a process that has yet to open it finds none.
+            let _ = std::fs::remove_file(self.dir.join("hold"));
+        }
+    }
+
+    /// The process's state letter, or `None` once it has been reaped.
+    fn state(pid: &str) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.chars().next()
+    }
+
+    /// A killed orphan waits as a zombie where process 1 reaps none.
+    fn running(pid: &str) -> bool {
+        !matches!(state(pid), None | Some('Z' | 'X'))
+    }
+
+    /// Wait for a state to be SEEN. The bound only ends a test whose state
+    /// never comes.
+    fn until(what: &str, mut seen: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !seen() {
+            assert!(started.elapsed().as_secs() < 120, "never seen: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    async fn until_async(what: &str, mut seen: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !seen() {
+            assert!(started.elapsed().as_secs() < 120, "never seen: {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Backlog bf860da3: the helper stood in a wait for minutes and
+    /// orient printed its first line and nothing else. Here the helper is
+    /// given up on only AFTER the sections are read.
+    #[tokio::test]
+    async fn a_worker_inventory_past_its_limit_holds_no_section_back() {
+        let stalled = Stalled::new("orient-inventory-sections");
+        let sections_read = std::cell::Cell::new(false);
+        let shown = std::cell::RefCell::new(Vec::new());
+        super::sections_beside_workers(
+            async {
+                until_async("the helper", || stalled.pids().is_some()).await;
+                sections_read.set(true);
+                Ok(())
+            },
+            async {
+                let helper = inventory_helper(&stalled.script("", "", "wait"));
+                let lines = super::worker_inventory_lines(helper, async {
+                    until_async("the sections", || sections_read.get()).await;
+                    "no answer within 60s".into()
+                });
+                *shown.borrow_mut() = lines.await;
+                Vec::new()
+            },
+        )
+        .await
+        .expect("the sections were read");
+        let shown = shown.borrow().join("\n");
+        assert!(
+            shown.starts_with(
+                "DEV WORKERS WITHOUT RUNS UNKNOWN — controller unread: no answer within 60s"
+            ),
+            "{shown}"
+        );
+        assert_eq!(stalled.running(), Vec::<String>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_inventory_is_given_up_on_at_its_limit_or_at_a_stop() {
+        let limit = super::WORKER_INVENTORY_LIMIT;
+        assert_eq!(
+            super::cut_off(limit, std::future::pending()).await,
+            "no answer within 60s"
+        );
+        assert_eq!(
+            super::cut_off(limit, async { "SIGINT" }).await,
+            "stopped by SIGINT"
+        );
+    }
+
+    /// Review 9a7ca8ed F2: the helper has exited and its child holds the
+    /// output open, so the group can still be signalled. Its number must
+    /// still belong to the helper: a zombie, never a reaped one.
+    #[tokio::test]
+    async fn an_exited_inventory_helper_keeps_its_group_until_it_is_stopped() {
+        let stalled = Stalled::new("orient-inventory-exited");
+        let helper = inventory_helper(&stalled.script("", "", "exit 0"));
+        let seen = std::cell::Cell::new(None);
+        let shown = super::worker_inventory_lines(helper, async {
+            until_async("the helper", || stalled.pids().is_some()).await;
+            let (_, leader) = stalled.pids().expect("just seen");
+            until_async("the helper's exit", || !running(&leader)).await;
+            // Turns for a reader that would reap it here to do so; one
+            // that does not passes after any number of them.
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            seen.set(state(&leader));
+            "no answer within 60s".into()
+        })
+        .await
+        .join("\n");
+        assert!(shown.contains("no answer within 60s"), "{shown}");
+        assert_eq!(seen.get(), Some('Z'), "reaped before the last signal");
+        assert_eq!(stalled.running(), Vec::<String>::new());
+    }
+
+    /// The same, inside the stop: the helper goes on TERM and its child
+    /// does not, so a KILL is still to come.
+    #[tokio::test]
+    async fn a_stopped_inventory_helper_keeps_its_group_until_the_kill() {
+        let stalled = Stalled::new("orient-inventory-kill");
+        let helper = inventory_helper(&stalled.script("trap '' TERM;", "trap - TERM;", "wait"));
+        let lines = super::worker_inventory_lines(helper, async {
+            until_async("the helper", || stalled.pids().is_some()).await;
+            "no answer within 60s".into()
+        });
+        let given_up = async {
+            until_async("the helper", || stalled.pids().is_some()).await;
+            let (child, leader) = stalled.pids().expect("just seen");
+            // In this order: the helper may be reaped once the child is dead.
+            until_async("a reaped helper", || state(&leader).is_none()).await;
+            running(&child)
+        };
+        let (shown, unpinned) = tokio::join!(lines, given_up);
+        assert!(shown.join("\n").contains(r#"["TERM","KILL"]"#), "{shown:?}");
+        assert!(!unpinned, "reaped while a KILL was still to be sent");
+        assert_eq!(stalled.running(), Vec::<String>::new());
+    }
+
+    const STAND_IN: &str = "BOSS_TEST_ORIENT_STAND_IN";
+    const STAND_IN_STOPS_ITSELF: &str = "BOSS_TEST_ORIENT_STOPS_ITSELF";
+
+    /// NOT A TEST BY ITSELF: `boss orient` for the tests below, which run
+    /// this binary again with the variable set. It is `run` with a helper
+    /// of theirs and with sections that never end.
+    #[test]
+    fn orient_stand_in_for_the_stop_tests() {
+        let Some(dir) = std::env::var_os(STAND_IN).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let script = std::fs::read_to_string(dir.join("script")).expect("a helper script");
+        // On one thread nothing of the reader has run before the first wait.
+        let early = std::env::var_os(STAND_IN_STOPS_ITSELF).is_some();
+        let mut runtime = if early {
+            tokio::runtime::Builder::new_current_thread()
+        } else {
+            tokio::runtime::Builder::new_multi_thread()
+        };
+        let runtime = runtime.enable_all().build().expect("a runtime");
+        let ended = runtime.block_on(async {
+            let limit = std::time::Duration::from_secs(600);
+            let workers = super::workers_or_stopped(Ok(inventory_helper(&script)), limit)
+                .expect("the stops are heard");
+            if early {
+                let own = rustix::process::getpid();
+                rustix::process::kill_process(own, rustix::process::Signal::INT).expect("INT");
+            }
+            super::sections_beside_workers(std::future::pending(), async {
+                let lines = workers.await;
+                std::fs::write(dir.join("answered"), lines.join("\n")).expect("the answer");
+                lines
+            })
+            .await
+        });
+        panic!("orient ended by itself: {ended:?}");
+    }
+
+    /// The stand-in running, killed and reaped however its test ends.
+    struct Orient(std::process::Child);
+
+    impl Orient {
+        /// Started with INT, TERM and HUP at their defaults, then with
+        /// what `first`, a line of shell, changes.
+        fn start(stalled: &Stalled, script: &str, first: &str, stops_itself: bool) -> Orient {
+            std::fs::write(stalled.dir.join("script"), script).expect("the helper's script");
+            let mut command = boss_testing::with_default_signals("/bin/sh");
+            command
+                .args(["-c", &format!(r#"{first} exec "$@""#), "sh"])
+                .arg(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "orient::tests::orient_stand_in_for_the_stop_tests",
+                ])
+                .arg("--nocapture")
+                .env(STAND_IN, &stalled.dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null());
+            if stops_itself {
+                command.env(STAND_IN_STOPS_ITSELF, "1");
+            }
+            Orient(command.spawn().expect("the stand-in starts"))
+        }
+
+        /// To this process alone, as a terminal's Ctrl-C reaches orient's
+        /// group and not the helper's.
+        fn send(&self, signal: rustix::process::Signal) {
+            let pid = rustix::process::Pid::from_child(&self.0);
+            rustix::process::kill_process(pid, signal).expect("the stand-in is there");
+        }
+
+        /// The signal it ended by.
+        fn ended_by(&mut self) -> Option<i32> {
+            use std::os::unix::process::ExitStatusExt as _;
+            let mut status = None;
+            until("orient's end", || {
+                status = self.0.try_wait().expect("its status");
+                status.is_some()
+            });
+            status.and_then(|status| status.signal())
+        }
+    }
+
+    impl Drop for Orient {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Review 9a7ca8ed F1: the helper leads a group of its own, so a
+    /// Ctrl-C ended orient and left a stalled helper running.
+    #[test]
+    fn a_stopped_orient_stops_its_inventory_helper_and_ends_by_that_signal() {
+        use rustix::process::Signal;
+        for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+            let stalled = Stalled::new("orient-stopped");
+            let script = stalled.script("", "", "wait");
+            let mut orient = Orient::start(&stalled, &script, "", false);
+            until("the helper", || stalled.pids().is_some());
+            orient.send(signal);
+            assert_eq!(orient.ended_by(), Some(signal.as_raw()));
+            assert_eq!(stalled.running(), Vec::<String>::new(), "{signal:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_stop_does_not_cut_the_cleanup_short() {
+        use rustix::process::Signal;
+        let stalled = Stalled::new("orient-stopped-twice");
+        // Neither process goes on TERM; the helper says when it had one.
+        let script = stalled.script(
+            "trap '' TERM;",
+            "trap ': > stopping' TERM;",
+            "while [ -e hold ]; do wait; done",
+        );
+        let mut orient = Orient::start(&stalled, &script, "", false);
+        until("the helper", || stalled.pids().is_some());
+        orient.send(Signal::INT);
+        until("the cleanup, or orient's end", || {
+            stalled.dir.join("stopping").exists()
+                || orient.0.try_wait().expect("its status").is_some()
+        });
+        assert!(stalled.dir.join("stopping").exists(), "no cleanup was seen");
+        orient.send(Signal::INT);
+        orient.send(Signal::TERM);
+        assert_eq!(orient.ended_by(), Some(Signal::INT.as_raw()));
+        assert_eq!(stalled.running(), Vec::<String>::new());
+    }
+
+    /// Before the helper's life and after it. The first may find a helper
+    /// that had started and written nothing yet.
+    #[test]
+    fn a_stop_outside_the_helpers_life_ends_orient_the_same_way() {
+        let interrupted = Some(rustix::process::Signal::INT.as_raw());
+
+        let stalled = Stalled::new("orient-stopped-before");
+        let script = stalled.script("", "", "wait");
+        assert_eq!(
+            Orient::start(&stalled, &script, "", true).ended_by(),
+            interrupted
+        );
+        if stalled.pids().is_some() {
+            assert_eq!(stalled.running(), Vec::<String>::new());
+        }
+
+        let stalled = Stalled::new("orient-stopped-after");
+        let mut orient = Orient::start(&stalled, "echo late >&2; exit 75", "", false);
+        let answered = stalled.dir.join("answered");
+        until("the answer", || {
+            std::fs::read_to_string(&answered).is_ok_and(|a| a.contains("late"))
+        });
+        orient.send(rustix::process::Signal::INT);
+        assert_eq!(orient.ended_by(), interrupted);
+    }
+
+    /// `nohup boss orient` goes on after a hangup, as it did.
+    #[test]
+    fn a_stop_orient_was_started_ignoring_stays_ignored() {
+        use rustix::process::Signal;
+        let stalled = Stalled::new("orient-nohup");
+        let script = stalled.script("", "", "wait");
+        let mut orient = Orient::start(&stalled, &script, "trap '' HUP;", false);
+        until("the helper", || stalled.pids().is_some());
+        orient.send(Signal::HUP);
+        orient.send(Signal::INT);
+        assert_eq!(orient.ended_by(), Some(Signal::INT.as_raw()));
+        assert_eq!(stalled.running(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_worker_inventory_that_answers_in_time_prints_what_it_printed() {
+        let answered = inventory_helper(
+            r#"echo '{"unowned_inventory_version":1,"unowned_inventory_truncated":false,"unowned_workers":[]}'"#,
+        );
+        assert_eq!(
+            super::worker_inventory_lines(answered, std::future::pending()).await,
+            [
+                "\nDEV WORKERS WITHOUT RUNS (controller records; native liveness UNKNOWN)",
+                "  no unmatched controller records in this page; no physical-capacity claim",
+            ]
+        );
+        let refused = inventory_helper("echo 'no selector' >&2; exit 75");
+        assert_eq!(
+            super::worker_inventory_lines(refused, std::future::pending()).await,
+            ["DEV WORKERS WITHOUT RUNS UNKNOWN — controller exited exit status: 75: no selector\n"]
+        );
     }
 
     /// `IN TRANSIT` printed `at: In transit — cluster converged` while
@@ -4937,6 +5619,60 @@ mod tests {
         );
     }
 
+    /// Two waits of one age (review 2504a449 F1): the oldest named is the
+    /// one whose ORIGINAL sorts first, and it is named as the packet that
+    /// waits now. Two that never moved keep the lower packet id.
+    #[test]
+    fn gate_queue_pressure_breaks_a_tie_by_the_original_of_a_moved_request() {
+        use boss_jobs::{gate_move, yard::QueuedGate};
+        use serde_json::json;
+        use uuid::Uuid;
+        let [first, peer] = [1, 2].map(Uuid::from_u128);
+        let next = gate_move::successor_of(first);
+        assert!(next > peer);
+        let run = |id: Uuid, submitter: &str, source: Value| {
+            let submission = json!({
+                "contract_version": 1, "command": Uuid::from_u128(9),
+                "submitted_by": submitter, "supervisor": gate_move::SUPERVISOR,
+                "intent": {"contract_version": 1, "packet": id, "namespace": "boss-dev",
+                    "name": "gate-x", "head": "0".repeat(40), "mode": "--auto",
+                    "file_id": "f", "sha256": "0".repeat(64), "size_bytes": 1},
+                "source": source,
+            });
+            json!({"id": id, "metadata": {"branch": "fix/a", "gate_submission": submission,
+                "_immutable_metadata": {"gate_submission": submission}}})
+        };
+        let moved = json!({"branch": "fix/a", gate_move::KEY: {
+            "contract_version": 1, "from": first, "from_node": "w-1",
+            "to": next, "to_node": "w-4", "accepted_at": "2026-12-14T19:17:00Z"}});
+        let plain = json!({"branch": "fix/a"});
+        let peers = run(peer, "agent-test", plain.clone());
+        for (row, id) in [
+            (run(first, "agent-test", plain), first),
+            (run(next, gate_move::SUPERVISOR, moved), next),
+        ] {
+            let place = |packet: Uuid, position| QueuedGate {
+                branch: "fix/a".into(),
+                packet_id: packet.to_string(),
+                next_owner: None,
+                queued_at: String::new(),
+                position,
+                waiting_seconds: Some(3600),
+                estimated_wait_seconds: None,
+                train: None,
+            };
+            let yard = [place(peer, 1), place(id, 2)];
+            let now = chrono::DateTime::UNIX_EPOCH;
+            let rows = [&peers, &row];
+            let lines = super::queued_lane(&rows, &[], Some(&yard), &[], now, Some(120), true);
+            assert!(
+                lines[0].contains(&format!("oldest waiter {id} at 3600s")),
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
     #[test]
     fn gate_queue_pressure_distinguishes_empty_scoped_and_incomplete_reads() {
         use boss_jobs::yard::QueuedGate;
@@ -5005,7 +5741,7 @@ mod tests {
         for (seconds, at_or_past_bound) in [(7199, false), (7200, true), (7201, true)] {
             gate.waiting_seconds = Some(seconds);
             assert_eq!(
-                gate_queue_age(Some(&[&gate]), Some(120)),
+                gate_queue_age(Some(&[(&gate, "gate".into())]), Some(120)),
                 GateQueueAge::Measured {
                     packet: "gate",
                     seconds,
@@ -5014,12 +5750,18 @@ mod tests {
                 }
             );
         }
-        assert_eq!(gate_queue_age(Some(&[&gate]), None), GateQueueAge::Unread);
+        assert_eq!(
+            gate_queue_age(Some(&[(&gate, "gate".into())]), None),
+            GateQueueAge::Unread
+        );
         let aged = gate.clone();
         for seconds in [None, Some(-1)] {
             gate.waiting_seconds = seconds;
             assert_eq!(
-                gate_queue_age(Some(&[&aged, &gate]), Some(120)),
+                gate_queue_age(
+                    Some(&[(&aged, "gate".into()), (&gate, "gate".into())]),
+                    Some(120)
+                ),
                 GateQueueAge::Unread
             );
         }
@@ -6035,6 +6777,18 @@ mod tests {
             ),
         ];
         let tally = rebased_flakes(&runs);
+        // A measurement between the two is no gate of the change.
+        let mut measured = runs.clone();
+        measured.push({
+            let mut m = dock_run("", "fix/v", "m", "", "green", &[]);
+            m["metadata"] = crate::gate::measurement::accepted(
+                "feat/experiments-page-shows-what-decides-trust",
+                &"a".repeat(40),
+            );
+            m["metadata"]["opened_at"] = json!("2026-09-27T22:55:00Z");
+            m
+        });
+        assert_eq!(rebased_flakes(&measured), tally, "a measurement between");
         assert_eq!(
             tally,
             BTreeMap::from([("web-suite".to_string(), 1usize)]),
@@ -6135,6 +6889,23 @@ mod tests {
     /// <stamp>", indefinitely. The report must name the packet, how long
     /// nobody has held it, and the recovery that keeps the park intent.
     #[test]
+    fn a_stale_filing_is_reported_without_legacy_relaunch_advice() {
+        let now = boss_clock_client::wall_now();
+        let row = serde_json::json!({"id": "gate-one", "status": "open",
+        "opened_at": "2000-01-01T00:00:00Z", "metadata": {
+            "gate_filing_pending": true, "branch": "fix/x",
+            "queued_at": "2000-01-01T00:00:00Z", "queue_heartbeat_at": "2000-01-01T00:00:00Z"
+        }});
+        let all = unsubmitted_filing_report(&row, now).unwrap();
+        assert!(abandoned_places(&[row], now, crate::gate::QUEUE_PLACE_TTL_SECS).is_empty());
+        assert!(
+            all.contains("boss gate --withdraw gate-one --reason"),
+            "{all}"
+        );
+        assert!(!all.contains("--rebase"), "{all}");
+    }
+
+    #[test]
     fn an_abandoned_place_is_reported_as_troubled_with_its_recovery() {
         let lines = abandoned_report(
             &[AbandonedPlace {
@@ -6143,7 +6914,7 @@ mod tests {
                 sha: "0448698fcfef9aa8728f9b3381c1de2a89911447".to_string(),
                 queued_at: "2026-09-10T22:40:00Z".to_string(),
                 idle_secs: Some(11 * 60),
-                park_intent: true,
+                owed_car: Some("--park-backlog-item 'x'".to_string()),
             }],
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -6171,27 +6942,40 @@ mod tests {
     /// filed a NEW gate-run with no `park_*` keys beside the old one —
     /// measured 2026-09-24 on 91594262 and 03af83b4, repaired by hand.
     /// `--rebase` replays inside the verb AFTER the packet is matched on
-    /// the head it queued at, so the packet and its intent are the ones
-    /// that run.
+    /// the head it queued at, so that packet is the one that runs. Its
+    /// saved car text is not: the submission writes only what the command
+    /// states, so a place that owes a car asks for it (backlog 94b19ac0).
     #[test]
-    fn a_recovery_rebases_inside_the_verb_so_the_packet_and_its_intent_are_kept() {
-        let lines = abandoned_report(
-            &[AbandonedPlace {
-                packet: "91594262-0000-0000-0000-000000000000".to_string(),
-                branch: "fix/x".to_string(),
-                sha: "0448698fcfef9aa8728f9b3381c1de2a89911447".to_string(),
-                queued_at: "2026-09-24T01:26:24Z".to_string(),
-                idle_secs: Some(160 * 60),
-                park_intent: true,
-            }],
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-        );
-        let all = lines.join("\n");
+    fn a_recovery_rebases_inside_the_verb_and_asks_for_the_car_text_it_would_drop() {
+        let report = |owed_car: Option<&str>| {
+            abandoned_report(
+                &[AbandonedPlace {
+                    packet: "91594262-0000-0000-0000-000000000000".to_string(),
+                    branch: "fix/x".to_string(),
+                    sha: "0448698fcfef9aa8728f9b3381c1de2a89911447".to_string(),
+                    queued_at: "2026-09-24T01:26:24Z".to_string(),
+                    idle_secs: Some(160 * 60),
+                    owed_car: owed_car.map(str::to_string),
+                }],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .join("\n")
+        };
+        let (owed, plain) = (report(Some("--park-partial-item 'x'")), report(None));
+        for all in [&owed, &plain] {
+            assert!(
+                all.contains("recover: boss gate fix/x --wait --rebase"),
+                "the recovery replays onto main in the verb, never by hand: {all}"
+            );
+            assert!(!all.contains("keeps its park intent"), "{all}");
+        }
         assert!(
-            all.contains("recover: boss gate fix/x --wait --rebase"),
-            "the recovery replays onto main in the verb, never by hand: {all}"
+            owed.contains("--rebase --park-partial-item 'x' --park-file <file>")
+                && owed.contains("GET /api/jobs/91594262-0000-0000-0000-000000000000"),
+            "a car is owed: its text is asked for, and where to read it is named: {owed}"
         );
+        assert!(!plain.contains("--park-file"), "no car is owed: {plain}");
     }
 
     /// A VOUCHED STRAND IS WITHDRAWN, NOT RECOVERED (backlog b1c82a82).
@@ -6209,7 +6993,7 @@ mod tests {
             sha: "1c82e857aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             queued_at: "2026-09-28T00:20:00Z".to_string(),
             idle_secs: Some(25 * 60),
-            park_intent: true,
+            owed_car: Some("--park-backlog-item 'x'".to_string()),
         };
         let vouched = BTreeMap::from([(
             place.packet.clone(),
@@ -6250,7 +7034,7 @@ mod tests {
             sha: "27ebe999aaaa".to_string(),
             queued_at: "2026-09-24T01:24:28Z".to_string(),
             idle_secs: Some(160 * 60),
-            park_intent: true,
+            owed_car: Some("--park-backlog-item 'x'".to_string()),
         };
         let landed = BTreeMap::from([(
             place.packet.clone(),
@@ -6295,7 +7079,7 @@ mod tests {
             sha: "0448698f".to_string(),
             queued_at: String::new(),
             idle_secs: None,
-            park_intent: true,
+            owed_car: Some("--park-backlog-item 'x'".to_string()),
         };
         let asked = std::cell::RefCell::new(Vec::new());
         let by_head = superseded_by_main(&place, |t| {
@@ -6359,7 +7143,7 @@ mod tests {
                 sha: String::new(),
                 queued_at: "2026-09-10T22:40:00Z".to_string(),
                 idle_secs: Some(600),
-                park_intent: false,
+                owed_car: None,
             }],
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -6385,7 +7169,7 @@ mod tests {
                 sha: String::new(),
                 queued_at: "yesterday".to_string(),
                 idle_secs: None,
-                park_intent: false,
+                owed_car: None,
             }],
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -7106,6 +7890,15 @@ mod tests {
         blocked["step"]["status"] = json!("active");
         blocked["run"] = json!({"state": "no-run"});
         blocked["blocked_on"] = json!("33333333:merged");
+        let mut deferred = asg(
+            "44444444-0000-4000-8000-000000000000",
+            "backlog-item",
+            "build",
+            "Waiting for a week of readings",
+            "2026-11-22",
+            "deferred",
+        );
+        deferred["deferred"] = json!("deferred until 2027-01-05");
         let ready = asg(
             "22222222-0000-4000-8000-000000000000",
             "backlog-item",
@@ -7117,16 +7910,20 @@ mod tests {
 
         let lines = my_work_section(
             Some(&["agent-claude".to_string()]),
-            &[blocked, ready],
+            &[blocked, deferred, ready],
             &[],
             &[],
             now,
         );
         let all = lines.join("\n");
-        assert!(lines[0].contains("1 blocked"), "{all}");
+        assert!(
+            lines[0].contains("1 ready/active step(s) and 2 blocked"),
+            "{all}"
+        );
         assert!(!all.contains("STALLED"), "{all}");
         assert!(lines[2].contains("Available to build"), "{all}");
-        assert!(lines[3].contains("blocked-on 33333333:merged"), "{all}");
+        assert!(all.contains("blocked-on 33333333:merged"), "{all}");
+        assert!(all.contains("— deferred until 2027-01-05"), "{all}");
     }
 
     #[test]
@@ -8190,6 +8987,7 @@ mod tests {
                     machines: Vec::new(),
                     places: Vec::new(),
                     undeclared: None,
+                    plan: None,
                 }
             };
         let map = Regions {

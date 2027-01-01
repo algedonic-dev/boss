@@ -1,0 +1,18 @@
+{
+  "about": "READ-ONLY: render the signed plan for disable-volume-data-locality — ONE Longhorn volume that now follows its pod (dataLocality best-effort) and would stop — and do nothing (infra/forge/volume-data-locality.sh --plan <volume>; backlog 8f4ddc51, design 0af363eb). The plan is stdout byte for byte; its plan-sha256 line rides stderr, unsigned. It signs the volume's identity, claim, replica count and node, every healthy replica (kept) and every unplaced one (Longhorn deletes it; it holds no data). REFUSED (exit 78) for a volume that is not attached and healthy, is migrating, already reads disabled or is strict-local, for a healthy count that differs from the declared one, for a replica that is failed, rebuilding or being deleted, and while a replica is asked to leave its disk. Every read goes through the forge's ops_kubectl door; a read that could not look is CANNOT ANSWER (exit 1). Timeout 180: a bounded first image pull (120 s) and two reads (20 s each).",
+  "hosts": [
+    "forge"
+  ],
+  "argv": [
+    "infra/forge/volume-data-locality.sh",
+    "--plan",
+    "{1}"
+  ],
+  "params": [
+    {
+      "name": "volume",
+      "pattern": "^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  ],
+  "timeout": 180
+}

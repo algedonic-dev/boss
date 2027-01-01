@@ -237,7 +237,13 @@ pub(crate) fn sessions_to_read(rows: &[Value], actor: &str) -> Result<Vec<String
             .unwrap_or("")
             .to_string()
     };
-    let mut mine: Vec<&Value> = rows.iter().filter(|r| is_actors(md_of(r), actor)).collect();
+    let mut mine: Vec<&Value> = rows
+        .iter()
+        .filter(|r| {
+            let md = md_of(r);
+            crate::session_window::billing_pause_seat(md).is_none() && is_actors(md, actor)
+        })
+        .collect();
     if mine.is_empty() {
         return Err(format!(
             "  HANDOFF — none of the {} {KIND}(s) read names {actor} as its actor or opener",
@@ -393,7 +399,7 @@ pub(crate) fn own_open_session(job: &Value, actor: &str) -> Result<()> {
 /// The picked page of every work-session, paged on `total` by the caller.
 fn sessions_path(offset: usize) -> String {
     format!(
-        "/api/jobs?kind={KIND}&limit={}&offset={offset}&pick=actor,opened_by,started_at",
+        "/api/jobs?kind={KIND}&limit={}&offset={offset}&pick=actor,opened_by,started_at,billing_pause_seat",
         crate::train::PAGE_LIMIT
     )
 }
@@ -802,6 +808,10 @@ mod tests {
                 "agent-claude-b",
                 "2026-11-18T15:54:32Z",
             ),
+            json!({"id": "pause", "kind": KIND, "picked": {
+                "actor": "claude-b@algedonic.dev", "opened_by": "agent-claude-b",
+                "started_at": "2026-11-18T16:00:00Z", "billing_pause_seat": "claude-b-factory"
+            }}),
         ];
         assert_eq!(
             sessions_to_read(&rows, "agent-claude-b").unwrap(),
@@ -812,7 +822,7 @@ mod tests {
             vec!["new".to_string(), "mid".to_string()]
         );
         let none = sessions_to_read(&rows, "emp-david").unwrap_err();
-        assert!(none.contains("none of the 4"), "{none}");
+        assert!(none.contains("none of the 5"), "{none}");
         let empty = sessions_to_read(&[], "agent-claude-b").unwrap_err();
         assert!(empty.contains("not read as no handoff"), "{empty}");
     }

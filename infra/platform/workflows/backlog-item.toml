@@ -80,7 +80,7 @@ MEASURE ON origin/main, NOT ON THE DAY IT WAS FILED. Run `git fetch origin`, the
 
 DEDUP AGAINST WHAT IS OPEN. Read `boss-api GET '/api/jobs?kind=backlog-item&status=open&limit=500'` into a file in your run directory, compare the rows you hold to `.total` and page with `offset=` until they agree — a limit is not a filter — and search the titles and descriptions for the claim's own nouns: the file, the verb, the step, the error string. Then the cars: `boss-api GET /api/stations/loading-dock/queue` and `boss-api GET '/api/jobs?kind=gate-run&limit=40'`, because a branch already carrying the fix makes this item that car's item. A duplicate names what it duplicates, and the older item is the one that stays: `boss triage <this packet> duplicate --of <that packet> --evidence-file <PATH>`.
 
-CHOOSE THE ROUTE THE MEASUREMENT SUPPORTS, AND RECORD IT WITH THE VERB. `build` when the claim holds on origin/main and the fix is a car; `design` when it holds and the fix is a choice (the `draft-design` step files the design next); `verify` when it cannot be measured from here yet, naming what would measure it; `stale` when origin/main no longer carries it, naming the commit that removed it; `decline` when it holds and is not worth a car, with the reason. Write the evidence to a file in your run directory and run `boss triage <this packet> <route> --evidence-file <PATH>`: the verb checks the route against this step's `disposition` set, writes `evidence`, and reads the packet back, and the file keeps a backtick intact where argv would run it as a command (2376b89e). The evidence names what you read, the origin/main sha you read it at (`git rev-parse origin/main`), when (`date -u`), the open list's `.total`, and each near-duplicate you ruled out and why — so the next reader can re-run it rather than trust it.
+CHOOSE THE ROUTE THE MEASUREMENT SUPPORTS, AND RECORD IT WITH THE VERB. `build` when the claim holds on origin/main and the fix is a car; `design` when it holds and the fix is a choice (the `draft-design` step files the design next), and always when the item's own text reserves a choice for David (he reviews, decides or picks the words), because `build` skips the review it asked for (design ecea7948); `verify` when it cannot be measured from here yet, naming what would measure it; `stale` when origin/main no longer carries it, naming the commit that removed it; `decline` when it holds and is not worth a car, with the reason. Write the evidence to a file in your run directory and run `boss triage <this packet> <route> --evidence-file <PATH>`: the verb checks the route against this step's `disposition` set, writes `evidence`, and reads the packet back, and the file keeps a backtick intact where argv would run it as a command (2376b89e). The evidence names what you read, the origin/main sha you read it at (`git rev-parse origin/main`), when (`date -u`), the open list's `.total`, and each near-duplicate you ruled out and why — so the next reader can re-run it rather than trust it.
 
 AN ABSENCE VERDICT — does-not-reproduce, already-fixed, `stale` — is the most expensive one to get wrong, because a well-evidenced wrong answer is a worse record than no answer at all: the next reader trusts it. Two rules, both bought on 2026-09-21 (backlog fac521bc).
 
@@ -209,23 +209,26 @@ agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "med
 # so the author now decides those and asks only the five classes named.
 # Pinned with page-audit's sites by
 # the_author_decides_from_the_company_frame.rs.
-metadata_defaults = { procedure = "File the design-doc that answers this item: `boss design <title> --markdown-file <file> --question 'Qn|title|proposal' ... --answers <this packet>`. The verb writes the design's id here as design_id and completes this step; the founder's design-review opens on it, asking for that design on its own packet page. A design filed with --no-questions asks nothing, so the verb records this step `recorded` instead: no review opens for anyone, and the build goes ahead as the design decides (backlog ac141c99). ALREADY ANSWERED (backlog 2d3cbeb2): when a design that already exists answers this item, file no second one — complete this step with `boss step complete <this packet> --step draft-design --field design_id=<that design's FULL id> --field disposition=duplicate`. The item closes on its duplicate terminal naming that design, and no review opens, because the decision it would ask for belongs to that design. DIED WHILE IT WAITED (backlog 7c0fd1e3): when your measurement before drafting finds that origin/main or the live system no longer carries the claim, or that it holds and is not worth a design, file no design. Write what you measured — the origin/main sha (`git rev-parse origin/main`), when (`date -u`), and the commit or read that shows it — to a file in your run directory and complete this step with `boss step complete <this packet> --step draft-design --field disposition=stale --field-file evidence=<PATH>`, or `--field disposition=decline` with the reason in that file. Those two values, and no others, owe no design_id; the item closes on its `stale` or `declined` terminal and no review opens.\n\nDECIDE WHAT THE FRAME DECIDES; ASK ONLY WHAT IT CANNOT (backlog 4f71e608). A --question goes to David, and David, 2026-09-24: \"I do sort of think you are pushing too many questions to me that you could answer on your own. Remember we are building a company, run by one person plus agents, that is going to run a hosting business based on its open source release.\" That frame, he said, is the common-sense guide to our audits' gap analysis and to clearing out, then cleaning up, the demo tenant's leftover pieces. And: \"I can always provide feedback later too as our software is designed for making low cost changes.\" So every choice that frame answers — one person plus agents; a hosting business on the open-source release; our instance runs only the modules it uses and the rest stay for the example tenants; the demo tenant's leftovers cleared out, then cleaned up — is DECIDED in the markdown with its reason, and recorded on this item as `decided_<date>_<source>` once the design is filed (`boss job patch <this packet> <file.json>` with the object {\"decided_2026-09-24_1a2b3c4d\": \"<the decision> — because <the reason>\"}, the date read from `date -u +%F`, never typed, and the source the first eight characters of the design's id, which `boss design` just wrote here as design_id, copied). The source in the name is what makes the patch safe: it merges top-level keys and REPLACES one of the same name, so a key named only by its date let two decisions on one item on one day overwrite each other, the first surviving only in the event log (backlog 46b55136). Several decisions from one design ride in that one key's value, one per line, and a reader finds every decision an item carries as every metadata key that begins `decided_`. Only strategy or priority trade-offs, trust and security boundaries, credentials, money, and brand or voice may ride as a --question. With none left, file with --no-questions — a doc that records decisions rather than asking for them — and David corrects any of them later through the ordinary cheap-change path." }
+metadata_defaults = { completion_contract = "backlog-draft-duplicate-v1", procedure = "File the design-doc that answers this item: `boss design <title> --markdown-file <file> --question 'Qn|title|proposal' ... --answers <this packet>`. The verb writes the design's id here as design_id and completes this step; the founder's design-review opens on it, asking for that design on its own packet page. A design filed with --no-questions asks nothing, so the verb records this step `recorded` instead: no review opens for anyone, and the build goes ahead as the design decides (backlog ac141c99). ALREADY ANSWERED (backlog 2d3cbeb2): when a design that already exists answers this item, file no second one — complete this step with `boss step complete <this packet> --step draft-design --field design_id=<that design's FULL id> --field disposition=duplicate`. When another open backlog item covers this one, use the same command with --field duplicate_of=<the original item's FULL id> in place of the design_id. The item closes on its duplicate terminal and opens no review. DIED WHILE IT WAITED (backlog 7c0fd1e3): when your measurement before drafting finds that origin/main or the live system no longer carries the claim, or that it holds and is not worth a design, file no design. Write what you measured — the origin/main sha (`git rev-parse origin/main`), when (`date -u`), and the commit or read that shows it — to a file in your run directory and complete this step with `boss step complete <this packet> --step draft-design --field disposition=stale --field-file evidence=<PATH>`, or `--field disposition=decline` with the reason in that file. Those two withdrawals owe no design_id; the item closes on its `stale` or `declined` terminal and no review opens.\n\nDECIDE WHAT THE FRAME DECIDES; ASK ONLY WHAT IT CANNOT (backlog 4f71e608). A --question goes to David, and David, 2026-09-24: \"I do sort of think you are pushing too many questions to me that you could answer on your own. Remember we are building a company, run by one person plus agents, that is going to run a hosting business based on its open source release.\" That frame, he said, is the common-sense guide to our audits' gap analysis and to clearing out, then cleaning up, the demo tenant's leftover pieces. And: \"I can always provide feedback later too as our software is designed for making low cost changes.\" So every choice that frame answers — one person plus agents; a hosting business on the open-source release; our instance runs only the modules it uses and the rest stay for the example tenants; the demo tenant's leftovers cleared out, then cleaned up — is DECIDED in the markdown with its reason, and recorded on this item as `decided_<date>_<source>` once the design is filed (`boss job patch <this packet> <file.json>` with the object {\"decided_2026-09-24_1a2b3c4d\": \"<the decision> — because <the reason>\"}, the date read from `date -u +%F`, never typed, and the source the first eight characters of the design's id, which `boss design` just wrote here as design_id, copied). The source in the name is what makes the patch safe: it merges top-level keys and REPLACES one of the same name, so a key named only by its date let two decisions on one item on one day overwrite each other, the first surviving only in the event log (backlog 46b55136). Several decisions from one design ride in that one key's value, one per line, and a reader finds every decision an item carries as every metadata key that begins `decided_`. Only strategy or priority trade-offs, trust and security boundaries, credentials, money, and brand or voice may ride as a --question. With none left, file with --no-questions — a doc that records decisions rather than asking for them — and David corrects any of them later through the ordinary cheap-change path." }
 # REQUIRED, EXCEPT FOR A CLAIM THAT DIED WAITING (backlog 7c0fd1e3,
 # design 5415496a Q1, David 2026-11-27). b1c03f14, c396d6ed and
 # e2798490 waited here after the surface each was about was retired,
 # and 128 items waited here on 2026-11-26 while the design-queue sweep
 # measured some of them stale: a required `design_id` left a dead claim
 # no exit but filing a design for nothing. `optional_when` lifts the
-# requirement for exactly the two declared `disposition` values below,
-# judged on the candidate metadata before the step completes. `filed`,
-# `recorded`, `duplicate` and an absent disposition still require it,
-# and so does every version before this one, whose row declares no
-# exception.
+# requirement before the step completes. `filed`, `recorded` and an
+# absent disposition still require it. A duplicate must name exactly
+# one of a design or another open backlog item (bundle 5cb8e85d).
 [[workflow.step.fields]]
 name = "design_id"
 field_type = "string"
 required = true
-optional_when = { field = "disposition", values = ["stale", "decline"] }
+optional_when = { field = "disposition", values = ["stale", "decline", "duplicate"] }
+
+[[workflow.step.fields]]
+name = "duplicate_of"
+field_type = "string"
+required = false
 # A DRAFT MAY FIND THE QUESTION ALREADY ANSWERED (backlog 2d3cbeb2,
 # 2026-09-23). The draft-design analyst on f5c1e556 (run 0bb07052)
 # found design bffc0aba already answering it, and the step had no
@@ -237,8 +240,8 @@ optional_when = { field = "disposition", values = ["stale", "decline"] }
 # disposition (6c114a23, 2802ba8c): OPTIONAL, enum-checked at
 # completion, read by the `duplicate` terminal below, and read
 # NEGATIVELY by `design-review`, so a draft that filed a design carries
-# none and opens the review exactly as before. `design_id` stays
-# required: on a duplicate it names the design that covers the item.
+# none and opens the review exactly as before. A draft duplicate names
+# either the design or the open backlog item that covers it.
 #
 # TWO VALUES, AND `filed` IS THE ORDINARY ONE. A one-value type is not
 # an enum to the validator (step_registry.rs `validate_field_type`
@@ -266,7 +269,7 @@ optional_when = { field = "disposition", values = ["stale", "decline"] }
 # claim dead, or alive and not worth a design. They name the triage
 # step's own values and route to the SAME `stale` and `declined`
 # terminals, and `design-review` reads the negative of both, so no
-# empty decision opens. They are the only values that lift `design_id`.
+# empty decision opens.
 [[workflow.step.fields]]
 name = "disposition"
 field_type = "duplicate|filed|recorded|stale|decline"
@@ -394,7 +397,7 @@ title_template = "Build the change"
 # waits on; a proven or closed car does not hold it, so the rule's own
 # completion passes. The predicate is the shed's (`awaiting_proof`);
 # the adapter is crates/core/boss-jobs/src/item_awaits_its_car.rs.
-metadata_defaults = { completion_contract = "item-awaits-its-car-v1" }
+metadata_defaults = { completion_contract = "backlog-build-evidence-v1" }
 authority_role = "platform-admin"
 # HOW AN AGENT RUNS IT, declared once (design c87fb59b car 1, backlog
 # 028891cf). This is the step the executor lane hands to the agent:
@@ -461,7 +464,27 @@ executor = "model:opus|sol"
 # on the live read-back, not on the builder's word.
 [[workflow.step.fields]]
 name = "disposition"
-field_type = "stale|duplicate|decline|delivered"
+field_type = "stale|duplicate|decline|delivered|observe"
+required = false
+
+# THE WINDOW A LIVE CHANGE STILL OWES (design 236e5c94, backlog c1203e84),
+# recorded only with the disposition `observe`. The contract refuses that
+# disposition without all three: the packet whose record started the
+# window, when it started, and its length. boss_jobs::required_observation
+# reads them, and nothing else does.
+[[workflow.step.fields]]
+name = "observation_receipt"
+field_type = "string"
+required = false
+
+[[workflow.step.fields]]
+name = "observation_started_at"
+field_type = "string"
+required = false
+
+[[workflow.step.fields]]
+name = "observation_seconds"
+field_type = "string"
 required = false
 
 [[workflow.step]]
@@ -493,6 +516,58 @@ fields = [
 ]
 
 [[workflow.step]]
+title = "observe"
+kind = "task"
+# A REQUIRED READING HAS ITS OWN READY TIME (design 236e5c94, David
+# 2026-12-29: "Use the observation protocol and its recorded start receipt
+# to withhold the observation until it can be made, at every priority.
+# Preserve priority on its original item and keep optional deferrals under
+# the existing urgency rule."). Backlog c1203e84: aad6c5db stood at a ready
+# `build` for the day its change had to be watched, and three pulls gave it
+# to a builder with nothing to build.
+#
+# Pending until the clock rule a-required-observation-opens-when-its-
+# window-ends writes `observation_open` on the item, because a predicate
+# cannot compare two instants. A pending step is no seat's to pull or to
+# claim, and counts for nothing in urgent-first. The contract reads the
+# window again from the completed build and refuses an answer given before
+# its end, so writing that key early gains nothing.
+ready_when = "steps.build.done AND steps.build.metadata.disposition = \"observe\" AND job.metadata.observation_open = true"
+title_template = "Read what the live change did"
+audience = { role = "platform-admin" }
+# A read of the live system and a verdict, no car: the setting
+# `prove-delivery` carries.
+agent = { profile = "analyst", model = "opus-5-5", budget_usd = 2, effort = "medium" }
+metadata_defaults = { completion_contract = "required-observation-v1", procedure = "The change is live and its window has ended. The item's `observation` names the packet that started the window, its start and its end. Read the live system over that whole window, by the finish line of the item. `reading`: what you read, from where, and the numbers. `result`: `met` closes the item; `not-met` opens `rebuild`. A window you could not read in full is neither: say what is missing on the item's next_action and leave this step open." }
+fields = [
+  { name = "result", field_type = "met|not-met", required = true },
+  { name = "reading", field_type = "string", required = true },
+]
+
+[[workflow.step]]
+title = "rebuild"
+kind = "task"
+# AN ADVERSE READING RETURNS THE WORK (design 236e5c94). The change that
+# answered the item is live and did not do what it was for, so the item is
+# built again here, at its own priority. The contract asks for a car proven
+# AFTER the reading: the first one is still proven and answers nothing now.
+ready_when = "steps.observe.done AND steps.observe.metadata.result = \"not-met\""
+title_template = "Repair what the reading found"
+metadata_defaults = { completion_contract = "observation-repair-v1" }
+authority_role = "platform-admin"
+agent = { profile = "builder", model = "opus-5-5", budget_usd = 5, effort = "high" }
+executor = "model:opus|sol"
+# A repair has no `delivered` and no second window: one that needs either
+# is a new item, which says what was learned here.
+[[workflow.step.fields]]
+name = "disposition"
+field_type = "stale|duplicate|decline"
+required = false
+
+# Every outcome waits for a marked item's return from Admission, the three
+# withdrawals as well as `closed` (753f931b): closing skips each step still
+# open, so a withdrawal that did not wait lost the hand-off unrecorded.
+[[workflow.step]]
 title = "duplicate"
 kind = "outcome"
 # THREE ARMS, ONE PER PLACE A REFUTATION CAN BE FOUND — see the
@@ -506,7 +581,7 @@ kind = "outcome"
 # (2d3cbeb2) — see `disposition` on `draft-design`. `closed` needs no
 # matching edit: with the review skipped, `build` skips, and `closed`'s
 # every disjunct reads a step that never completed.
-ready_when = "(steps.triage.done AND steps.triage.metadata.disposition = \"duplicate\") OR (steps.build.done AND steps.build.metadata.disposition = \"duplicate\") OR (steps.measure.done AND steps.measure.metadata.disposition = \"duplicate\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"duplicate\")"
+ready_when = "(steps.readmission.done OR NOT (job.metadata.readmitted_in > \"\")) AND ((steps.triage.done AND steps.triage.metadata.disposition = \"duplicate\") OR (steps.build.done AND steps.build.metadata.disposition = \"duplicate\") OR (steps.rebuild.done AND steps.rebuild.metadata.disposition = \"duplicate\") OR (steps.measure.done AND steps.measure.metadata.disposition = \"duplicate\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"duplicate\"))"
 title_template = "Closed as a duplicate"
 metadata_defaults = { outcome_kind = "withdrawn" }
 terminal = { outcome = "duplicate" }
@@ -516,7 +591,7 @@ title = "stale"
 kind = "outcome"
 # The draft-design arm (backlog 7c0fd1e3): a claim that died while it
 # waited for its design — see `disposition` on `draft-design`.
-ready_when = "(steps.triage.done AND steps.triage.metadata.disposition = \"stale\") OR (steps.build.done AND steps.build.metadata.disposition = \"stale\") OR (steps.measure.done AND steps.measure.metadata.disposition = \"stale\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"stale\")"
+ready_when = "(steps.readmission.done OR NOT (job.metadata.readmitted_in > \"\")) AND ((steps.triage.done AND steps.triage.metadata.disposition = \"stale\") OR (steps.build.done AND steps.build.metadata.disposition = \"stale\") OR (steps.rebuild.done AND steps.rebuild.metadata.disposition = \"stale\") OR (steps.measure.done AND steps.measure.metadata.disposition = \"stale\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"stale\"))"
 title_template = "Closed \u2014 the claim no longer holds"
 metadata_defaults = { outcome_kind = "withdrawn" }
 terminal = { outcome = "stale" }
@@ -526,10 +601,21 @@ title = "declined"
 kind = "outcome"
 # The draft-design arm (backlog 7c0fd1e3): the draft found the claim
 # holds and is not worth a design — see `disposition` on `draft-design`.
-ready_when = "(steps.triage.done AND steps.triage.metadata.disposition = \"decline\") OR (steps.measure.done AND steps.measure.metadata.disposition = \"decline\") OR (steps.design-review.done AND steps.design-review.metadata.verdict = \"declined\") OR (steps.build.done AND steps.build.metadata.disposition = \"decline\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"decline\")"
+ready_when = "(steps.readmission.done OR NOT (job.metadata.readmitted_in > \"\")) AND ((steps.triage.done AND steps.triage.metadata.disposition = \"decline\") OR (steps.measure.done AND steps.measure.metadata.disposition = \"decline\") OR (steps.design-review.done AND steps.design-review.metadata.verdict = \"declined\") OR (steps.build.done AND steps.build.metadata.disposition = \"decline\") OR (steps.rebuild.done AND steps.rebuild.metadata.disposition = \"decline\") OR (steps.draft-design.done AND steps.draft-design.metadata.disposition = \"decline\"))"
 title_template = "Closed without action"
 metadata_defaults = { outcome_kind = "aborted" }
 terminal = { outcome = "declined" }
+
+# The readmission pass (fd7540e6, design 187ab077 D6) marks a batch
+# before converting its open items to this protocol. Keep the entry
+# after the existing work steps so conversion can add it to an item
+# that already reached Build. Its readiness is independent of Build.
+[[workflow.step]]
+title = "readmission"
+kind = "at-station"
+ready_when = 'steps.filed.done AND job.metadata.readmitted_in > ""'
+title_template = "Sort this open item through Admission"
+metadata_defaults = { station = "f337ece7-8cb3-46b2-830b-14f9c0e079e9" }
 
 [[workflow.step]]
 title = "closed"
@@ -568,12 +654,28 @@ kind = "outcome"
 # build closes the item as `completed` only once the live read-back is
 # on the record, never on the build alone.
 #
+# `observe` joins that list for the same reason (design 236e5c94): the
+# item closes on a reading that was met, or on the repair after one that
+# was not, never on the build that still owed it.
+#
 # THE MEASURE DISJUNCT EXCLUDES FIVE, since c4d82c6f: the three
 # withdrawals plus `build` and `design`, which route a CONFIRMED claim
 # onward. Left out, a confirming measurement would make this Ready
 # beside the build it opened — the race above — and close the item as
 # completed with nothing built, which is the defect.
-ready_when = "(steps.measure.done AND NOT (steps.measure.metadata.disposition = \"stale\" OR steps.measure.metadata.disposition = \"duplicate\" OR steps.measure.metadata.disposition = \"decline\" OR steps.measure.metadata.disposition = \"build\" OR steps.measure.metadata.disposition = \"design\")) OR (steps.build.done AND NOT (steps.build.metadata.disposition = \"stale\" OR steps.build.metadata.disposition = \"duplicate\" OR steps.build.metadata.disposition = \"decline\" OR steps.build.metadata.disposition = \"delivered\")) OR steps.prove-delivery.done OR (steps.design-review.done AND NOT (steps.design-review.metadata.verdict = \"approved\" OR steps.design-review.metadata.verdict = \"declined\"))"
+# An item marked for readmission keeps the return evidence before normal
+# closure. Unmarked items took no hand-off and close on the same evidence
+# as before.
+ready_when = '''
+(steps.readmission.done OR NOT (job.metadata.readmitted_in > "")) AND (
+    (steps.measure.done AND NOT (steps.measure.metadata.disposition = "stale" OR steps.measure.metadata.disposition = "duplicate" OR steps.measure.metadata.disposition = "decline" OR steps.measure.metadata.disposition = "build" OR steps.measure.metadata.disposition = "design"))
+    OR (steps.build.done AND NOT (steps.build.metadata.disposition = "stale" OR steps.build.metadata.disposition = "duplicate" OR steps.build.metadata.disposition = "decline" OR steps.build.metadata.disposition = "delivered" OR steps.build.metadata.disposition = "observe"))
+    OR steps.prove-delivery.done
+    OR (steps.observe.done AND NOT (steps.observe.metadata.result = "not-met"))
+    OR (steps.rebuild.done AND NOT (steps.rebuild.metadata.disposition = "stale" OR steps.rebuild.metadata.disposition = "duplicate" OR steps.rebuild.metadata.disposition = "decline"))
+    OR (steps.design-review.done AND NOT (steps.design-review.metadata.verdict = "approved" OR steps.design-review.metadata.verdict = "declined"))
+)
+'''
 title_template = "Backlog item closed"
 metadata_defaults = { outcome_kind = "completed" }
 terminal = { outcome = "completed" }

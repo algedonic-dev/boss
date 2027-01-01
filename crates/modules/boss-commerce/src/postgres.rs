@@ -5,7 +5,6 @@
 
 use async_trait::async_trait;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 use crate::port::{CommerceError, CommerceRepository, InvoiceCreate};
 use crate::types::*;
@@ -944,46 +943,25 @@ async fn insert_fact(
     source_table: &str,
     source_id: &str,
 ) -> Result<(), CommerceError> {
-    // INSERT ... ON CONFLICT ... RETURNING only returns a row on new
-    // inserts, so the conflict path gets an empty result. We upsert + then
-    // look up the id separately so both paths produce the same fact_id.
     // created_by carries fact provenance at service granularity — the
     // same fallback the gl_fact_projection_rules engine uses when a
-    // rule has no created_by_path (event.source). The old schema
-    // DEFAULT 'system' silently swallowed the missing bind.
-    sqlx::query(
-        "INSERT INTO financial_facts \
-            (id, kind, happened_on, payload, source_table, source_id, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'commerce') \
-         ON CONFLICT (kind, source_table, source_id) DO NOTHING",
+    // rule has no created_by_path (event.source).
+    let recorded = boss_ledger::record_fact_in_tx(
+        tx,
+        boss_ledger::FactWrite {
+            kind,
+            happened_on,
+            payload,
+            source_table: Some(source_table),
+            source_id: Some(source_id),
+            created_by: "commerce",
+        },
     )
-    .bind(boss_ledger::deterministic_fact_id(
-        kind,
-        source_table,
-        source_id,
-    ))
-    .bind(kind)
-    .bind(happened_on)
-    .bind(payload)
-    .bind(source_table)
-    .bind(source_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| CommerceError::Storage(e.to_string()))?;
-
-    let (fact_id,): (Uuid,) = sqlx::query_as(
-        "SELECT id FROM financial_facts \
-         WHERE kind = $1 AND source_table = $2 AND source_id = $3",
-    )
-    .bind(kind)
-    .bind(source_table)
-    .bind(source_id)
-    .fetch_one(&mut **tx)
     .await
     .map_err(|e| CommerceError::Storage(e.to_string()))?;
 
     let fact_ref = boss_ledger::FactRef {
-        id: fact_id,
+        id: recorded.id,
         kind,
         happened_on,
         payload,

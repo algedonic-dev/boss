@@ -1072,7 +1072,7 @@ fn jq_has_exit_status_flag(tail: &str) -> bool {
 }
 
 /// Does `word` appear in `text` as a whole word?
-fn has_word(text: &str, word: &str) -> bool {
+pub(crate) fn has_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(i, _)| {
         let before = text[..i]
             .chars()
@@ -2761,8 +2761,9 @@ pub struct ProseOnly {
 ///   literal search misses, which would turn a mixed file into a false
 ///   "only prose";
 /// - the file has at least one match and EVERY match is on a comment
-///   line (`//`, `/*`, `*`, `<!--`, `#` but not `#[`/`#!`) or after a
-///   trailing ` //` / ` # ` on its line — except a `///` inside the
+///   line (`//`, `/*`, `*`, `<!--`, `#` but not `#[`/`#!`; in a `.md`
+///   file `<!--` alone) or after a trailing ` //` / ` # ` on its line —
+///   except a `///` inside the
 ///   body of a clap-derived item, which is the `--help` text the binary
 ///   renders, so a grep of it checks behaviour (`clap_help_lines`,
 ///   backlog ab918f00).
@@ -2781,7 +2782,8 @@ pub fn a_grep_only_prose_answers(
         let words = shell_words(segment);
         let path = shown_path(&words, &vars)?;
         let (pattern, alternatives, fold) = literal_grep(&words)?;
-        let lines = prose_only_matches(&read(&path)?, &alternatives, fold)?;
+        let markdown = path.to_ascii_lowercase().ends_with(".md");
+        let lines = prose_only_matches(&read(&path)?, &alternatives, fold, markdown)?;
         Some(ProseOnly {
             path,
             pattern,
@@ -2942,11 +2944,14 @@ fn literal_grep(words: &[String]) -> Option<(String, Vec<String>, bool)> {
 }
 
 /// Every line matching one of `alternatives`, when there is at least
-/// one and every occurrence on every one of them sits in a comment.
+/// one and every occurrence on every one of them sits in a comment. In
+/// `markdown` a `#` opens a heading and a `*` a list item, which are the
+/// file's own content; only `<!--` opens a comment (backlog a8a58999).
 fn prose_only_matches(
     text: &str,
     alternatives: &[String],
     fold: bool,
+    markdown: bool,
 ) -> Option<Vec<(usize, String)>> {
     let help = clap_help_lines(text);
     let mut matched = Vec::new();
@@ -2963,7 +2968,11 @@ fn prose_only_matches(
         if at.is_empty() {
             continue;
         }
-        let prose_from = prose_starts_at(line).filter(|_| !help[i]);
+        let prose_from = if markdown {
+            line.trim_start().starts_with("<!--").then_some(0)
+        } else {
+            prose_starts_at(line).filter(|_| !help[i])
+        };
         if at.iter().any(|&p| prose_from.is_none_or(|from| p < from)) {
             return None;
         }
@@ -5459,6 +5468,25 @@ echo \"THE SITE CLAIMS ARE MARKED AND CHECKED\"";
         ] {
             let found = a_grep_only_prose_answers(probe, |_| Some(file.to_string()));
             assert_eq!(found.is_some(), named, "{file:?} -> {found:?}");
+        }
+    }
+
+    /// IN MARKDOWN A HEADING IS CONTENT (backlog a8a58999), and so is a
+    /// list item or a `#` in a sentence. Its one comment is `<!--`. The
+    /// same lines in any other file are read as before.
+    #[test]
+    fn a_markdown_heading_is_not_a_comment() {
+        for (line, in_markdown) in [
+            ("## zoomBoxOf\n", false),
+            ("* zoomBoxOf is an item\n", false),
+            ("issue # zoomBoxOf\n", false),
+            ("  <!-- zoomBoxOf retired -->\n", true),
+        ] {
+            for (path, named) in [("docs/a.md", in_markdown), ("docs/a.sh", true)] {
+                let probe = format!("git show HEAD:{path} | grep -c zoomBoxOf");
+                let found = a_grep_only_prose_answers(&probe, |_| Some(line.to_string()));
+                assert_eq!(found.is_some(), named, "{path} {line:?} -> {found:?}");
+            }
         }
     }
 

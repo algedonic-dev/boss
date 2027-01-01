@@ -1032,6 +1032,9 @@ mod tests {
             // The builder's run is in the brief; it is not the
             // reviewer's to close (review 0545d1b1 item 5).
             "never the car's builder run",
+            // A claimed approval is read against its record (design
+            // ecea7948): car 8b6929e2 said "approved" and nothing showed it.
+            "a person approved, reviewed or chose its content",
             // A LANDED review compares the proof with the claim and
             // records which it was (backlog 490acf06): three landed
             // reviews measured production by hand on 2026-10-19 and the
@@ -1071,6 +1074,38 @@ mod tests {
                 "the reviewer rules carry the builder's `{builders_only}`"
             );
         }
+    }
+
+    /// WHAT BLOCKS IS WRITTEN ONCE (backlog 1e775219; David, design 4bbc4b65).
+    /// Until 2026-12-30 the rules asked for `blocking` or `advisory` and never
+    /// said where the line is, so each account drew its own: on first reviews
+    /// one sent back 73 percent and the others 19 and 23. The four cases stand
+    /// in the reviewer rules and the tenant reviewer's point at them.
+    #[test]
+    fn the_reviewer_rules_say_what_makes_a_finding_block() {
+        let doc = |name| read(&repo(), name).expect("reads").expect("is authored");
+        let text = doc("reviewer");
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("**What blocks"))
+            .unwrap_or_else(|| panic!("the reviewer rules say what makes a finding `blocking`"));
+        for case in [
+            "in ordinary use",
+            "lose data, spend money, expose a secret, give or remove authority",
+            "cannot be undone",
+            "other than what David decided",
+            "no test would notice",
+            "Every other finding is `advisory` and never makes a verdict `changes`",
+            "file each as an item of its own",
+        ] {
+            assert!(line.contains(case), "the line lost `{case}`: {line}");
+        }
+        let tenant = doc("tenant-reviewer");
+        assert!(tenant.contains("what blocks is rule 4 of [reviewer-rules.md](reviewer-rules.md)"));
+        assert!(
+            !tenant.contains("in ordinary use"),
+            "one statement, not two"
+        );
     }
 
     /// THE ROSTER IS THE BUNDLE, NOT A LIST HERE (CLAUDE.md 9a). The

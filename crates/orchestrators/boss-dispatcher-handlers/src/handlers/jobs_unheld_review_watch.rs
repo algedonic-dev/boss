@@ -37,7 +37,11 @@
 //! THE WAIT is the step's recorded ready flip, `since` off the queue-age
 //! lens (`became_ready_at`, else its `updated_at` lower bound — the lens
 //! labels which). A nomination returned to the station does not flip the
-//! status, so the wait it already served still counts. A step the lens
+//! status, so the wait it already served still counts. A re-review is
+//! the one new obligation on an old step: once a repair answers a
+//! CHANGES the return leaves it named to nobody (efe5454e), so it is
+//! owed from that return, not from the first round's ready flip days
+//! before ([`owed_again_since`]). A step the lens
 //! does not carry cannot be dated and is not judged; when NONE of the
 //! candidates can be dated the read is refused, not passed.
 //!
@@ -72,6 +76,7 @@ use super::common::{
     Failures, api_client, get_json, jobs_where_slim, open_jobs_of_kind, owner_for_filing,
     rows_or_refuse, tell_owner, with_lane,
 };
+use super::jobs_return_stranded_review::NOTE_KEY;
 
 /// The handler's registered name.
 pub const HANDLER: &str = "jobs.unheld_review_watch";
@@ -140,10 +145,28 @@ pub struct Unheld {
     pub slug: String,
     /// The step's `at`, or `<kind>/<slug>` when it stands nowhere named.
     pub station: String,
+    /// When a re-review became owed ([`owed_again_since`]).
+    pub owed_again: Option<DateTime<Utc>>,
 }
 
 fn text(v: &Json, k: &str) -> String {
     v.get(k).and_then(Json::as_str).unwrap_or("").to_string()
+}
+
+/// When the re-review a repair made owed came back to its station: the
+/// `at` of the stranded-review return's note, read only while its reason
+/// is `repaired` and it names the head the car is held at now. Anything
+/// else is `None`, which keeps the older ready flip and so reads later,
+/// never earlier. Pure.
+pub fn owed_again_since(metadata: &Json) -> Option<DateTime<Utc>> {
+    let note = metadata.get(NOTE_KEY)?;
+    let head = text(note, "hold_sha");
+    if text(note, "reason") != "repaired" || head.is_empty() || head != text(metadata, "hold_sha") {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(&text(note, "at"))
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
 }
 
 /// The unheld candidates on the open board — before any bound is read.
@@ -184,6 +207,7 @@ pub fn unheld_steps(decl: &Declaration, packets: &[Json]) -> Vec<Unheld> {
                 step_id: text(step, "id"),
                 slug,
                 station,
+                owed_again: owed_again_since(&md),
             });
         }
     }
@@ -252,10 +276,11 @@ pub fn judge(
             j.unbounded += 1;
             continue;
         };
-        let Some(at) = since.get(&step.step_id).copied() else {
+        let Some(flipped) = since.get(&step.step_id).copied() else {
             j.undated += 1;
             continue;
         };
+        let at = step.owed_again.map_or(flipped, |owed| owed.max(flipped));
         let waited = (now - at).num_seconds() as f64 / 3600.0;
         if waited > bound {
             j.late.push(Late {
@@ -357,7 +382,7 @@ pub fn alarm_body(
         ),
         "subject": {"subject_kind": "custom", "id": station},
         "owner_id": owner,
-        "priority": "urgent",
+        "priority": "critical",
         "status": "open",
         "tags": [],
         "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -714,6 +739,66 @@ mod tests {
         assert_eq!((j.unbounded, j.undated), (1, 1));
     }
 
+    /// A REPAIRED ROUND IS OWED FROM ITS RETURN (efe5454e). The lens dates
+    /// a step from its FIRST ready flip and never again, and a re-review's
+    /// step first went ready days ago: undated by its return, every
+    /// unnamed re-review would read late the minute it reached the queue.
+    /// It is still alarmed once it has waited its own bound. Any other
+    /// return, or a hold that has moved since the note, keeps the older
+    /// date.
+    #[test]
+    fn a_repaired_re_review_is_late_by_its_return_and_not_by_its_first_ready() {
+        let returned = |id: &str, reason: &str, head: &str, at: &str| {
+            car(
+                id,
+                "review",
+                None,
+                json!({"hold": "trust boundary", "hold_sha": "bbbb",
+                       NOTE_KEY: {"reason": reason, "hold_sha": head, "at": at}}),
+            )
+        };
+        let packets = [
+            returned("fresh", "repaired", "bbbb", "2026-11-15T20:00:00+00:00"),
+            returned("waited", "repaired", "bbbb", "2026-11-15T17:15:00+00:00"),
+            returned(
+                "unclaimed",
+                "unclaimed",
+                "bbbb",
+                "2026-11-15T20:00:00+00:00",
+            ),
+            returned("moved", "repaired", "aaaa", "2026-11-15T20:00:00+00:00"),
+            returned("undatable", "repaired", "bbbb", "soon"),
+        ];
+        let flips: Vec<String> = packets
+            .iter()
+            .map(|p| format!("{}-review", p["id"].as_str().unwrap()))
+            .collect();
+        let flips: Vec<(&str, &str)> = flips
+            .iter()
+            .map(|step| (step.as_str(), "2026-11-13T20:15:00Z"))
+            .collect();
+        let j = judge(
+            unheld_steps(&decl(), &packets),
+            &BTreeMap::from([((17, "review".to_string()), 2.0)]),
+            &ready_since(lens(&flips)["data"].as_array().unwrap()),
+            at(NOW),
+        );
+        let late: BTreeMap<&str, f64> = j
+            .late
+            .iter()
+            .map(|l| (l.step.packet.as_str(), l.waited_hours))
+            .collect();
+        assert_eq!(
+            late,
+            BTreeMap::from([
+                ("waited", 3.0),
+                ("unclaimed", 48.0),
+                ("moved", 48.0),
+                ("undatable", 48.0),
+            ])
+        );
+    }
+
     #[test]
     fn one_alarm_per_station_names_every_late_step_oldest_first() {
         let packets = vec![
@@ -754,7 +839,7 @@ mod tests {
             "r",
         );
         assert_eq!(body["kind"], "backlog-item");
-        assert_eq!(body["priority"], "urgent");
+        assert_eq!(body["priority"], "critical");
         assert_eq!(body["owner_id"], "emp-owner");
         let m = &body["metadata"];
         assert_eq!(m[STATION_KEY], LANDED_AT);

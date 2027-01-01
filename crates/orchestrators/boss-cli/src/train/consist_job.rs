@@ -1225,6 +1225,13 @@ p['initContainers'][0]['command'].pop()
 p['initContainers'][0]['volumeMounts'].pop()
 del p['containers'][0]['volumeMounts'][1]['subPath']
 assert d.recognized(t,old), 'retained pre-private-scratch job must remain recognized'
+# Being deleted changes no worker's declaration (backlog 691d0ba4).
+for worker in [current,old]:
+    leaving=copy.deepcopy(worker); leaving['metadata'].update(deletionTimestamp='2026-12-28T00:11:16Z',deletionGracePeriodSeconds=0,finalizers=['foregroundDeletion'])
+    assert d.recognized(t,leaving), 'a worker being deleted is still declared'
+    assert d.normalized(leaving)['metadata'].get('deletionTimestamp'), 'every other reader still sees it is leaving'
+    foreign=copy.deepcopy(leaving); foreign['spec']['template']['spec']['hostPID']=True
+    assert not d.recognized(t,foreign), 'another shape being deleted is still reported'
 for candidate in [current,old]:
     earlier=copy.deepcopy(candidate); earlier['spec']['template']['spec']['containers'][0]['command'].pop()
     assert d.recognized(t,earlier), 'existing EDIT_LEVEL generation remains recognized'

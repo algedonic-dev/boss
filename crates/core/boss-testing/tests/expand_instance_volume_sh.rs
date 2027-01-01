@@ -260,12 +260,12 @@ const BIG_DISK_UUID: &str = "0c0ffee0-1111-2222-3333-444455556666";
 fn a_standalone_declaration_already_covering_growth_owes_no_smaller_writeback() {
     let c = Cluster::new("standalone-already-declared");
     let mut claim = c.pvc_now();
-    claim["metadata"]["name"] = json!("boss-backups");
-    c.put("pvc-boss-boss-backups.json", claim);
+    claim["metadata"]["name"] = json!("boss-backups-2");
+    c.put("pvc-boss-boss-backups-2.json", claim);
     let mut vol = c.get(&format!("vol-{VOL}.json"));
-    vol["status"]["kubernetesStatus"]["pvcName"] = json!("boss-backups");
+    vol["status"]["kubernetesStatus"]["pvcName"] = json!("boss-backups-2");
     c.put(&format!("vol-{VOL}.json"), vol);
-    let out = c.run(&["--plan", NS, "boss-backups", "30Gi"], &[]);
+    let out = c.run(&["--plan", NS, "boss-backups-2", "30Gi"], &[]);
     assert!(out.status.success(), "{}", text(&out));
     let plan = String::from_utf8_lossy(&out.stdout);
     assert!(!plan.contains("tree write-back owed:"), "{plan}");
@@ -1205,10 +1205,10 @@ fn largest_fit_holds_physical_space_two_times_and_ceiling_without_changing_appro
         assert_eq!(c.plan(expected).1, hash);
         assert!(!c.patched());
     }
-    // The SoR's claim at the default 100Gi: its reviewed scoped ceiling
-    // (135Gi, design ac19d2e1) binds below 2x and below the disk's fit.
+    // The SoR's claim at 135Gi: its reviewed scoped ceiling (200Gi, design
+    // ac19d2e1) binds below 2x and below the disk's fit.
     let c = largest_fit_cluster("eiv-largest-ceiling");
-    c.sized(100);
+    c.sized(135);
     c.nodes(json!([lh_node(
         "w-2",
         SMALL_DISK_UUID,
@@ -1220,7 +1220,7 @@ fn largest_fit_holds_physical_space_two_times_and_ceiling_without_changing_appro
     let out = c.run(&["--plan-largest", NS, PVC], &[]);
     assert!(out.status.success(), "{}", text(&out));
     let proposal: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(proposal["args"], json!([NS, PVC, "135Gi"]));
+    assert_eq!(proposal["args"], json!([NS, PVC, "200Gi"]));
     assert!(!c.patched());
 }
 
@@ -1665,11 +1665,12 @@ fn it_grows_only_by_at_most_double_and_under_the_ceiling() {
     c.plan("40Gi");
 
     // The fixture is the SoR's own claim, which carries the one reviewed
-    // scoped ceiling (design ac19d2e1): 135Gi, not the default 100Gi.
-    c.sized(80);
-    let out = c.refused("136Gi");
-    assert!(out.contains("ceiling") && out.contains("135Gi"), "{out}");
-    c.plan("135Gi");
+    // scoped ceiling (design ac19d2e1): 200Gi, not the default 100Gi.
+    c.sized(135);
+    c.roomy();
+    let out = c.refused("201Gi");
+    assert!(out.contains("ceiling") && out.contains("200Gi"), "{out}");
+    c.plan("200Gi");
 }
 
 // ------------------------------------------------- the scoped ceiling
@@ -1679,47 +1680,48 @@ fn it_grows_only_by_at_most_double_and_under_the_ceiling() {
 // left, and discovery refused (ops-request 63adc7df, exit 78). The
 // decision: 100Gi stays every claim's default; ONE reviewed declaration
 // lets boss/pgdata-postgres-0, bound to its named volume and no other,
-// plan to 135Gi — still under 2x, the ledger and physical fit, and the
-// passkey-signed hash.
+// plan past it: to 135Gi then, and to 200Gi since backlog 5a00a337.
+// Still under 2x, the ledger and physical fit, and the passkey-signed
+// hash.
 
 #[test]
 fn the_reviewed_postgres_claim_plans_discovers_and_grows_to_its_scoped_ceiling() {
     let c = Cluster::new("eiv-scoped-ceiling");
-    c.sized(100);
+    c.sized(135);
     c.roomy();
-    let out = c.refused("136Gi");
+    let out = c.refused("201Gi");
     assert!(
-        out.contains("over the ceiling 135Gi") && out.contains(VOL) && out.contains("ac19d2e1"),
+        out.contains("over the ceiling 200Gi") && out.contains(VOL) && out.contains("ac19d2e1"),
         "the refusal names the scoped ceiling and where it comes from: {out}"
     );
-    let (plan, hash) = c.plan("135Gi");
+    let (plan, hash) = c.plan("200Gi");
     // The signed bytes bind the ceiling's provenance with the volume.
     assert!(
         plan.contains(&format!(
-            "the ceiling 135Gi (SCOPED_CEILING_GIB in {SCRIPT}, reviewed for {NS}/{PVC} bound to {VOL} only; design ac19d2e1)"
+            "the ceiling 200Gi (SCOPED_CEILING_GIB in {SCRIPT}, reviewed for {NS}/{PVC} bound to {VOL} only; design ac19d2e1, raised from 135Gi by backlog 5a00a337)"
         )),
         "{plan}"
     );
     assert!(plan.contains(&format!("volume: {VOL}")), "{plan}");
     assert!(
-        plan.contains("the largest size one run grants is 135Gi"),
+        plan.contains("the largest size one run grants is 200Gi"),
         "{plan}"
     );
     // Discovery resolves the same ceiling, and proposes the same bytes.
     let out = c.run(&["--plan-largest", NS, PVC], &[]);
     assert!(out.status.success(), "{}", text(&out));
     let proposal: Value = serde_json::from_slice(&out.stdout).expect("one typed proposal");
-    assert_eq!(proposal["args"], json!([NS, PVC, "135Gi"]));
+    assert_eq!(proposal["args"], json!([NS, PVC, "200Gi"]));
     assert_eq!(proposal["plan"], plan);
     assert_eq!(proposal["plan_sha256"], hash);
     assert!(!c.patched(), "{:?}", c.calls());
     // And the executor, given the signed hash, grows it and proves it.
-    let o = c.run(&[NS, PVC, "135Gi", &hash], &[]);
+    let o = c.run(&[NS, PVC, "200Gi", &hash], &[]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert_eq!(
         c.pvc_now()["spec"]["resources"]["requests"]["storage"],
-        "135Gi"
+        "200Gi"
     );
     assert_eq!(effect_lines(&out).len(), 1, "{out}");
 }
@@ -1765,7 +1767,7 @@ fn a_rebound_postgres_claim_is_refused_rather_than_given_its_reviewed_ceiling() 
     let mut p = pvc("100Gi", "100Gi", "Bound");
     p["spec"]["volumeName"] = json!(OTHER_VOL);
     c.put(&format!("pvc-{NS}-{PVC}.json"), p);
-    for size in ["101Gi", "135Gi"] {
+    for size in ["101Gi", "200Gi"] {
         let out = c.refused(size);
         assert!(
             out.contains(OTHER_VOL) && out.contains(VOL) && out.contains("ac19d2e1"),
@@ -1785,8 +1787,8 @@ fn a_changed_scoped_ceiling_voids_a_plan_signed_under_the_old_one() {
     c.roomy();
     let (_, hash) = c.plan("120Gi");
     let edited = c.script_copy(|s| {
-        assert!(s.contains("\nSCOPED_CEILING_GIB=135\n"), "the declaration");
-        s.replace("\nSCOPED_CEILING_GIB=135\n", "\nSCOPED_CEILING_GIB=130\n")
+        assert!(s.contains("\nSCOPED_CEILING_GIB=200\n"), "the declaration");
+        s.replace("\nSCOPED_CEILING_GIB=200\n", "\nSCOPED_CEILING_GIB=130\n")
     });
     let o = c.run_script(edited.clone(), &["--plan", NS, PVC, "120Gi"], &[]);
     assert!(o.status.success(), "{}", text(&o));

@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use boss_core::job::{Job, JobStatus, Priority, Step, StepStatus, Subject};
+use boss_core::partition::Partition;
 use boss_core::port::EventBus;
 use boss_core::publisher::DomainPublisher;
 use boss_jobs::http::{JobsApiState, router};
@@ -57,7 +58,7 @@ impl RosterLookup for AdminRoster {
     }
 }
 
-fn admin_header() -> String {
+pub(super) fn admin_header() -> String {
     serde_json::json!({
         "id": "emp-bootstrap-admin",
         "role": "platform-admin",
@@ -72,7 +73,7 @@ fn admin_header() -> String {
 /// The router, and the repository behind it — the cars are written
 /// straight into the repository, as the gate's auto-park would leave
 /// them, because what is under test is the ITEM's door.
-fn app() -> (axum::Router, Arc<InMemoryJobs>) {
+pub(super) fn app() -> (axum::Router, Arc<InMemoryJobs>) {
     let kinds = Arc::new(InMemoryWorkflows::for_fixture());
     for spec in seedable_platform_workflows() {
         kinds.seed(spec).expect("seed platform kind");
@@ -87,6 +88,12 @@ fn app() -> (axum::Router, Arc<InMemoryJobs>) {
                 Scope::All,
             )
             .allow("platform-admin", Action::Read, Resource::job(), Scope::All)
+            .allow(
+                "platform-admin",
+                Action::Update,
+                Resource::job(),
+                Scope::All,
+            )
             .allow(
                 "platform-admin",
                 Action::Update,
@@ -111,7 +118,10 @@ fn app() -> (axum::Router, Arc<InMemoryJobs>) {
     (router(state), jobs)
 }
 
-async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+pub(super) async fn send(
+    app: &axum::Router,
+    req: Request<Body>,
+) -> (StatusCode, serde_json::Value) {
     let resp = app.clone().oneshot(req).await.expect("router responds");
     let status = resp.status();
     let bytes = resp
@@ -125,7 +135,7 @@ async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json
     (status, json)
 }
 
-async fn read(app: &axum::Router, job_id: &str) -> serde_json::Value {
+pub(super) async fn read(app: &axum::Router, job_id: &str) -> serde_json::Value {
     let (status, body) = send(
         app,
         Request::builder()
@@ -140,7 +150,7 @@ async fn read(app: &axum::Router, job_id: &str) -> serde_json::Value {
     body
 }
 
-fn step_of<'a>(job: &'a serde_json::Value, slug: &str) -> &'a serde_json::Value {
+pub(super) fn step_of<'a>(job: &'a serde_json::Value, slug: &str) -> &'a serde_json::Value {
     job["steps"]
         .as_array()
         .into_iter()
@@ -151,7 +161,7 @@ fn step_of<'a>(job: &'a serde_json::Value, slug: &str) -> &'a serde_json::Value 
 
 /// Complete a step: `extra`'s keys through the merge door, then the
 /// status alone through the PUT (backlog e39a9d2a).
-async fn try_complete(
+pub(super) async fn try_complete(
     app: &axum::Router,
     job_id: &str,
     job: &serde_json::Value,
@@ -191,7 +201,7 @@ async fn try_complete(
 }
 
 /// A fresh item routed to `build`, returned as read after triage.
-async fn routed_to_build(app: &axum::Router) -> (String, serde_json::Value) {
+pub(super) async fn routed_to_build(app: &axum::Router) -> (String, serde_json::Value) {
     let body = serde_json::json!({
         "kind": "backlog-item",
         "subject": { "subject_kind": "custom", "id": "bosspipeline" },
@@ -245,6 +255,16 @@ async fn park_car(
     car_status: JobStatus,
     proven: StepStatus,
 ) -> Job {
+    park_car_in_partition(jobs, link, car_status, proven, Partition::Real).await
+}
+
+async fn park_car_in_partition(
+    jobs: &InMemoryJobs,
+    link: serde_json::Value,
+    car_status: JobStatus,
+    proven: StepStatus,
+    partition: Partition,
+) -> Job {
     let mut car = Job::new(
         "ship-a-change",
         Subject::new("custom", BRANCH),
@@ -254,6 +274,7 @@ async fn park_car(
         chrono::NaiveDate::from_ymd_opt(2026, 11, 10).expect("a date"),
     );
     car.status = car_status;
+    car.partition = partition;
     let mut md = serde_json::json!({
         "branch": BRANCH,
         "merged": "true",
@@ -284,6 +305,16 @@ async fn park_car(
         jobs.add_step(&step).await.expect("add a car step");
     }
     car
+}
+
+pub(super) async fn park_proven_car_for_item(jobs: &InMemoryJobs, item: &str) {
+    park_car(
+        jobs,
+        serde_json::json!({ "backlog_item": item, "outcome": "merged" }),
+        JobStatus::Closed,
+        StepStatus::Completed,
+    )
+    .await;
 }
 
 /// THE DEFECT. A hand completion of `build` while the item's car stands
@@ -330,6 +361,18 @@ async fn a_hand_completed_build_is_refused_while_its_car_awaits_proof() {
     assert_eq!(still["status"], "open");
 }
 
+#[tokio::test]
+async fn a_fieldless_build_without_an_answering_car_is_refused() {
+    let (app, _) = app();
+    let (item, before) = routed_to_build(&app).await;
+    let (status, body) = try_complete(&app, &item, &before, "build", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("proven answering car"), "{body}");
+    let after = read(&app, &item).await;
+    assert_eq!(after["status"], "open");
+    assert_eq!(step_of(&after, "build")["status"], "ready");
+}
+
 /// A car that answers the item through `also_answers` holds it the same
 /// way: the arrival rule closes every item it lists (backlog a994f533).
 #[tokio::test]
@@ -373,14 +416,14 @@ async fn a_proven_cars_item_completes() {
 }
 
 /// The arrival rule's own completion runs AFTER the car closed, and a
-/// closed car stands in no shed — so the rule is never refused by this.
+/// closed, proven car supplies the proof for a fieldless completion.
 #[tokio::test]
 async fn a_closed_car_does_not_hold_the_build() {
     let (app, jobs) = app();
     let (item, after) = routed_to_build(&app).await;
     park_car(
         &jobs,
-        serde_json::json!({ "backlog_item": item }),
+        serde_json::json!({ "also_answers": [item], "outcome": "merged" }),
         JobStatus::Closed,
         StepStatus::Completed,
     )
@@ -388,6 +431,55 @@ async fn a_closed_car_does_not_hold_the_build() {
 
     let (status, body) = try_complete(&app, &item, &after, "build", serde_json::json!({})).await;
     assert!(status.is_success(), "{body}");
+    let after = read(&app, &item).await;
+    assert_eq!(step_of(&after, "prove-delivery")["status"], "skipped");
+    if step_of(&after, "closed")["status"] == "ready" {
+        let (status, body) =
+            try_complete(&app, &item, &after, "closed", serde_json::json!({})).await;
+        assert!(status.is_success(), "{body}");
+    }
+    let after = read(&app, &item).await;
+    assert_eq!(after["metadata"]["outcome"], "completed");
+}
+
+#[tokio::test]
+async fn a_closed_car_without_proof_and_a_proven_partial_cannot_complete_a_build() {
+    let (app, jobs) = app();
+    let (item, before) = routed_to_build(&app).await;
+    park_car(
+        &jobs,
+        serde_json::json!({ "backlog_item": item }),
+        JobStatus::Closed,
+        StepStatus::Skipped,
+    )
+    .await;
+    park_car(
+        &jobs,
+        serde_json::json!({ "partial_item": item }),
+        JobStatus::Closed,
+        StepStatus::Completed,
+    )
+    .await;
+    let (status, body) = try_complete(&app, &item, &before, "build", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("proven answering car"), "{body}");
+}
+
+#[tokio::test]
+async fn an_answering_car_from_another_partition_cannot_close_an_item() {
+    let (app, jobs) = app();
+    let (item, before) = routed_to_build(&app).await;
+    park_car_in_partition(
+        &jobs,
+        serde_json::json!({ "backlog_item": item, "outcome": "merged" }),
+        JobStatus::Closed,
+        StepStatus::Completed,
+        Partition::Simulated,
+    )
+    .await;
+    let (status, body) = try_complete(&app, &item, &before, "build", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(read(&app, &item).await["status"], "open");
 }
 
 /// The row declares the contract by the name the API judges it under —
@@ -405,6 +497,8 @@ fn the_build_row_declares_the_contract_the_api_judges() {
         .expect("backlog-item has a build step");
     assert_eq!(
         build.metadata_defaults.get("completion_contract"),
-        Some(&serde_json::json!(boss_jobs::item_awaits_its_car::NAME)),
+        Some(&serde_json::json!(
+            boss_jobs::item_awaits_its_car::BUILD_EVIDENCE
+        )),
     );
 }

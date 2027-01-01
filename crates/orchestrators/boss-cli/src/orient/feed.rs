@@ -5,7 +5,7 @@
 //! verdict are the server's (`boss_jobs::station_feed`); this renders
 //! them and adds nothing up.
 
-use boss_jobs::station_feed::{FeedReading, OWED_PART};
+use boss_jobs::station_feed::{FeedReading, OWED_PART, UrgentPass};
 use serde_json::Value;
 
 pub(crate) const PATH: &str = "/api/stations/load";
@@ -45,6 +45,23 @@ pub(super) fn lines(read: &anyhow::Result<Option<Value>>) -> Vec<String> {
         return vec!["  FEED — none: no station declares a feed_limit".into()];
     }
     feeds
+}
+
+/// Whether an urgent build would pass a full feed (09bf454d Q3), off the
+/// holder the server names. A server that names none is unknown, which is
+/// said, never read as a pass that is free.
+fn urgent(feed: &FeedReading) -> String {
+    // The door gives no pass at a limit of 0 (`judge_feed_claim`).
+    if feed.limit <= 0 {
+        return "nor an urgent one: the limit is 0".into();
+    }
+    match &feed.urgent_pass {
+        Some(UrgentPass { held_by: None }) => "one urgent build may pass".into(),
+        Some(UrgentPass { held_by: Some(run) }) => {
+            format!("nor an urgent one: run {} holds the pass", id8(run))
+        }
+        None => "whether an urgent one may pass was not served".into(),
+    }
 }
 
 fn line(name: &str, feed: &FeedReading) -> String {
@@ -90,10 +107,13 @@ fn line(name: &str, feed: &FeedReading) -> String {
     // on a full feed (22d20e93; review 181512c5 F2). A limit no station
     // feeds has no claim to refuse, so it is only shown.
     let verdict = match (fed, may_start) {
-        (true, true) => "OPEN: a builder may start",
-        (true, false) => "FULL: no builder starts (the claim door refuses one)",
-        (false, true) => "OPEN: under its limit",
-        (false, false) => "FULL: at its limit (shown, not enforced)",
+        (true, true) => "OPEN: a builder may start".to_string(),
+        (true, false) => format!(
+            "FULL: no ordinary builder starts (the claim door refuses one); {}",
+            urgent(feed)
+        ),
+        (false, true) => "OPEN: under its limit".to_string(),
+        (false, false) => "FULL: at its limit (shown, not enforced)".to_string(),
     };
     // Held cars whose CHANGES stands at their held head hold no place
     // (6e5570d0, David's decision_20261207T1805Z): each is first in line
@@ -207,10 +227,48 @@ mod tests {
             panic!("one line")
         };
         assert!(
-            line.contains("FULL: no builder starts (the claim door refuses one)")
+            line.contains("FULL: no ordinary builder starts (the claim door refuses one)")
                 && !line.contains("not enforced")
                 && !line.contains("OPEN"),
             "{line}"
+        );
+    }
+
+    /// Backlog f8ae2894, design 09bf454d Q3: a full feed still passes one
+    /// urgent build, so the line says whether the next one would pass. A
+    /// server that does not say who holds the pass is not a free one.
+    #[test]
+    fn a_full_feed_says_whether_an_urgent_build_would_pass() {
+        let full = |pass: Option<Value>| {
+            let mut full = feed();
+            full["may_start"] = json!(false);
+            if let Some(pass) = pass {
+                full["urgent_pass"] = pass;
+            }
+            of(full).remove(0)
+        };
+        let free = full(Some(json!({ "held_by": null })));
+        assert!(free.contains("; one urgent build may pass ·"), "{free}");
+        let held = full(Some(
+            json!({ "held_by": "9078241f-157b-4bc3-89f8-46009e2efd25" }),
+        ));
+        assert!(
+            held.contains("; nor an urgent one: run 9078241f holds the pass ·"),
+            "{held}"
+        );
+        let mut shut = feed();
+        shut["limit"] = json!(0);
+        shut["may_start"] = json!(false);
+        shut["urgent_pass"] = json!({ "held_by": null });
+        let shut = of(shut).remove(0);
+        assert!(
+            shut.contains("; nor an urgent one: the limit is 0 ·"),
+            "{shut}"
+        );
+        let unsaid = full(None);
+        assert!(
+            unsaid.contains("; whether an urgent one may pass was not served ·"),
+            "{unsaid}"
         );
     }
 

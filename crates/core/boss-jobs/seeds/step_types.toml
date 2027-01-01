@@ -2040,6 +2040,6 @@ label = "Write a reviewed ledger period"
 category = "coordination"
 ux = "expanded"
 version = 1
-description = "Perform a packet's reviewed month lock or reopening. The ledger's event supplies the completion receipt; the protocol declares its fields and predecessor approval."
+description = "Perform a packet's reviewed month lock or reopening, or its reviewed fiscal-year close. The ledger's event supplies the completion receipt; the protocol declares its fields and predecessor approval."
 typical_duration_jitter = 0.3
 required_roles = []

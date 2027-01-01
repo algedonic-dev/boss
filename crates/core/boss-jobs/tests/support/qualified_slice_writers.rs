@@ -1,14 +1,22 @@
+use std::collections::HashMap;
 use std::future::Future;
 
 use boss_core::actor::ActorId;
-use boss_core::job::{Job, JobStatus, Priority, Step, StepId, StepStatus, Subject};
+use boss_core::job::{Job, JobId, JobStatus, Priority, Step, StepId, StepStatus, Subject};
 use boss_core::publisher::EventStamp;
 use boss_jobs::events::{JOB_CREATED, STEP_CREATED, step_state_payload};
+use boss_jobs::port::StepVersion;
 use boss_jobs::registry::{StepSpec, Terminal, WorkflowSpec};
 use boss_jobs::repin::{RepinPlan, Reprojected};
 use boss_jobs::{Admission, JobsRepository};
 use chrono::SubsecRound;
 use serde_json::{Value, json};
+
+/// The rows a move read, here every one the packet holds, as they stand.
+async fn read_of(repo: &impl JobsRepository, job: &JobId) -> HashMap<StepId, StepVersion> {
+    let rows = repo.list_steps_versioned(job).await.unwrap();
+    rows.into_iter().map(|(row, at)| (row.id, at)).collect()
+}
 
 /// The same actual runtime-port controls run against both repository adapters.
 pub async fn exercise<R, F, Fut>(repo: &R, events: F)
@@ -102,15 +110,10 @@ where
                     forged
                 );
             }
-            let (stored, version) = if !graph {
-                let (s, v) = repo
-                    .get_step_versioned(&existing.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                (Some(s), Some(v))
+            let stored = if graph {
+                None
             } else {
-                (None, None)
+                repo.get_step(&existing.id).await.unwrap()
             };
             if door == "repin-reproject" {
                 candidate = stored.clone().unwrap();
@@ -148,6 +151,7 @@ where
                         job.workflow_version + 1,
                         &RepinPlan {
                             inserted: vec![candidate.clone()],
+                            read: read_of(repo, &job.id).await,
                             ..Default::default()
                         },
                         &json!({}),
@@ -165,8 +169,8 @@ where
                                 changed: vec!["metadata".into()],
                                 kept: vec![],
                                 unskipped: false,
-                                read: version,
                             }],
+                            read: read_of(repo, &job.id).await,
                             ..Default::default()
                         },
                         &json!({}),
@@ -262,7 +266,7 @@ where
         before_events,
         "creation replay must write no event"
     );
-    let (before, version) = repo.get_step_versioned(&stored.id).await.unwrap().unwrap();
+    let before = repo.get_step(&stored.id).await.unwrap().unwrap();
     let mut moved = before.clone();
     moved.metadata["note"] = json!("ordinary re-pin");
     moved.metadata["claim_contract"] = json!("qualified-slice-v1");
@@ -275,8 +279,8 @@ where
                 changed: vec!["note".into(), "claim_contract".into()],
                 kept: vec![],
                 unskipped: false,
-                read: Some(version),
             }],
+            read: read_of(repo, &job.id).await,
             ..Default::default()
         },
         &json!({}),

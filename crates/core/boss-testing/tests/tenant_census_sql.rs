@@ -102,8 +102,8 @@ async fn the_census_queries_run_read_only_against_the_real_schema() {
          INSERT INTO event_outbox (event_id, timestamp, source, kind, payload, delivered_at) VALUES
              (gen_random_uuid(), now(), 'boss-ledger', 'ledger.invoice.issued', '{\"_simulated\": true}', now()),
              (gen_random_uuid(), now(), 'boss-ledger', 'ledger.invoice.issued', '{\"_simulated\": false}', NULL);
-         INSERT INTO event_facts (audit_id, event_id, kind, source, occurred_at, payload)
-             SELECT id, event_id, kind, source, timestamp, payload FROM audit_log WHERE kind LIKE 'ledger.%';",
+         INSERT INTO event_facts (audit_id, event_id, kind, source, occurred_at)
+             SELECT id, event_id, kind, source, timestamp FROM audit_log WHERE kind LIKE 'ledger.%';",
     )
     .execute(&db.pool)
     .await
@@ -253,16 +253,14 @@ async fn the_census_queries_run_read_only_against_the_real_schema() {
     assert_eq!(al["unlinked"]["by_prefix"]["ledger"]["true"], 1);
     assert_eq!(al["unlinked"]["by_prefix"]["ledger"]["absent"], 1);
     assert!(al["unlinked"]["by_prefix"].get("jobs").is_none());
-    // The outbox and the facts projection carry the same envelope, so
-    // the same marker count is read from each and the note says how
+    // The outbox carries the same envelope, so the same marker count is
+    // read from it; the facts projection carries none. The note says how
     // each relates to the log.
     assert_eq!(log["event_outbox"]["rows"], 2);
     assert_eq!(log["event_outbox"]["pending"], 1);
     assert_eq!(log["event_outbox"]["by_simulated"]["true"], 1);
     assert_eq!(log["event_outbox"]["by_simulated"]["false"], 1);
     assert_eq!(log["event_facts"]["rows"], 2);
-    assert_eq!(log["event_facts"]["by_simulated"]["true"], 1);
-    assert_eq!(log["event_facts"]["by_simulated"]["absent"], 1);
     assert!(
         log["event_outbox"]["note"]
             .as_str()

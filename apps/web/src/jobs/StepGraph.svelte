@@ -14,6 +14,7 @@
   // upstream dependencies (`blocked_by`), not a `sort_order` bucket.
 
   import StepSurface from '../steps/StepSurface.svelte';
+  import { carReviewStepId } from '../steps/heldCar';
   import StepDag, { type DagNode, type DagEdge } from './StepDag.svelte';
   import StepRail, { type RailNode } from './StepRail.svelte';
   import type { StepStatus } from './types';
@@ -24,6 +25,7 @@
     id: string;
     kind: string;
     title: string;
+    spec_slug?: string;
     status: StepStatus;
     assignee_id: string | null;
     sort_order: number;
@@ -42,9 +44,13 @@
   type Props = {
     steps: Step[];
     jobId: string;
+    /** The packet's kind: with `steps`, it says which step is a car's
+     *  review (backlog d13c6642). */
+    jobKind: string;
     onUpdate: () => void;
   };
-  let { steps, jobId, onUpdate }: Props = $props();
+  let { steps, jobId, jobKind, onUpdate }: Props = $props();
+  let carReviewId = $derived(carReviewStepId({ kind: jobKind, steps }));
 
   let pickedId = $state<string | null>(null);
 
@@ -107,7 +113,7 @@
 <div class="sg">
   {#if selected}
     <div class="sg-detail">
-      <StepSurface step={selected} {jobId} {onUpdate} />
+      <StepSurface step={selected} {jobId} {onUpdate} carReview={carReviewId === selected.id} />
     </div>
   {/if}
   {#if steps.length > 0}

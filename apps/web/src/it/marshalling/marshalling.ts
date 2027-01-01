@@ -58,8 +58,16 @@ type FeedDetails = Readonly<{
   readAt: string | null;
 }>;
 
+/** Whether one urgent build would pass a full feed (09bf454d Q3), as the
+ *  server serves the pass. `unsaid` is a server that names no holder:
+ *  unknown, never free. */
+export type UrgentPass =
+  | Readonly<{ kind: 'free' }>
+  | Readonly<{ kind: 'held'; run: string }>
+  | Readonly<{ kind: 'unsaid' }>;
+
 export type StationFeed = FeedDetails & (
-  | Readonly<{ kind: 'counted'; count: number; limit: number; room: number; mayStart: boolean }>
+  | Readonly<{ kind: 'counted'; count: number; limit: number; room: number; mayStart: boolean; urgentPass: UrgentPass }>
   | Readonly<{ kind: 'unread'; limit: number | null; reason: string }>
 );
 
@@ -112,6 +120,26 @@ const QUEUE_AGE_PATH = '/api/jobs/queue-age';
 const strings = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((value): value is string => typeof value === 'string' && value !== '') : [];
 
+function parseUrgentPass(raw: unknown): UrgentPass {
+  if (typeof raw !== 'object' || raw === null || !('held_by' in raw)) return { kind: 'unsaid' };
+  if (raw.held_by === null) return { kind: 'free' };
+  return typeof raw.held_by === 'string' && raw.held_by !== '' ? { kind: 'held', run: raw.held_by } : { kind: 'unsaid' };
+}
+
+/** What a full feed does to the next build. A limit no station feeds has
+ *  no claim to refuse (98a38ff6), so it is only shown. */
+export function fullFeedLines(feed: StationFeed): readonly string[] {
+  if (feed.kind !== 'counted' || feed.mayStart) return [];
+  if (feed.fedBy.length === 0) return ['At its limit; nothing is refused'];
+  const pass = feed.urgentPass;
+  const urgent =
+    feed.limit === 0 ? 'No urgent build may start either'
+    : pass.kind === 'free' ? 'One urgent build may still start'
+    : pass.kind === 'held' ? `No urgent build may start either: run ${pass.run.slice(0, 8)} has the one urgent place`
+    : 'Whether an urgent build may start was not reported';
+  return ['A new build or repair waits until there is room', urgent];
+}
+
 function parseFeed(raw: unknown): StationFeed | null {
   if (raw === null || raw === undefined) return null;
   const feed = typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
@@ -126,7 +154,7 @@ function parseFeed(raw: unknown): StationFeed | null {
   const mayStart = feed.may_start;
   const unread = strings(feed.unread);
   if (unread.length === 0 && limit !== null && total !== null && room !== null && typeof mayStart === 'boolean') {
-    return { ...details, kind: 'counted', limit, count: total, room, mayStart };
+    return { ...details, kind: 'counted', limit, count: total, room, mayStart, urgentPass: parseUrgentPass(feed.urgent_pass) };
   }
   return { ...details, kind: 'unread', limit, reason: unread.join(' · ') || 'The station load returned an incomplete feed reading' };
 }

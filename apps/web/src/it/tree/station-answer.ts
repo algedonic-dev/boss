@@ -155,7 +155,9 @@ export function waitsLadder(tree: StationTree, name: string, load: Load, claims:
 // The stuck list.
 // ---------------------------------------------------------------------
 
-export type StuckItem = Readonly<{ key: string; words: string; age: string | null; href: string | null }>;
+/** `count` is how many stuck things the line stands for: a line can fold
+ *  several claims, so the band sums these, never the lines (6ef009b5). */
+export type StuckItem = Readonly<{ key: string; count: number; words: string; age: string | null; href: string | null }>;
 export type Stuck = Readonly<{ kind: 'items'; items: ReadonlyArray<StuckItem> }> | Readonly<{ kind: 'unread'; why: string }>;
 
 export function stuckList(tree: StationTree, name: string, load: Load, claims: Remote<PageClaims>, now: number): Stuck {
@@ -169,6 +171,7 @@ export function stuckList(tree: StationTree, name: string, load: Load, claims: R
   };
   const idle = ladder.rungs.filter((r) => r.state === 'stuck').map((r): StuckItem => ({
     key: `idle:${r.station}`,
+    count: 1,
     words: `${r.station}: ${r.notAdmitted ?? r.waiting} not admitted, ${(nodeSeats(r.station) ?? 1) === 1 ? 'its seat' : 'its seats'} idle`,
     age: r.oldest,
     href: r.href,
@@ -177,6 +180,7 @@ export function stuckList(tree: StationTree, name: string, load: Load, claims: R
   const ages = placeless.flatMap((c) => (c.since === null ? [] : [daysSince(c.since, now)])).filter((d): d is number => d !== null);
   const nowhere: StuckItem[] = placeless.length === 0 ? [] : [{
     key: 'placeless',
+    count: placeless.length,
     words: `${plural(placeless.length, 'claim')} at no station`,
     age: ages.length === 0 ? null : ageWords(Math.max(...ages)),
     href: null,
@@ -301,7 +305,7 @@ export function answerBand(tree: StationTree, name: string, load: Load, claims: 
   const stuck = ((): BandCount => {
     const s = stuckList(tree, name, load, claims, now);
     if (s.kind === 'unread') return s;
-    return { kind: 'count', n: s.items.length, floor: false, words: s.items.length === 0 ? 'stuck: nothing judged stuck' : `stuck: ${s.items.map((i) => i.words).join('; ')}` };
+    return { kind: 'count', n: s.items.reduce((n, i) => n + i.count, 0), floor: false, words: s.items.length === 0 ? 'stuck: nothing judged stuck' : `stuck: ${s.items.map((i) => i.words).join('; ')}` };
   })();
   return { working, stuck };
 }

@@ -50,11 +50,12 @@ pub(crate) enum Stands {
 
 /// Is the value the record holds the one this report wrote? A number is
 /// compared as dollars to the micro, so its spelling on the way through
-/// the store is not a difference.
+/// the store is not a difference. A `null` wrote DELETES the key at the
+/// metadata door, so it holds while the key is absent (backlog fc6febfb).
 fn holds(held: Option<&Value>, wrote: &Value) -> bool {
     match (held.and_then(Value::as_f64), wrote.as_f64()) {
         (Some(held), Some(wrote)) => (held - wrote).abs() < 1e-6,
-        _ => held == Some(wrote),
+        _ => held.unwrap_or(&Value::Null) == wrote,
     }
 }
 
@@ -215,7 +216,7 @@ mod tests {
         Report {
             summary: WORDS.into(),
             spend_usd: Some(4.2),
-            meter: None,
+            meter: crate::dispatch::ReportMeter::Unavailable(None),
             tokens: Some(Tokens::Total(51_234)),
         }
     }
@@ -263,9 +264,14 @@ mod tests {
         })
     }
 
+    /// As the metadata doors merge: a key sent as `null` is deleted.
     fn merge(into: &mut Value, body: &Value) {
+        let into = into.as_object_mut().expect("an object");
         for (k, v) in body.as_object().expect("an object") {
-            into[k] = v.clone();
+            match v {
+                Value::Null => into.remove(k),
+                v => into.insert(k.clone(), v.clone()),
+            };
         }
     }
 
@@ -317,6 +323,14 @@ mod tests {
     fn anothers_count(run: &mut Value) {
         landed(run);
         run["metadata"]["tokens"] = json!(7);
+    }
+    fn its_count_cleared(run: &mut Value) {
+        landed(run);
+        merge(&mut run["metadata"], &json!({ "tokens": null }));
+    }
+    fn anothers_reason(run: &mut Value) {
+        landed(run);
+        run["metadata"]["unmetered_reason"] = json!("another report could not count");
     }
     fn anothers_spend(run: &mut Value) {
         landed(run);
@@ -440,11 +454,15 @@ mod tests {
     }
 
     async fn reported(base: &str) -> anyhow::Result<()> {
+        reported_as(base, &handback()).await
+    }
+
+    async fn reported_as(base: &str, report: &Report) -> anyhow::Result<()> {
         report_at(
             &crate::sor_client::machine_client().unwrap(),
             base,
             RUN,
-            &handback(),
+            report,
             None,
             LOGIN,
             "2026-12-01T02:22:48Z".parse().unwrap(),
@@ -508,11 +526,73 @@ mod tests {
         }
     }
 
+    /// A REPORT WHOSE COUNT WAS REFUSED LANDS TOO (backlogs fc6febfb and
+    /// 5670a5c9). It writes `tokens: null`, the door deletes the key, and
+    /// the read-back called the missing key another's report: five
+    /// delivered reviews exited 1 on 2026-12-25 and 12-26. A count another
+    /// report left there is still not this one landing.
+    #[tokio::test]
+    async fn a_lost_race_of_a_report_that_cleared_a_key_is_success_only_while_it_is_absent() {
+        let refused = Report {
+            meter: crate::dispatch::ReportMeter::Refused("the usage could not be read".into()),
+            ..handback()
+        };
+        for profile in ["reviewer", "builder"] {
+            let (base, held) = doors(run(profile), race(), &[landed]).await;
+            reported_as(&base, &refused)
+                .await
+                .unwrap_or_else(|e| panic!("{profile}: {e:#}"));
+            assert_eq!(
+                to_reported(&held.lock().unwrap().calls),
+                ["PATCH run-reported", "PUT run-reported"],
+                "{profile}"
+            );
+            let (base, _) = doors(run(profile), race(), &[anothers_count]).await;
+            let why = format!("{:#}", reported_as(&base, &refused).await.unwrap_err());
+            assert!(why.contains("`tokens`"), "{profile}: {why}");
+        }
+    }
+
+    /// A METERED REPORT CLEARS A KEY TOO (review b32ef125 A2): the reason a
+    /// report without a count left. It lands while that key is absent, and a
+    /// reason another report put back is not this one landing.
+    #[tokio::test]
+    async fn a_lost_race_of_a_metered_report_lands_while_no_reason_stands() {
+        use crate::transcript_usage::{Metered, Usage};
+        let metered = Report {
+            tokens: None,
+            meter: crate::dispatch::ReportMeter::Measured(Box::new(Metered {
+                path: "agent.jsonl".into(),
+                usage: Usage {
+                    input: 1,
+                    cache_write: 2,
+                    cache_read: 3,
+                    output: 4,
+                    ..Default::default()
+                },
+                models: Default::default(),
+                profile: Default::default(),
+                slice: Default::default(),
+            })),
+            ..handback()
+        };
+        assert!(crate::dispatch::report_patch(&metered)["unmetered_reason"].is_null());
+        for profile in ["reviewer", "builder"] {
+            let (base, _) = doors(run(profile), race(), &[landed]).await;
+            reported_as(&base, &metered)
+                .await
+                .unwrap_or_else(|e| panic!("{profile}: {e:#}"));
+            let (base, _) = doors(run(profile), race(), &[anothers_reason]).await;
+            let why = format!("{:#}", reported_as(&base, &metered).await.unwrap_err());
+            assert!(why.contains("`unmetered_reason`"), "{profile}: {why}");
+        }
+    }
+
     /// Every record that does not say this report landed stays an error,
     /// says what stands, and sends nothing more.
     #[tokio::test]
     async fn a_lost_race_the_record_does_not_answer_stays_an_error() {
-        let cases: [(&str, &[Act], &str); 13] = [
+        let cases: [(&str, &[Act], &str); 14] = [
             ("nothing moves", &[nothing], "`reported` is ready"),
             (
                 "the rule's fields and no completion",
@@ -540,6 +620,7 @@ mod tests {
                 "`report`",
             ),
             ("another's count", &[anothers_count], "`tokens`"),
+            ("its own count cleared", &[its_count_cleared], "`tokens`"),
             ("another's spend", &[anothers_spend], "`spend_usd`"),
             (
                 "landed over an open reported",

@@ -180,6 +180,33 @@ name = "completed_at"
 field_type = "date-time"
 required = false
 
+# ONE MARKED CHANGE GOES ROUND ENGINEERING'S LINE (backlog 4d416279). The
+# station is Engineering; its frame hands the change to gates, and its routes
+# carry it on to development and the loading dock.
+#
+# TO SEND ONE: open its car at build start, set `station_line` to "true" on
+# it, then complete `build`. The hand-off follows at once. Answer the duties
+# of each frame, and then test the change at the Testing station:
+#
+#   boss gate <branch> --park-file <park.toml> --park-partial-item <item>
+#
+# (--park-backlog-item when the car completes its item, and --hold when it
+# waits for a review). The verb refuses before that, and refuses a gate that
+# states no park intent, because its green would have no proof or hold to
+# bring. The green also finishes this car's own `gate` step, so `review`, the
+# dock and the train read the car as any other.
+#
+# TO GO BACK: leave the mark off, which is every change until somebody sets
+# it, or set it to null at any time. `merged` waits for a marked change to be
+# returned, so its packet does not close over an open station frame; with the
+# mark gone it waits for nothing here.
+[[workflow.step]]
+title = "line"
+kind = "at-station"
+ready_when = 'steps.build.done AND job.metadata.station_line = "true"'
+title_template = "Goes round Engineering's line"
+metadata_defaults = { station = "4c5ddf6c-b8ed-4776-98d9-2f99553317c5" }
+
 [[workflow.step]]
 title = "review"
 kind = "task"
@@ -389,7 +416,7 @@ required = false
 [[workflow.step]]
 title = "merged"
 kind = "outcome"
-ready_when = "steps.proven.done AND (steps.landed-review.done OR steps.review.metadata.release.review > \"\")"
+ready_when = "steps.proven.done AND (steps.landed-review.done OR steps.review.metadata.release.review > \"\") AND (steps.line.done OR NOT (job.metadata.station_line = \"true\"))"
 title_template = "Merged"
 terminal = { outcome = "merged" }
 metadata_defaults = { outcome_kind = "completed" }

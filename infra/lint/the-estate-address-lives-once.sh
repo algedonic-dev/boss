@@ -94,6 +94,7 @@ infra/cluster/manifests/boss-files-gc.yaml	CronJob image
 infra/cluster/manifests/boss-jobs-internal.yaml	THE MetalLB pin that defines the address; held equal to the source by the_estate_address_lives_once.rs
 infra/cluster/manifests/boss-ledger-recognize.yaml	CronJob image
 infra/cluster/manifests/boss-ledger-replay-check.yaml	CronJob image
+infra/cluster/manifests/boss-database-integrity.yaml	CronJob image
 infra/cluster/manifests/boss-machine-token-push.yaml	CronJob image
 infra/cluster/manifests/boss-messages-events-purge.yaml	CronJob image
 infra/cluster/manifests/boss-node-maintenance.yaml	CronJob image, pinned by digest: the one pod with a node capability pulls exactly the mirrored image that was read (17f6170c)

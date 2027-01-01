@@ -174,7 +174,7 @@
   .ct-table th { text-align: left; font-weight: 500; color: var(--static); padding: 4px 8px; border-bottom: 1px solid var(--hairline); }
   .ct-table td { padding: 4px 8px; border-bottom: 1px solid var(--hairline); vertical-align: top; white-space: nowrap; }
   .ct-table .num { text-align: right; }
-  .su-list { margin: 0; padding-left: 16px; font-size: 12px; columns: 3; column-gap: 24px; }
+  .su-list { margin: 0; padding-left: 16px; font-size: 12px; columns: 3 220px; column-gap: 24px; overflow-wrap: anywhere; }
   .su-scope { color: var(--static); font-size: 12px; max-width: 90ch; margin: 0 0 8px; }
   .su-uncatalogued { margin-top: 10px; }
   .ct-footnote { color: var(--text-faint); font-size: 12px; max-width: 90ch; margin-top: 20px; }

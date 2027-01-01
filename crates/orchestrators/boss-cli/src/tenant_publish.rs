@@ -536,7 +536,8 @@ impl Door {
             Door::Classes { .. } => "POST /api/classes/batch",
             Door::Departments { .. } => "POST /api/departments/batch",
             Door::Stations { .. } => {
-                "GET /api/stations, then POST /api/stations + /{name}/publish per absent row"
+                "GET /api/stations, then POST /api/stations + /{name}/versions/{version}/publish per \
+                 absent row"
             }
             Door::Chart { .. } => "POST /api/ledger/accounts/batch",
             Door::Tax { .. } => "POST /api/ledger/tax/batch",
@@ -1630,15 +1631,17 @@ fn send(client: &BlockingMachineClient, bases: &Bases, door: &Door, take: &Take)
 ///   so. A retirement is an operator's act, and a boot that undid it
 ///   would be the seed reviving a row (8b2eaff2);
 /// - only drafts: ours, when the newest reads as the file does (a publish
-///   that stopped between its two writes), and it is published; anyone
-///   else's is left alone, said so, because publish promotes the newest
-///   draft whoever wrote it;
+///   that stopped between its two writes), and it is published; one that
+///   reads otherwise is left alone, said so. The door publishes a draft
+///   for its author only, so a matching one another actor saved is
+///   refused there;
 /// - never held: drafted and published.
 ///
 /// EVERY ROW IS JUDGED BEFORE THE FIRST WRITE, against the live rows,
 /// with the check's own [`boss_jobs::tenant_stations::judge`]: the door
-/// runs `gate_publish` alone, so an id another live row holds, or a
-/// parent this instance has not got, would land there. A list that is
+/// judges one row at a time, so an id another live row holds, or a parent
+/// this instance has not got, would be refused there with the rows before
+/// it already landed. A list that is
 /// short of its own total is no list ([`crate::train::every_row`]), and
 /// one that reads empty cannot hold the parent a row names, so a denied
 /// read refuses rather than reading every row as absent.
@@ -1720,21 +1723,16 @@ fn publish_stations(
                 stored.version
             }
         };
-        let u = url(jobs_base, &format!("/api/stations/{name}/publish"));
+        let u = url(
+            jobs_base,
+            &format!("/api/stations/{name}/versions/{version}/publish"),
+        );
         let left_behind = format!(
             "POST {u} ({so_far} stations landed before it; {name} v{version} stands as an \
-             unpublished draft, which the next publish of this file finishes)"
+             unpublished draft, which only the actor that saved it can publish: the next \
+             publish of this file finishes it when that is this one)"
         );
-        let promoted: StationSpec = refuse(client.post(&u).send()?, &left_behind)?
-            .json()
-            .with_context(|| left_behind.clone())?;
-        if promoted.version != version {
-            bail!(
-                "{name}: publish promoted v{} rather than the v{version} this run drafted — \
-                 another author's draft is now the live row; {so_far} stations landed before it",
-                promoted.version
-            );
-        }
+        refuse(client.post(&u).send()?, &left_behind)?;
         out.inserted += 1;
     }
     let line = out.line(None);
@@ -2268,6 +2266,9 @@ terminal = { outcome = "sponsored" }
         /// The station rows beyond the platform's bundle, one per (name,
         /// version), any status: the draft and publish the real door does.
         pub(crate) stations: Vec<Value>,
+        /// The names whose newest draft another actor saved. The door
+        /// publishes a draft for its author only.
+        pub(crate) others_drafts: Vec<String>,
     }
 
     impl Stub {
@@ -2466,6 +2467,11 @@ terminal = { outcome = "sponsored" }
                "updated": updated, "unchanged": unchanged})
     }
 
+    /// The one route that publishes a station: it names the version.
+    fn publish_path(name: &str, version: &Value) -> String {
+        format!("/api/stations/{name}/versions/{version}/publish")
+    }
+
     pub(crate) fn route(st: &mut Stub, method: &str, path: &str, body: &str) -> (u16, String) {
         // The mode rides the query string; the path is matched bare
         // (the two list reads that filter by a query read `query`).
@@ -2529,11 +2535,20 @@ terminal = { outcome = "sponsored" }
             }
             ("POST", p) if p.starts_with("/api/stations/") && p.ends_with("/publish") => {
                 let name = seg(3);
+                if st.others_drafts.contains(&name) && p.contains("/versions/") {
+                    return (
+                        409,
+                        format!(
+                            "cannot publish station {name}: save a draft under your own actor first"
+                        ),
+                    );
+                }
                 match st
                     .stations
                     .iter_mut()
-                    .filter(|s| s["name"] == name && s["status"] == "draft")
+                    .filter(|s| s["name"] == name)
                     .max_by_key(|s| s["version"].as_i64())
+                    .filter(|s| s["status"] == "draft" && p == publish_path(&name, &s["version"]))
                 {
                     Some(row) => {
                         row["status"] = json!("active");
@@ -3213,9 +3228,9 @@ mod tests {
             station_posts(&st),
             [
                 "/api/stations",
-                "/api/stations/workshop/publish",
+                "/api/stations/workshop/versions/1/publish",
                 "/api/stations",
-                "/api/stations/studio/publish",
+                "/api/stations/studio/versions/1/publish",
             ]
         );
         let rows = st.lock().unwrap().stations.clone();
@@ -3272,7 +3287,10 @@ mod tests {
         }
         let line = send_stations(&st, "stations-draft-own").await.unwrap();
         assert!(line.contains("inserted 2"), "{line}");
-        assert_eq!(station_posts(&st)[0], "/api/stations/workshop/publish");
+        assert_eq!(
+            station_posts(&st)[0],
+            "/api/stations/workshop/versions/1/publish"
+        );
 
         {
             let mut g = st.lock().unwrap();
@@ -3286,6 +3304,35 @@ mod tests {
             "{line}"
         );
         assert_eq!(station_posts(&st), Vec::<String>::new());
+    }
+
+    /// Backlog 2e49ef93: the draft reads as the file does and another
+    /// actor saved it. The door keeps it for its author, so the publish
+    /// stops there, says who can finish it, and leaves the draft a draft.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_matching_draft_another_actor_saved_stops_the_publish() {
+        let st = Arc::new(Mutex::new(Stub::default()));
+        send_stations(&st, "stations-others-first").await.unwrap();
+        {
+            let mut g = st.lock().unwrap();
+            g.stations[1]["status"] = json!("draft");
+            g.others_drafts = vec!["studio".into()];
+            g.log.clear();
+        }
+        let refused = send_stations(&st, "stations-others").await.unwrap_err();
+        let why = format!("{refused:#}");
+        for said in [
+            "studio v1 stands as an unpublished draft, which only the actor that saved it",
+            "409",
+            "save a draft under your own actor first",
+        ] {
+            assert!(why.contains(said), "{said}: {why}");
+        }
+        assert_eq!(
+            station_posts(&st),
+            ["/api/stations/studio/versions/1/publish"]
+        );
+        assert_eq!(st.lock().unwrap().stations[1]["status"], "draft");
     }
 
     /// Judged on the LIVE rows before the first write: an id a live row

@@ -4,6 +4,7 @@
 #
 #   infra/cargo-test-wide.sh build <state-dir> cargo test <args…>
 #   infra/cargo-test-wide.sh run   <state-dir> cargo test <args…>
+#   infra/cargo-test-wide.sh width     # prints the width `run` would take
 #
 # `build` is `<cargo test …> --no-run`: it compiles every test target and
 # keeps cargo's own JSON list of them in <state-dir>. `run` executes that
@@ -85,8 +86,66 @@ set -uo pipefail
 usage() {
     echo "usage: $0 build|run <state-dir> cargo test <args…>" >&2
     echo "       $0 exec <listing> <package> lib|bin:<name>|test:<name> [<libtest arg>…]" >&2
+    echo "       $0 width" >&2
     exit 2
 }
+
+# The three bounds, each on a line of its own: gate_runner_manifests.rs
+# reads max_width and clients_per_binary from here to hold the sidecar's
+# max_connections to their product.
+max_width=4
+clients_per_binary=18
+assumed_max_connections=100
+
+# `SHOW max_connections` from the server the tests will use, or nothing.
+server_max_connections() {
+    [ -n "${BOSS_TEST_POSTGRES_ADMIN_URL:-}" ] || return 1
+    command -v psql >/dev/null 2>&1 || return 1
+    local answer
+    answer=$(PGCONNECT_TIMEOUT=5 psql "$BOSS_TEST_POSTGRES_ADMIN_URL" -X -tAc 'SHOW max_connections' 2>/dev/null) || return 1
+    case ${answer:-empty} in empty|*[!0-9]*) return 1 ;; esac
+    [ "$answer" -ge 1 ] || return 1
+    printf '%s\n' "$answer"
+}
+
+# Set `width`, the bound that set it, and what each bound allows. ONE copy,
+# for `run` and for `width` both (CLAUDE.md §9a).
+take_width() {
+    width=${BOSS_TEST_BINARIES_WIDE:-}
+    if max_connections=$(server_max_connections); then
+        budget_source=server
+    else
+        max_connections=$assumed_max_connections
+        budget_source=assumed
+    fi
+    by_connections=$((max_connections / clients_per_binary))
+    if [ -n "$width" ]; then
+        width_bound=explicit
+    else
+        case ${CARGO_BUILD_JOBS:-empty} in
+            empty|*[!0-9]*) width=1 width_bound=serial ;;
+            *) width=$((CARGO_BUILD_JOBS / 2)) width_bound=build_jobs ;;
+        esac
+        if [ "$width_bound" != serial ]; then
+            [ "$width" -le "$max_width" ] || width=$max_width width_bound=max_width
+            [ "$width" -le "$by_connections" ] || width=$by_connections width_bound=connections
+        fi
+    fi
+    case ${width:-empty} in empty|*[!0-9]*) echo "$0: BOSS_TEST_BINARIES_WIDE must be a whole number, got '$width'" >&2; return 2 ;; esac
+    [ "$width" -ge 1 ] || width=1
+}
+
+# ---- width ----------------------------------------------------------
+# The width `run` would take here, for a caller that starts test binaries
+# itself: the gate's reader tests of a rules-only change open the same
+# databases on the same drive (review 2246516e of car 52008472, F2).
+if [ "${1:-}" = width ]; then
+    [ $# -eq 1 ] || usage
+    take_width || exit 2
+    echo "$width"
+    exit 0
+fi
+
 [ $# -ge 4 ] || usage
 mode=$1 state=$2
 shift 2
@@ -194,46 +253,7 @@ if [ ! -s "$listing" ]; then
     exit 2
 fi
 
-# The three bounds, each on a line of its own: gate_runner_manifests.rs
-# reads max_width and clients_per_binary from here to hold the sidecar's
-# max_connections to their product.
-max_width=4
-clients_per_binary=18
-assumed_max_connections=100
-
-# `SHOW max_connections` from the server the tests will use, or nothing.
-server_max_connections() {
-    [ -n "${BOSS_TEST_POSTGRES_ADMIN_URL:-}" ] || return 1
-    command -v psql >/dev/null 2>&1 || return 1
-    local answer
-    answer=$(PGCONNECT_TIMEOUT=5 psql "$BOSS_TEST_POSTGRES_ADMIN_URL" -X -tAc 'SHOW max_connections' 2>/dev/null) || return 1
-    case ${answer:-empty} in empty|*[!0-9]*) return 1 ;; esac
-    [ "$answer" -ge 1 ] || return 1
-    printf '%s\n' "$answer"
-}
-
-width=${BOSS_TEST_BINARIES_WIDE:-}
-if max_connections=$(server_max_connections); then
-    budget_source=server
-else
-    max_connections=$assumed_max_connections
-    budget_source=assumed
-fi
-by_connections=$((max_connections / clients_per_binary))
-if [ -n "$width" ]; then
-    width_bound=explicit
-else
-    case ${CARGO_BUILD_JOBS:-empty} in
-        empty|*[!0-9]*) width=1 width_bound=serial ;;
-        *) width=$((CARGO_BUILD_JOBS / 2)) width_bound=build_jobs ;;
-    esac
-    if [ "$width_bound" != serial ]; then
-        [ "$width" -le "$max_width" ] || width=$max_width width_bound=max_width
-        [ "$width" -le "$by_connections" ] || width=$by_connections width_bound=connections
-    fi
-fi
-case ${width:-empty} in empty|*[!0-9]*) echo "$0: BOSS_TEST_BINARIES_WIDE must be a whole number, got '$width'" >&2; exit 2 ;; esac
-[ "$width" -ge 1 ] || width=1
+take_width || exit 2
 
 # One row per test binary: kind, target, executable, manifest, package,
 # version, source; the package's name and version by `pkg_of_id`.

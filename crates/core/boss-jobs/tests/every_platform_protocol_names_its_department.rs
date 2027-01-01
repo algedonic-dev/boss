@@ -40,7 +40,14 @@ fn packets_name_their_own(spec: &WorkflowSpec) -> bool {
 
 #[test]
 fn every_platform_row_declares_a_department_or_requires_its_packets_to() {
-    let rows = bundle();
+    let mut rows = bundle();
+    // A STAGED ROW TOO: the seed does not read `staged/`, so a row there
+    // was judged first by the gate of the car that made it live, 45 minutes
+    // in (gate 242ac69a, 2026-12-29). The directory is gone while it is empty.
+    let staged = std::path::Path::new(platform_bundle_path()).join("staged");
+    if staged.is_dir() {
+        rows.extend(load_workflows(&staged).expect("the staged rows parse"));
+    }
     assert!(rows.len() >= 20, "an empty bundle would prove nothing");
     let silent: Vec<&str> = rows
         .iter()

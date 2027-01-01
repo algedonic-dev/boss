@@ -3,6 +3,7 @@ infra/dev/dev-build.py
 infra/consist-worker/declaration.py
 infra/dev/dev-lifecycle.py
 infra/dev/receipt-archive.py
+infra/dev/dev-seed.py
 infra/dev/control-artifact.py
 infra/dev/control-images.json
 infra/estate/estate.toml

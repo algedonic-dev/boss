@@ -189,6 +189,7 @@ pub const KEYS: &[&str] = &[
     "resolutions",
     "review",
     "scope",
+    "seat_act",
     "snapshot",
     "software_tiers",
     "split",

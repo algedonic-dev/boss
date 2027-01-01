@@ -1266,9 +1266,14 @@ mod tests {
     /// itself — between them they raise every hard class there is.
     fn every_comparators_sick_comparison() -> Vec<(&'static str, Value)> {
         use crate::handlers::estate_compare::{
-            compare, compare_door, compare_host, compare_units, compare_volumes,
+            compare, compare_door, compare_host, compare_memory, compare_units, compare_volumes,
         };
         vec![
+            (
+                "node-memory",
+                compare_memory(&json!({"scope": "node-memory", "window_minutes": 60,
+                    "nodes": [{"id": "w-3", "corrected": 41, "uncorrected": 1, "modules": []}]})),
+            ),
             (
                 "instance-volumes",
                 compare_volumes(&json!({"scope": "instance-volumes", "nodes": [{

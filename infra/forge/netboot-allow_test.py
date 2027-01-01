@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 import uuid
@@ -235,6 +236,43 @@ class NetbootAllow(unittest.TestCase):
                 self.assertIn("2 read(s), 1 of them read again after", str(tally))
                 self.assertIn("/api/workflows/join-a-node", str(tally))
 
+    def test_retry_diagnostics_bound_both_packet_outcomes(self):
+        def reply(status, body):
+            return subprocess.CompletedProcess(
+                ["curl"], 0, body + b"\n" + str(status).encode(), b"")
+
+        self.module.PAUSE_SECONDS = 0
+        first = reply(503, ("é" * 512 + "first-body-tail").encode())
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                if recovered:
+                    later = [reply(200, json.dumps(self.control).encode()),
+                             reply(200, b'{"total": 0, "data": []}')]
+                else:
+                    later = [reply(500, ("界" * 512 + "last-body-tail").encode())]
+                out, err = io.StringIO(), io.StringIO()
+                argv = ["netboot-allow.py", "--base", "http://fixture.invalid",
+                        "--reader", json.dumps({"id": "fixture-netboot", "role": "audit-readonly"})]
+                with unittest.mock.patch.object(sys, "argv", argv), \
+                        unittest.mock.patch.object(subprocess, "run", side_effect=[first, *later]), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    status = self.module.main()
+
+                diagnostic = err.getvalue()
+                self.assertEqual(status, 0 if recovered else 1)
+                self.assertEqual(out.getvalue(), "\n" if recovered else "")
+                self.assertIn("/api/workflows/join-a-node: HTTP 503", diagnostic)
+                self.assertNotIn("first-body-tail", diagnostic)
+                self.assertEqual(diagnostic.count("[truncated]"), 1 if recovered else 2)
+                if recovered:
+                    self.assertIn("netboot: allowlist read in 3 read(s), 1 of them read again", diagnostic)
+                    self.assertLessEqual(len(diagnostic.encode()), 480)
+                else:
+                    self.assertIn("netboot: allowlist DOWN — /api/workflows/join-a-node: HTTP 500", diagnostic)
+                    self.assertIn("answering nobody", diagnostic)
+                    self.assertNotIn("last-body-tail", diagnostic)
+                    self.assertLessEqual(len(diagnostic.encode()), 900)
+
     def test_a_real_refusal_is_never_read_again(self):
         for fault in (301, 400, 401, 403, 404, 409, 429, 500, (200, b"not json")):
             with self.subTest(fault=fault):
@@ -250,6 +288,61 @@ class NetbootAllow(unittest.TestCase):
                 self.assertIn("within the 2 second bound", str(answer))
                 self.assertGreater(len(served), 1)
                 self.assertLess(took, 4, "the deadline bounds the retries too")
+
+    def on_a_clock(self, reads, *, overrun=0.0):
+        """Run main() on a clock only the script moves, so no load decides.
+
+        Each entry of `reads` is (seconds the read takes, status, body); a
+        pause sleeps `overrun` seconds longer than it was asked to.
+        Returns the exit status, stdout, stderr and the reads that ran.
+        """
+        now, ran, reads = [0.0], [], list(reads)
+
+        def sleep(seconds):
+            now[0] += seconds + overrun
+
+        def run(argv, **_):
+            took, status, body = reads.pop(0)
+            now[0] += took
+            ran.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, body + b"\n" + str(status).encode(), b"")
+
+        clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["netboot-allow.py", "--base", "http://fixture.invalid",
+                "--reader", json.dumps({"id": "fixture-netboot", "role": "audit-readonly"})]
+        with unittest.mock.patch.object(sys, "argv", argv), \
+                unittest.mock.patch.object(self.module, "time", clock), \
+                unittest.mock.patch.object(subprocess, "run", side_effect=run), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = self.module.main()
+        return status, out.getvalue(), err.getvalue(), ran
+
+    def test_a_pause_that_overruns_the_deadline_still_names_the_last_cause(self):
+        # 905a4acb: a busy host slept past the deadline, and the refusal
+        # said only that the time was up, not the 503 it was retrying.
+        # 38 s is where the check still allows a pause; the overruns end
+        # it exactly on the 40 s deadline, and past it.
+        for overrun in (1, 5):
+            with self.subTest(overrun=overrun):
+                status, out, err, ran = self.on_a_clock(
+                    [(38, 503, b"rolling"), (0, 200, json.dumps(self.control).encode())], overrun=overrun)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn("/api/workflows/join-a-node: HTTP 503: rolling; "
+                              "no answer within the 40 second bound", err)
+                self.assertIn("answering nobody", err)
+                self.assertEqual(len(ran), 1, "no read starts after the deadline")
+
+    def test_a_read_that_runs_long_is_still_bounded_and_blames_no_settled_cause(self):
+        # The 503 was answered on the second try. What ended this refresh
+        # is its own length, so the refusal does not blame the 503.
+        status, out, err, ran = self.on_a_clock(
+            [(1, 503, b"rolling"), (39, 200, json.dumps(self.control).encode()),
+             (0, 200, b'{"total": 0, "data": []}')])
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("allowlist DOWN — the complete node-join read exceeded its 40 second bound", err)
+        self.assertIn("answering nobody", err)
+        self.assertEqual(len(ran), 2, "no read starts after the deadline")
 
     def test_the_listeners_stop_once_before_the_first_retry(self):
         with tempfile.TemporaryDirectory(prefix="netboot-pause-test-") as scratch:

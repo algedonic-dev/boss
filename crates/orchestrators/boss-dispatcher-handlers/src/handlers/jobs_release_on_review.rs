@@ -14,7 +14,10 @@
 //! When the pinned protocol declares a separate Release, the passing
 //! verdict asks the transfer door instead (design e35dc601 Q1). Review
 //! closes and Release inherits the brakes in one commit. A reservation
-//! or operator stop still holds the car after the transfer.
+//! or operator stop still holds the car after the transfer. A RELEASE
+//! that meets such a Review open but not active (freed back to ready)
+//! is recorded beside the hold, like any refusal, naming the fresh
+//! review it is owed ([`review_not_claimed`], backlog 74515a2c).
 //!
 //! THE DOOR DECIDES, NEVER THIS HANDLER. Fired on `jobs.job.updated` of an
 //! agent-run whose `review` names a car (`boss review` writes it through
@@ -162,6 +165,35 @@ pub(crate) fn not_the_dispatched_reviewer(car: &Json, run: &str) -> Option<Strin
             short(run)
         )),
     }
+}
+
+/// PURE: why a RELEASE cannot move a car whose protocol declares a
+/// separate Release step, when its Review is open but not active: the
+/// transfer closes Review only on the verdict of the run that holds it
+/// now (design e35dc601 Q1; `car_release::prepare_review_transfer`
+/// refuses anything else), so a Review freed back to ready is owed a
+/// fresh review (`car_release::verdict_stands`). `None` while it is
+/// active, when the transfer door judges the rest.
+///
+/// WHY IT IS SAID (backlog 74515a2c, review b86387af A3): this case
+/// returned in silence, where a legacy car's refusal is written beside
+/// its hold as `auto_release`, so a phased car with a RELEASE and a
+/// ready Review looked reviewed to its verdict and waiting to every
+/// other reader, with nothing on the record saying why.
+pub(crate) fn review_not_claimed(car: &Json, step: &Json, run: &str) -> Option<String> {
+    let status = str_at(step, "/status");
+    (status != "active").then(|| {
+        let car_id = str_at(car, "/id");
+        format!(
+            "car {}'s Review step is {status}, not active under its dispatched reviewer's \
+             claim, so run {}'s RELEASE cannot close it: the car's protocol declares a separate \
+             Release step, and Review moves to it only on the verdict of the run that holds \
+             Review now (design e35dc601 Q1). A RELEASE whose claim was freed is owed a fresh \
+             review: boss dispatch {car_id} --step review",
+            short(car_id),
+            short(run)
+        )
+    })
 }
 
 /// When the hold a review step carries now was placed, and the head that
@@ -573,13 +605,12 @@ impl JobsReleaseOnReview {
         let car_id = str_at(car, "/id");
         let review = str_at(run, "/id");
         let transfer = car_release::separate_release_step(car).is_some();
-        if transfer
-            && (str_at(run, "/metadata/review/verdict") != car_release::RELEASE
-                || str_at(step, "/status") != "active")
-        {
-            // CHANGES stays with the repair rule. A verdict cannot close
-            // a Review until its own dispatched claim is active.
+        if transfer && str_at(run, "/metadata/review/verdict") != car_release::RELEASE {
+            // CHANGES stays with the repair rule.
             return Ok(());
+        }
+        if transfer && let Some(why) = review_not_claimed(car, step, review) {
+            return self.record_refusal(ctx, car, step, review, &why).await;
         }
         if let Some(why) = not_the_dispatched_reviewer(car, review) {
             return self.record_refusal(ctx, car, step, review, &why).await;
@@ -1054,6 +1085,47 @@ mod tests {
                 assert_eq!(api.requests(), vec![GET_CAR]);
             }
             assert_eq!(api.review_md()["operator_stop"], true);
+        }
+    }
+
+    /// A RELEASE ON A PHASED REVIEW NOBODY HOLDS IS SAID, NOT DROPPED
+    /// (backlog 74515a2c, review b86387af A3, re-read 686755bd F5). The
+    /// transfer takes only the verdict of the run Review is dispatched to
+    /// while it is active, so a RELEASE meeting a Review freed back to
+    /// ready moves nothing; it used to return in silence, where a legacy
+    /// car's refusal is written as `auto_release` beside the hold. Both
+    /// shapes of a ready Review are recorded once, and nothing is asked.
+    #[tokio::test]
+    async fn a_phased_release_on_a_review_nobody_holds_is_recorded_once() {
+        // Freed by `boss step release`: no run named, the freed one kept.
+        let freed = json!({"agent_run": null,
+                           "released": {"from_run": REVIEWER, "why": "run closed"}});
+        // Ready while still naming the reviewer's run.
+        let named = json!({});
+        for extra in [freed, named] {
+            let mut car = held_car(extra);
+            car["steps"][0]["status"] = json!("ready");
+            car["steps"].as_array_mut().unwrap().push(json!({
+                "spec_slug": "release", "status": "pending"
+            }));
+            let run = run(REVIEWER, H1, "release");
+            let api = api(car, run.clone(), None).await;
+            fire(&api, run.clone()).await.expect("recorded");
+            fire(&api, run).await.expect("again");
+            assert!(api.sent(POST_TRANSFER).is_empty(), "{:?}", api.requests());
+            assert!(api.sent(POST_RELEASE).is_empty(), "{:?}", api.requests());
+            assert_eq!(api.sent(PATCH_REVIEW).len(), 1, "{:?}", api.requests());
+            still_held(&api);
+            let rec = recorded(&api);
+            assert_eq!(rec["outcome"], json!("refused"), "{rec}");
+            assert_eq!(rec["review"], json!(REVIEWER), "{rec}");
+            assert_eq!(rec["by"], json!(format!("automation:rule:{RULE}")));
+            let why = str_at(&rec, "/why");
+            assert!(why.contains("Review step is ready"), "{why}");
+            assert!(
+                why.contains(&format!("boss dispatch {CAR} --step review")),
+                "{why}"
+            );
         }
     }
     const GET_REVIEWER: &str = "GET /api/jobs/5eed5eed-0000-4000-8000-000000000000";

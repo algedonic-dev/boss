@@ -18,6 +18,7 @@
   import { onMount } from 'svelte';
   import StepPluginMount from './StepPluginMount.svelte';
   import StepSurface from './StepSurface.svelte';
+  import { carReviewStepId } from './heldCar';
   import StepFiles from './StepFiles.svelte';
   import { getStepPluginMount } from './pluginHost';
   import type { StepStatus } from '../jobs/types';
@@ -56,6 +57,8 @@
 
   let job = $state<Job | null>(null);
   let step = $state<Step | null>(null);
+  /// Is `step` its packet's car review (backlog d13c6642)?
+  let carReview = $state(false);
   /// The id the step surfaces write with: the one the job read answered
   /// with, not the route's. A page opened at the eight characters every
   /// surface prints sent them to the step doors, which refused David's
@@ -92,6 +95,7 @@
       const steps: Step[] = Array.isArray(body.steps) ? body.steps : [];
       const found = steps.find((s) => s.id === stepId) ?? null;
       if (!found) throw new Error(`step ${stepId} is not part of this job`);
+      carReview = carReviewStepId({ kind: job.kind, steps }) === found.id;
       step = found;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -184,7 +188,7 @@
            dispatcher and lands on GenericSurface, so the route now
            works for any kind rather than only the ones with a bundle. -->
       <div class="step-focus-fallback">
-        <StepSurface step={surfaceStep(step)} jobId={loadedJobId} onUpdate={load} />
+        <StepSurface step={surfaceStep(step)} jobId={loadedJobId} onUpdate={load} {carReview} />
       </div>
     {/if}
   </div>

@@ -1503,10 +1503,24 @@ fn a_failing_checks_job_log_names_its_failed_tests_and_the_receipt() {
     });
     assert_eq!(fl[0]["check"], MIRROR_GATE, "{fl}");
     assert_eq!(fl[0]["id"].to_string(), GATE_RUN_245, "{fl}");
+    let mut said = [shared.clone(), unit.clone()];
+    said[0]["said"] = serde_json::json!(
+        "thread 'the_door_refuses_a_path_it_cannot_resolve' panicked at \
+         crates/core/boss-testing/tests/shared_checkout_guard.rs:1214:5:\n\
+         the door names the path it could not resolve: realpath: \
+         /home/runner/work/boss/boss/no-such: No such file or directory\n\
+         note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+    );
+    said[1]["said"] = serde_json::json!(
+        "thread 'train::forge::tests::a_job_log_is_read_by_its_job_id' panicked at \
+         crates/orchestrators/boss-cli/src/train/forge.rs:512:9:\n\
+         assertion `left == right` failed"
+    );
     assert_eq!(
         fl[0]["failed_tests"],
-        serde_json::json!([shared, unit]),
-        "every FAILED test, in log order, with its binary and its rerun selector: {fl}"
+        serde_json::json!(said),
+        "every FAILED test, in log order, with its binary, its rerun selector and what it \
+         said: {fl}"
     );
     assert_eq!(
         fl[0]["receipt_failed_checks"],
@@ -1994,6 +2008,35 @@ fn a_reading_refused_413_is_re_sent_without_the_annotations_and_the_step_complet
         text.contains("refused the reading with failing_annotations (413)"),
         "the run says it re-sent:\n{text}"
     );
+}
+
+/// The same refusal over a job log's reading: what each failed test said
+/// goes with the receipt, saying why and where it is, and the tests'
+/// names stay (backlog 317074a4).
+#[test]
+fn a_reading_refused_413_keeps_the_failed_tests_names_and_says_where_their_words_are() {
+    let run = a_red_gate_with_its_log("job-log-413");
+    run.route(&logs_url(), &fixture("gate-job-log.txt"));
+    write_file(
+        &run.root.join("refuse.once"),
+        "413\n{\"error\":\"packet event budget refused\"}\n",
+    );
+
+    let (code, text) = run.go(&[], &[]);
+    assert_eq!(code, 0, "{text}");
+    let fl = run.failing_logs();
+    let test = &fl[0]["failed_tests"][0];
+    assert_eq!(
+        test["test"], "the_door_refuses_a_path_it_cannot_resolve",
+        "{fl}"
+    );
+    assert!(test.get("said").is_none(), "{fl}");
+    let why = test["said_unread"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("413") && why.contains(&logs_url()),
+        "why they are not here, and where they are: {why}"
+    );
+    assert!(fl[0].get("receipt").is_none(), "{fl}");
 }
 
 /// THE CEILING. A check still running past `BOSS_CHECKS_CEILING_SECONDS`

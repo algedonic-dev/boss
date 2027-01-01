@@ -1,0 +1,20 @@
+# A backlog item whose change is live and which owes a reading over time
+# shows what it waits for, and until when, from the moment its build says
+# so (design 236e5c94, backlog c1203e84). The window itself is the build
+# step's: `boss_jobs::required_observation`. This rule copies it onto the
+# item, where every listing reads it, and opens nothing; opening is
+# `a-required-observation-opens-when-its-window-ends`.
+[[rule]]
+name = "a-required-observation-shows-its-window"
+why = """
+A COPY BETWEEN TWO RECORDS a protocol row cannot make: a step's
+completion writes no packet metadata, and the listing that finds waiting
+items reads packet metadata. It writes one key, `observation`, on the
+item whose own build recorded the window.
+"""
+version = 1
+station = "00b04483-90c6-46b9-b911-8e19d2a0b410"
+on_event = "step.done.task"
+when = 'workflow_kind = "backlog-item" AND spec_slug = "build" AND metadata.disposition = "observe"'
+[[rule.do]]
+handler = "jobs.open_due_observations"

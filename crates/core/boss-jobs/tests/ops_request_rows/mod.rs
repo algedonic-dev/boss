@@ -42,6 +42,8 @@ pub const NOTHING_TO_DO_RUNNER_KEYS: [&str; 7] = [
     "plan_verb",
     "nothing_to_do",
 ];
+/// What the runner copies onto `settle` when a claimed answer is lost.
+pub const SETTLE_RUNNER_KEYS: [&str; 4] = ["verb", "host", "args", "claimed_by"];
 
 /// The self-asserted guard the runner half replaces on `nothing-to-do`
 /// (backlog aa816dd4): the account ops-runner.sh signs as.

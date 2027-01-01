@@ -57,6 +57,7 @@ use tracing::{debug, error, info, warn};
 use super::attribution::stamped;
 use super::firings::{Firing, FiringSink, Outcome, fired_rules, firing_id};
 use super::handler::{self, HandlerRegistry};
+use super::owed_firings::{OWED_BOUND_HOURS, Owed, OwedFirings, RETRY_EVERY_SECONDS};
 use super::registry::{MatchedInvocation, MatchedRule, Registry};
 
 /// Catch-up cap: the maximum number of past sim-days the runner will fire
@@ -289,6 +290,19 @@ pub struct ScheduleRunner {
     /// leaves the log as the only trace, which is what every scheduled
     /// rule had until the rules list could only say "not recorded".
     pub firings: Option<Arc<dyn FiringSink>>,
+    /// The days a rule could not be judged on, tried again until they are
+    /// (backlog 14d4b4ca).
+    pub owed: Arc<dyn OwedFirings>,
+}
+
+/// What one evaluation of the schedule rules found.
+#[derive(Debug, Default)]
+struct Judged {
+    /// The rules that fire, their args evaluated.
+    matched: Vec<MatchedRule>,
+    /// The rules whose guard or args could not be read, and why. Neither a
+    /// yes nor a no, and nothing of theirs ran.
+    unread: Vec<(String, String)>,
 }
 
 /// The distinct business-calendar codes referenced by the schedule rules
@@ -402,24 +416,36 @@ impl ScheduleRunner {
     /// parsed, stored, never consulted — which is worse than either
     /// honoring or rejecting it.
     ///
-    /// Error posture: a guard that fails to evaluate SKIPS the rule for
-    /// the day, with a warning — the same posture as the arg-eval
-    /// failure directly below, one rule per function. The event runner
-    /// instead NAKs toward a dead-letter, but it has redelivery to lean
-    /// on; a clock day fires once. The cost is a quiet day when the
-    /// helper's backing API is down, which the warn line makes findable.
+    /// Error posture: a guard or an arg that fails to evaluate leaves its
+    /// rule, and no other, out of the answer, with a warning. The runner
+    /// itself keeps that day owed and asks again ([`Self::fire_day`],
+    /// backlog 14d4b4ca): a clock day fires once, so skipping it for good
+    /// cost a weekly rule its week when the helper's API was down.
     pub fn matched_for_day(
         registry: &Registry,
         calendars: &HashMap<String, BusinessCalendar>,
         day: NaiveDate,
         helpers: &dyn super::expr::HelperResolver,
     ) -> (Vec<MatchedRule>, serde_json::Value) {
+        let (judged, payload) = Self::judge_day(registry, calendars, day, None, helpers);
+        (judged.matched, payload)
+    }
+
+    /// [`Self::matched_for_day`] with the rules that could not be judged,
+    /// over every day rule or the one named.
+    fn judge_day(
+        registry: &Registry,
+        calendars: &HashMap<String, BusinessCalendar>,
+        day: NaiveDate,
+        only: Option<&str>,
+        helpers: &dyn super::expr::HelperResolver,
+    ) -> (Judged, serde_json::Value) {
         let payload = json!({ "_day": day.format("%Y-%m-%d").to_string() });
         // Day rules only: a sub-day rule fires from the tick path.
-        let matched = Self::matched(registry, calendars, day, &payload, helpers, &|s| {
-            s.cadence.sub_day_minutes().is_none()
+        let judged = Self::matched(registry, calendars, day, &payload, helpers, &|name, s| {
+            s.cadence.sub_day_minutes().is_none() && only.is_none_or(|rule| rule == name)
         });
-        (matched, payload)
+        (judged, payload)
     }
 
     /// The tick-path twin of [`Self::matched_for_day`]: every SUB-DAY
@@ -439,11 +465,16 @@ impl ScheduleRunner {
             "_day": day.format("%Y-%m-%d").to_string(),
             "_at": now.to_rfc3339(),
         });
-        let matched = Self::matched(registry, calendars, day, &payload, helpers, &|s| {
+        // An unread guard is not owed here: the next bucket asks again.
+        let judged = Self::matched(registry, calendars, day, &payload, helpers, &|_, s| {
             s.cadence.sub_day_minutes().is_some()
         });
         (
-            matched.into_iter().filter(|m| due(&m.rule_name)).collect(),
+            judged
+                .matched
+                .into_iter()
+                .filter(|m| due(&m.rule_name))
+                .collect(),
             payload,
         )
     }
@@ -457,14 +488,14 @@ impl ScheduleRunner {
         day: NaiveDate,
         payload: &serde_json::Value,
         helpers: &dyn super::expr::HelperResolver,
-        selects: &dyn Fn(&super::registry::Schedule) -> bool,
-    ) -> Vec<MatchedRule> {
-        let mut matched = Vec::new();
+        selects: &dyn Fn(&str, &super::registry::Schedule) -> bool,
+    ) -> Judged {
+        let mut judged = Judged::default();
         for rule in registry.rules() {
             let Some(sched) = rule.schedule() else {
                 continue;
             };
-            if !selects(sched) {
+            if !selects(&rule.name, sched) {
                 continue;
             }
             // A periodic rule with a `delay` is refused, never fired
@@ -500,14 +531,17 @@ impl ScheduleRunner {
                     Err(e) => {
                         warn!(
                             rule = %rule.name, day = %day, error = %e,
-                            "schedule runner: when guard failed to evaluate; skipping rule for this day"
+                            "schedule runner: when guard failed to evaluate; rule not judged"
                         );
+                        judged
+                            .unread
+                            .push((rule.name.clone(), format!("its `when` guard: {e}")));
                         continue;
                     }
                 }
             }
             let mut invocations = Vec::with_capacity(rule.do_steps.len());
-            let mut arg_error = false;
+            let mut arg_error = None;
             for ds in &rule.do_steps {
                 let mut args = Vec::with_capacity(ds.args.len());
                 for (k, expr) in &ds.args {
@@ -517,14 +551,14 @@ impl ScheduleRunner {
                             warn!(
                                 rule = %rule.name, handler = %ds.handler, arg = %k,
                                 error = %e,
-                                "schedule runner: arg eval failed; skipping rule for this day"
+                                "schedule runner: arg eval failed; rule not judged"
                             );
-                            arg_error = true;
+                            arg_error = Some(format!("its `{k}` argument: {e}"));
                             break;
                         }
                     }
                 }
-                if arg_error {
+                if arg_error.is_some() {
                     break;
                 }
                 invocations.push(MatchedInvocation {
@@ -532,15 +566,16 @@ impl ScheduleRunner {
                     args,
                 });
             }
-            if arg_error {
+            if let Some(why) = arg_error {
+                judged.unread.push((rule.name.clone(), why));
                 continue;
             }
-            matched.push(MatchedRule {
+            judged.matched.push(MatchedRule {
                 rule_name: rule.name.clone(),
                 invocations,
             });
         }
-        matched
+        judged
     }
 
     /// Record the scheduled rules that fired on one dispatch (backlog
@@ -599,15 +634,115 @@ impl ScheduleRunner {
     }
 
     /// Fire every day rule due on `day`. A handler failure is logged and
-    /// the day still counts as processed (see `run`).
+    /// the day still counts as processed (see `run`). A rule that could not
+    /// be judged is recorded as owed first, so the day's cursor never moves
+    /// past a firing nobody holds (backlog 14d4b4ca).
     async fn fire_day(
         &self,
         calendars: &HashMap<String, BusinessCalendar>,
         day: NaiveDate,
         live: &crate::liveness::DispatcherLiveness,
     ) {
-        let (matched, payload) =
-            Self::matched_for_day(&self.registry, calendars, day, self.helpers.as_ref());
+        let (judged, payload) =
+            Self::judge_day(&self.registry, calendars, day, None, self.helpers.as_ref());
+        for (rule, reason) in judged.unread {
+            let owed = Owed {
+                rule,
+                day,
+                owed_since: boss_clock_client::wall_now(),
+                reason,
+                lost_at: None,
+            };
+            if let Err(e) = self.owed.owe(&owed).await {
+                error!(
+                    rule = %owed.rule, day = %day, reason = %owed.reason, error = %e,
+                    "schedule runner: a firing is owed and could not be recorded; it is lost"
+                );
+            }
+        }
+        // A replayed day may already be owed from its first pass. It fires
+        // here, so it is owed no longer.
+        for rule in &judged.matched {
+            if let Err(e) = self.owed.settle(&rule.rule_name, day).await {
+                warn!(rule = %rule.rule_name, day = %day, error = %e, "schedule runner: an owed row for a day now firing was not settled");
+            }
+        }
+        self.dispatch_day(day, &judged.matched, &payload, live)
+            .await;
+    }
+
+    /// Ask again for every day still owed, oldest first (backlog 14d4b4ca).
+    /// `today` is the clock's day and `wall` the wall instant the bound is
+    /// measured on: a simulated clock may cross a day in seconds, while the
+    /// service that did not answer comes back in real time.
+    ///
+    /// THE ROW GOES BEFORE THE DISPATCH, and only the call that removed it
+    /// dispatches. A spawn is not idempotent, so a row that could not be
+    /// removed must not fire once a minute.
+    async fn retry_owed(
+        &self,
+        calendars: &HashMap<String, BusinessCalendar>,
+        today: NaiveDate,
+        wall: DateTime<Utc>,
+        live: &crate::liveness::DispatcherLiveness,
+    ) {
+        let rows = match self.owed.load().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "schedule runner: the owed firings could not be read");
+                return;
+            }
+        };
+        for mut owed in rows.into_iter().filter(|o| o.lost_at.is_none()) {
+            let (mut judged, payload) = Self::judge_day(
+                &self.registry,
+                calendars,
+                owed.day,
+                Some(&owed.rule),
+                self.helpers.as_ref(),
+            );
+            // A day after the clock's own belongs to an epoch since reset.
+            let of_this_epoch = owed.day <= today;
+            if of_this_epoch && let Some((_, reason)) = judged.unread.pop() {
+                if wall - owed.owed_since >= chrono::Duration::hours(OWED_BOUND_HOURS) {
+                    owed.reason = reason;
+                    owed.lost_at = Some(wall);
+                    error!(
+                        rule = %owed.rule, day = %owed.day, reason = %owed.reason,
+                        "schedule runner: a scheduled firing is LOST; its rule could not be \
+                         judged within {OWED_BOUND_HOURS} h"
+                    );
+                    if let Err(e) = self.owed.lose(&owed).await {
+                        warn!(rule = %owed.rule, error = %e, "schedule runner: lost firing not recorded");
+                    }
+                }
+                continue;
+            }
+            match self.owed.settle(&owed.rule, owed.day).await {
+                Ok(true) if of_this_epoch => {
+                    info!(
+                        rule = %owed.rule, day = %owed.day, fires = !judged.matched.is_empty(),
+                        "schedule runner: an owed day was answered"
+                    );
+                    self.dispatch_day(owed.day, &judged.matched, &payload, live)
+                        .await;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(rule = %owed.rule, day = %owed.day, error = %e, "schedule runner: owed firing not settled; it waits");
+                }
+            }
+        }
+    }
+
+    /// Dispatch the rules that fire for `day` and record what fired.
+    async fn dispatch_day(
+        &self,
+        day: NaiveDate,
+        matched: &[MatchedRule],
+        payload: &serde_json::Value,
+        live: &crate::liveness::DispatcherLiveness,
+    ) {
         if matched.is_empty() {
             return;
         }
@@ -620,11 +755,11 @@ impl ScheduleRunner {
         // handler that stamps a time off one is refused by name rather
         // than handed the dispatcher's clock (eabc5943).
         match handler::dispatch(
-            &matched,
+            matched,
             &self.handlers,
             &event_id,
             "clock.day",
-            &payload,
+            payload,
             None,
         )
         .await
@@ -766,6 +901,7 @@ impl ScheduleRunner {
         // boundary). A paused sim clock ticks the same instant and so
         // never crosses a bucket.
         let mut buckets: HashMap<String, i64> = HashMap::new();
+        let mut last_retry: Option<DateTime<Utc>> = None;
 
         let mut ticks = Box::pin(boss_clock_client::subscribe_ticks(self.clock_url.clone()));
         while let Some(now) = ticks.next().await {
@@ -816,6 +952,19 @@ impl ScheduleRunner {
                 } else {
                     cursor = advance.new_cursor;
                 }
+            }
+            // After the due days, never before: a day replayed because its
+            // cursor was not saved settles its own row as it fires, so the
+            // retry cannot fire it a second time.
+            let wall = boss_clock_client::wall_now();
+            if !persist_failed
+                && !now.paused
+                && !now.restart_in_progress
+                && last_retry.is_none_or(|at| (wall - at).num_seconds() >= RETRY_EVERY_SECONDS)
+            {
+                last_retry = Some(wall);
+                self.retry_owed(&calendars, now.now.date_naive(), wall, &live)
+                    .await;
             }
         }
         live.mark_schedule_stopped();
@@ -1508,6 +1657,7 @@ handler = "h"
             calendar: Arc::new(boss_calendar_client::FakeCalendarClient::new()),
             catchup_cap: DEFAULT_CATCHUP_CAP,
             firings: None,
+            owed: Arc::new(crate::rules::owed_firings::InMemoryOwed::default()),
         };
         let cals = r.load_calendars().await;
         assert!(cals.is_empty(), "absent calendar is skipped, not faked");
@@ -1560,6 +1710,7 @@ handler = "h.ok"
             calendar: Arc::new(boss_calendar_client::FakeCalendarClient::new()),
             catchup_cap: DEFAULT_CATCHUP_CAP,
             firings,
+            owed: Arc::new(crate::rules::owed_firings::InMemoryOwed::default()),
         }
     }
 
@@ -1741,5 +1892,157 @@ handler = \"jobs.spawn\"
             ["unguarded-daily"],
             "the erroring guard skips its rule for the day, nothing else"
         );
+    }
+
+    // ----- a day whose guard could not be read is owed (14d4b4ca) -----
+
+    /// A guard that answers what it is told, or fails while told nothing.
+    struct Answers(std::sync::Mutex<Option<bool>>);
+    impl super::super::expr::HelperResolver for Answers {
+        fn call(
+            &self,
+            name: &str,
+            _: &[super::super::expr::Value],
+        ) -> std::result::Result<super::super::expr::Value, super::super::expr::EvalError> {
+            self.0
+                .lock()
+                .unwrap()
+                .map(super::super::expr::Value::Bool)
+                .ok_or_else(|| super::super::expr::EvalError::UnknownHelper(name.into()))
+        }
+    }
+
+    /// GUARDED beside an unguarded rule, its guard unread to begin with.
+    fn owing_runner() -> (
+        ScheduleRunner,
+        Arc<Answers>,
+        Arc<crate::rules::firings::testing::RecordingFirings>,
+        Arc<crate::rules::owed_firings::InMemoryOwed>,
+    ) {
+        let toml = format!("{GUARDED}{RECORDED_RULES}").replace("jobs.spawn", "h.ok");
+        let sink = crate::rules::firings::testing::RecordingFirings::new();
+        let guard = Arc::new(Answers(std::sync::Mutex::new(None)));
+        let owed = Arc::new(crate::rules::owed_firings::InMemoryOwed::default());
+        let mut runner = recording_runner(Some(sink.clone()));
+        runner.registry = Registry::from_toml(&toml).unwrap();
+        runner.helpers = guard.clone();
+        runner.owed = owed.clone();
+        (runner, guard, sink, owed)
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_fails_once_and_then_answers_fires_its_day_once() {
+        let (runner, guard, sink, owed) = owing_runner();
+        let live = crate::liveness::DispatcherLiveness::default();
+        let (cals, day) = (HashMap::new(), d(2026, 12, 21));
+        runner.fire_day(&cals, day, &live).await;
+        assert_eq!(sink.rules().await, ["daily-ok"], "the unguarded rule fires");
+        let row = owed.load().await.unwrap().remove(0);
+        assert_eq!((row.rule.as_str(), row.day), ("guarded-daily", day));
+        assert!(row.reason.contains("open_publish_exists"), "{row:?}");
+
+        let soon = row.owed_since + chrono::Duration::minutes(1);
+        runner.retry_owed(&cals, day, soon, &live).await;
+        assert_eq!(sink.rules().await, ["daily-ok"], "still unread, still owed");
+        assert_eq!(owed.load().await.unwrap(), std::slice::from_ref(&row));
+
+        *guard.0.lock().unwrap() = Some(false);
+        // Days later on the clock: the firing is still the owed day's.
+        for _ in 0..2 {
+            runner.retry_owed(&cals, d(2026, 12, 24), soon, &live).await;
+        }
+        assert_eq!(
+            sink.rules().await,
+            ["daily-ok", "guarded-daily"],
+            "the owed rule fired once, and its sibling not again"
+        );
+        assert_eq!(
+            sink.recorded.lock().await[1].firing_id,
+            "dispatcher:guarded-daily:clock-day:2026-12-21"
+        );
+        assert!(owed.load().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owed_guard_that_answers_no_is_settled_without_firing() {
+        let (runner, guard, sink, owed) = owing_runner();
+        let live = crate::liveness::DispatcherLiveness::default();
+        let (cals, day) = (HashMap::new(), d(2026, 12, 21));
+        // Answered no on the day itself: nothing is owed.
+        *guard.0.lock().unwrap() = Some(true);
+        runner.fire_day(&cals, day, &live).await;
+        assert!(owed.load().await.unwrap().is_empty(), "a no is an answer");
+        // Unread on the day, then answered no.
+        *guard.0.lock().unwrap() = None;
+        runner.fire_day(&cals, d(2026, 12, 22), &live).await;
+        *guard.0.lock().unwrap() = Some(true);
+        runner
+            .retry_owed(&cals, d(2026, 12, 22), boss_clock_client::wall_now(), &live)
+            .await;
+        assert_eq!(sink.rules().await, ["daily-ok", "daily-ok"]);
+        assert!(owed.load().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_never_answers_is_recorded_as_lost_and_not_tried_again() {
+        let (runner, guard, sink, owed) = owing_runner();
+        let live = crate::liveness::DispatcherLiveness::default();
+        let (cals, day) = (HashMap::new(), d(2026, 12, 21));
+        runner.fire_day(&cals, day, &live).await;
+        let since = owed.load().await.unwrap()[0].owed_since;
+        let bound = since + chrono::Duration::hours(OWED_BOUND_HOURS);
+        runner
+            .retry_owed(&cals, day, bound - chrono::Duration::seconds(1), &live)
+            .await;
+        assert_eq!(owed.load().await.unwrap()[0].lost_at, None);
+        runner.retry_owed(&cals, day, bound, &live).await;
+        let row = owed.load().await.unwrap().remove(0);
+        assert_eq!(row.lost_at, Some(bound));
+        assert!(row.reason.contains("open_publish_exists"), "{row:?}");
+
+        *guard.0.lock().unwrap() = Some(false);
+        runner.retry_owed(&cals, day, bound, &live).await;
+        assert_eq!(sink.rules().await, ["daily-ok"], "a lost day never fires");
+    }
+
+    /// The dispatcher died between recording the owed day and saving its
+    /// cursor, so the day is fired again: once, by the replay.
+    #[tokio::test]
+    async fn a_replayed_day_that_answers_is_not_owed_a_second_firing() {
+        let (runner, guard, sink, owed) = owing_runner();
+        let live = crate::liveness::DispatcherLiveness::default();
+        let (cals, day) = (HashMap::new(), d(2026, 12, 21));
+        runner.fire_day(&cals, day, &live).await;
+        *guard.0.lock().unwrap() = Some(false);
+        runner.fire_day(&cals, day, &live).await;
+        assert!(owed.load().await.unwrap().is_empty());
+        runner
+            .retry_owed(&cals, day, boss_clock_client::wall_now(), &live)
+            .await;
+        let fired = sink.rules().await;
+        assert_eq!(
+            fired.iter().filter(|r| *r == "guarded-daily").count(),
+            1,
+            "{fired:?}"
+        );
+    }
+
+    /// The clock was reset to an earlier epoch, or the rule is gone: the
+    /// row is dropped, and nothing fires for it.
+    #[tokio::test]
+    async fn an_owed_day_of_another_epoch_or_a_retired_rule_is_dropped() {
+        let (runner, guard, sink, owed) = owing_runner();
+        let live = crate::liveness::DispatcherLiveness::default();
+        let cals = HashMap::new();
+        runner.fire_day(&cals, d(2026, 12, 21), &live).await;
+        let mut gone = owed.load().await.unwrap().remove(0);
+        gone.rule = "retired-rule".into();
+        owed.owe(&gone).await.unwrap();
+        *guard.0.lock().unwrap() = Some(false);
+        runner
+            .retry_owed(&cals, d(2026, 1, 2), boss_clock_client::wall_now(), &live)
+            .await;
+        assert!(owed.load().await.unwrap().is_empty());
+        assert_eq!(sink.rules().await, ["daily-ok"]);
     }
 }

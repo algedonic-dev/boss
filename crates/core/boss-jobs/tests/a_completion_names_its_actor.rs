@@ -11,9 +11,11 @@
 //!
 //!  - every step completion stamps `completed_by` (the actor the API
 //!    signed the write with) and `completed_at` (the clock's instant)
-//!    on the step, server-side. A client-supplied value is overwritten,
-//!    not honoured — provenance is the first correctness property and
-//!    a stamp the writer chooses is not provenance;
+//!    on the step, server-side. A body that names its own is refused,
+//!    naming the field, as a body's `completed_on` is (6872e458) —
+//!    provenance is the first correctness property and a stamp the
+//!    writer chooses is not provenance. A proxy completing a step still
+//!    names the person whose work it reports;
 //!  - `GET /api/jobs/{id}/events` reads the packet's own slice of the
 //!    audit log, so the actor the log already holds is one click from
 //!    the step.
@@ -232,34 +234,71 @@ async fn a_completion_is_stamped_with_the_signing_actor_and_the_instant() {
     );
 }
 
+/// The fields a refusal names.
+fn refused(body: &serde_json::Value) -> Vec<&str> {
+    body["refused_fields"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the refusal names its fields: {body}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect()
+}
+
 /// A body that supplies its own `completed_by` / `completed_at` does
-/// not get to choose them: the server's stamp wins, silently. Provenance
-/// the writer picks is not provenance.
+/// not get to choose them, and is told so: refused naming each field,
+/// with nothing completed and nothing stamped. It used to be dropped
+/// without a word, while a `completed_on` beside it was refused
+/// (6872e458). Provenance the writer picks is not provenance.
 #[tokio::test]
-async fn a_client_supplied_stamp_is_overwritten_with_the_real_actor() {
+async fn a_client_supplied_stamp_is_refused_and_completes_nothing() {
     let app = app(true);
     let (job_id, scope_id) = open_packet(&app).await;
+    let uri = format!("/api/jobs/{job_id}/steps/{scope_id}");
+    let plain = completion_body(&app, &job_id).await;
 
-    let mut body = completion_body(&app, &job_id).await;
-    body["completed_by"] = serde_json::json!("forged");
-    body["completed_at"] = serde_json::json!("1999-01-01T00:00:00Z");
-    let (status, resp) = send(
-        &app,
-        req("PUT", &format!("/api/jobs/{job_id}/steps/{scope_id}"), body),
-    )
-    .await;
+    for (stamps, named) in [
+        (
+            serde_json::json!({"completed_by": "forged"}),
+            vec!["completed_by"],
+        ),
+        (
+            serde_json::json!({"completed_at": "1999-01-01T00:00:00Z"}),
+            vec!["completed_at"],
+        ),
+        (
+            serde_json::json!({
+                "completed_by": "forged",
+                "completed_at": "1999-01-01T00:00:00Z",
+                "completed_on": "1999-01-01",
+            }),
+            vec!["completed_by", "completed_at", "completed_on"],
+        ),
+    ] {
+        let mut body = plain.clone();
+        for (key, value) in stamps.as_object().expect("object") {
+            body[key] = value.clone();
+        }
+        let (status, resp) = send(&app, req("PUT", &uri, body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stamps}: {resp}");
+        assert_eq!(refused(&resp), named, "{stamps}: {resp}");
+        let scope = scope_step(&app, &job_id).await;
+        assert_eq!(scope["status"], "ready", "nothing completed: {scope}");
+        assert!(
+            scope["completed_by"].is_null() && scope["completed_at"].is_null(),
+            "nothing stamped: {scope}"
+        );
+    }
+
+    // A read-merge-write body sends back what it read, and that is no
+    // stamp of its own.
+    let mut whole = scope_step(&app, &job_id).await;
+    whole.as_object_mut().expect("object").remove("metadata");
+    whole["completed_by"] = serde_json::Value::Null;
+    whole["completed_at"] = serde_json::Value::Null;
+    whole["status"] = serde_json::json!("completed");
+    let (status, resp) = send(&app, req("PUT", &uri, whole)).await;
     assert!(status.is_success(), "completing scope: {status}: {resp}");
-
-    let scope = scope_step(&app, &job_id).await;
-    assert_eq!(
-        scope["completed_by"], ADMIN_ID,
-        "a forged completed_by is overwritten with the signing actor: {scope}"
-    );
-    assert_ne!(
-        scope["completed_at"], "1999-01-01T00:00:00Z",
-        "a forged completed_at is overwritten with the server's instant: {scope}"
-    );
-    assert!(scope["completed_at"].is_string(), "{scope}");
+    assert_eq!(scope_step(&app, &job_id).await["completed_by"], ADMIN_ID);
 }
 
 /// A stamp is written once, at the flip, and a later write cannot move
@@ -399,8 +438,8 @@ async fn the_events_read_is_scoped_to_one_packet() {
 }
 
 /// A step POSTed straight in as `completed` is a completion too: it is
-/// born with the signing actor's stamps, and the body's own are
-/// overwritten the same way the PUT's are.
+/// born with the signing actor's stamps, and a body that names its own
+/// is refused the same way the PUT's is.
 #[tokio::test]
 async fn a_step_born_completed_carries_the_same_stamps() {
     // No kind registry: opens a job under a spec-less kind and skips
@@ -425,27 +464,26 @@ async fn a_step_born_completed_carries_the_same_stamps() {
     let job_id = job["id"].as_str().expect("job id").to_string();
 
     let step_id = uuid::Uuid::new_v4().to_string();
-    let (status, body) = send(
-        &app,
-        req(
-            "POST",
-            &format!("/api/jobs/{job_id}/steps"),
-            serde_json::json!({
-                "id": step_id,
-                "job_id": job_id,
-                "kind": "generic",
-                "title": "recorded after the fact",
-                "status": "completed",
-                "blocked_by": [],
-                "sign_offs_required": [],
-                "sign_offs": [],
-                "metadata": {},
-                "completed_by": "forged",
-                "completed_at": "1999-01-01T00:00:00Z",
-            }),
-        ),
-    )
-    .await;
+    let uri = format!("/api/jobs/{job_id}/steps");
+    let born = serde_json::json!({
+        "id": step_id,
+        "job_id": job_id,
+        "kind": "generic",
+        "title": "recorded after the fact",
+        "status": "completed",
+        "blocked_by": [],
+        "sign_offs_required": [],
+        "sign_offs": [],
+        "metadata": {},
+    });
+    let mut forged = born.clone();
+    forged["completed_by"] = serde_json::json!("forged");
+    forged["completed_at"] = serde_json::json!("1999-01-01T00:00:00Z");
+    let (status, body) = send(&app, req("POST", &uri, forged)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(refused(&body), vec!["completed_by", "completed_at"]);
+
+    let (status, body) = send(&app, req("POST", &uri, born)).await;
     assert_eq!(status, StatusCode::CREATED, "step create failed: {body}");
 
     let (status, full) = send(
@@ -462,12 +500,11 @@ async fn a_step_born_completed_carries_the_same_stamps() {
         .expect("the posted step")
         .clone();
     assert_eq!(step["completed_by"], ADMIN_ID, "{step}");
-    assert_ne!(step["completed_at"], "1999-01-01T00:00:00Z", "{step}");
     assert!(step["completed_at"].is_string(), "{step}");
 }
 
 #[tokio::test]
-async fn completion_proxy_attribution_is_reported_without_changing_the_actor() {
+async fn completion_proxy_attribution_is_reported_without_changing_who_may_name() {
     use boss_policy_client::role_guard::RoleGuardReporter;
     use boss_policy_client::role_reader::{RegistryRoles, RoleSnapshotClock, SnapshotRoleReader};
     use boss_policy_client::role_reporting::{ReportMode, ReportTally};
@@ -514,9 +551,10 @@ async fn completion_proxy_attribution_is_reported_without_changing_the_actor() {
         ),
     )
     .await;
-    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(refused(&body), vec!["completed_by"]);
     let row = scope_step(&app, &job).await;
-    assert_eq!(row["completed_by"], ADMIN_ID);
+    assert!(row["completed_by"].is_null(), "{row}");
     let report = tally.snapshot();
     let observations: Vec<_> = report
         .rows
@@ -535,7 +573,8 @@ async fn completion_proxy_attribution_is_reported_without_changing_the_actor() {
 
 /// WHO MAY NAME SOMEONE ELSE (backlog f5dbc226). A proxy — the sim, a
 /// firing rule, a runner — names the person whose work its write is, and
-/// both step doors credit that person. A request with no identity is
+/// both step doors credit that person. Anyone else who names someone is
+/// refused, and credited alone (6872e458). A request with no identity is
 /// nobody's proxy: until this, `anonymous` was in the same predicate, so
 /// a headerless caller a policy rule let through was credited to whoever
 /// its body named. Every caller is listed, so a change to the predicate
@@ -632,10 +671,12 @@ async fn only_a_proxy_credits_the_person_its_body_names() {
         })
     };
     let mut credited = Vec::new();
-    for (id, role, _) in callers {
+    for (id, role, who) in callers {
         let posted = uuid::Uuid::new_v4().to_string();
         let put = uuid::Uuid::new_v4().to_string();
         let steps = format!("/api/jobs/{job_id}/steps");
+        let one = format!("{steps}/{put}");
+        let put_as = |body: serde_json::Value| as_caller(id, role, req("PUT", &one, body));
         for request in [
             as_caller(
                 id,
@@ -643,17 +684,32 @@ async fn only_a_proxy_credits_the_person_its_body_names() {
                 req("POST", &steps, step(&posted, "completed", Some(NAMED))),
             ),
             req("POST", &steps, step(&put, "ready", None)),
-            as_caller(
-                id,
-                role,
-                req(
-                    "PUT",
-                    &format!("{steps}/{put}"),
-                    serde_json::json!({"status": "completed", "completed_by": NAMED}),
-                ),
-            ),
         ] {
             let (status, body) = send(&app, request).await;
+            assert!(status.is_success(), "{id:?} as {role}: {status} {body}");
+        }
+        // A proxy names whose work it is, never when, and only as it
+        // completes the step.
+        for (body, named) in [
+            (
+                serde_json::json!({"status": "completed", "completed_at": "1999-01-01T00:00:00Z"}),
+                "completed_at",
+            ),
+            (serde_json::json!({"completed_by": NAMED}), "completed_by"),
+        ] {
+            let (status, body) = send(&app, put_as(body)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{id:?} as {role}: {body}");
+            assert_eq!(refused(&body), vec![named], "{id:?} as {role}");
+        }
+        let naming = serde_json::json!({"status": "completed", "completed_by": NAMED});
+        let (status, body) = send(&app, put_as(naming)).await;
+        if who == NAMED {
+            assert!(status.is_success(), "{id:?} as {role}: {status} {body}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{id:?} as {role}: {body}");
+            assert_eq!(refused(&body), vec!["completed_by"], "{id:?} as {role}");
+            let alone = serde_json::json!({"status": "completed"});
+            let (status, body) = send(&app, put_as(alone)).await;
             assert!(status.is_success(), "{id:?} as {role}: {status} {body}");
         }
         let (status, full) = send(

@@ -57,7 +57,11 @@
 //! 2026-12-14 06:04:38Z and was back as a82e6944 at 06:05:11Z). The set is
 //! the pins somebody could start: one that waits on an open packet or
 //! stands in an open car's hands is listed and not in it, so its wait
-//! ending or its car going away changes the set, and that files at once.
+//! ending or its car going away changes the set. While `refile_same_percent`
+//! of the pins standing now were named at the close, the closed alarm still
+//! answers (backlog 62304379): a board of 25 that moved by two is the board
+//! somebody has just answered, and each refile was an urgent item that held
+//! its seat's other starts.
 //!
 //! It files and never routes: no step is claimed, released, unnamed or
 //! reordered here.
@@ -72,7 +76,7 @@ use boss_jobs::channels::InputChannel;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value as Json, json};
 
-use super::alarm_item::{self, Occurrence, Recovery};
+use super::alarm_item::{self, Held, Occurrence, Recovery};
 use super::common::{
     api_client, declared_band, empty_roster_refusal, get_json, hold_window, in_declared_bands,
     jobs_where_slim, open_jobs_of_kind, owner_for_filing, rows_or_refuse, with_lane,
@@ -157,6 +161,8 @@ struct Config {
     bound: TimeDelta,
     /// How long a closed alarm answers for the pins it named.
     refile: Option<TimeDelta>,
+    /// How much of what stands now it must have named to answer.
+    same_percent: Option<u64>,
 }
 
 /// Parse the rule's args. Each is required, and a malformed one refuses
@@ -202,6 +208,7 @@ fn config(args: &[(String, Value)]) -> Result<Config, String> {
         priorities,
         bound,
         refile: alarm_item::refile_bound(args)?,
+        same_percent: alarm_item::refile_same_percent(args)?,
     })
 }
 
@@ -326,8 +333,8 @@ impl Pin {
 }
 
 /// Name on each pin the open car that carries its build, and answer the
-/// fingerprint of the pins somebody could start ([`alarm_item::HELD_SET`]).
-async fn with_open_work(pinned: &mut [Pin], packets: &[Json], work: &OpenWork<'_>) -> String {
+/// pins somebody could start ([`alarm_item::Held`]).
+async fn with_open_work(pinned: &mut [Pin], packets: &[Json], work: &OpenWork<'_>) -> Vec<String> {
     let mut held = Vec::new();
     for pin in pinned {
         let Some((packet, step)) = packets.iter().find_map(|p| {
@@ -358,7 +365,7 @@ async fn with_open_work(pinned: &mut [Pin], packets: &[Json], work: &OpenWork<'_
             held.extend(pin.member(packet, step, work).await);
         }
     }
-    alarm_item::held_set(held)
+    held
 }
 
 /// Why the record says the step is not moving, in the words the alarm
@@ -571,7 +578,10 @@ impl Handler for JobsUrgentPinWatch {
         .await?;
         let open = alarm_item::open_item(&alarms, STATION_KEY, &c.station);
         let work = OpenWork::new(&self.client, base, rule);
-        let held = with_open_work(&mut pinned, &packets, &work).await;
+        let held = Held::mostly(
+            with_open_work(&mut pinned, &packets, &work).await,
+            c.same_percent,
+        );
         let Some(newest) = pinned.last() else {
             // An open board that read empty is no reading of clear: a
             // denied read answers zero rows too (rule 21 class 2).
@@ -644,7 +654,8 @@ impl Handler for JobsUrgentPinWatch {
         let named = json!({
             "pinned": pinned.len(),
             "pins": lines,
-            alarm_item::HELD_SET: held,
+            alarm_item::HELD_SET: held.set,
+            alarm_item::HELD_MEMBERS: held.recorded(),
         });
         let mut refresh: Map<String, Json> = named.as_object().cloned().unwrap_or_default();
         if open.is_some_and(|item| alarm_item::is_new_occurrence(item, &occurrence)) {
@@ -665,7 +676,7 @@ impl Handler for JobsUrgentPinWatch {
             "title": "URGENT PINNED: urgent work stands ready, on an agent or unowned, past its bound with no run",
             "subject": {"subject_kind": "custom", "id": c.station},
             "owner_id": owner_for_filing(self.owner.as_ref(), rule).await,
-            "priority": "urgent",
+            "priority": "critical",
             "status": "open",
             "tags": [],
             "metadata": with_lane(metadata, InputChannel::Telemetry),
@@ -752,6 +763,7 @@ mod tests {
             ("priorities".into(), s("urgent,emergency")),
             ("pinned_hours".into(), Value::Int(6)),
             ("refile_hours".into(), Value::Int(24)),
+            ("refile_same_percent".into(), Value::Int(75)),
             (YIELDS.into(), s("red-gate,human-only")),
         ]
     }
@@ -883,10 +895,8 @@ mod tests {
         let c = config(&args).expect("the handler reads the row it ships with");
         assert_eq!(c.bound, TimeDelta::hours(6));
         assert_eq!(c.refile, Some(TimeDelta::hours(24)));
-        assert_eq!(
-            c.priorities,
-            BTreeSet::from(["urgent".to_string(), "emergency".to_string()])
-        );
+        assert_eq!(c.same_percent, Some(75));
+        assert_eq!(c.priorities, BTreeSet::from(["critical".to_string()]));
         // The shipped selection watches the measured pin when it is
         // served as the NUMBER its word migrates to (review c60157e0 F1).
         for served in [json!("urgent"), json!(800), json!(900)] {
@@ -1132,7 +1142,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].0, "POST /api/jobs");
         let filed = &sent[0].1;
-        assert_eq!(filed["priority"], "urgent");
+        assert_eq!(filed["priority"], "critical");
         assert_eq!(filed["metadata"][STATION_KEY], "algedonic");
         assert_eq!(filed["metadata"]["pinned"], 1);
         assert_eq!(filed["metadata"]["input_channel"], "telemetry/monitoring");
@@ -1349,6 +1359,10 @@ mod tests {
             (STATION_KEY, json!("another")),
         ] {
             let mut row = closed(&filed, "2026-11-30T02:50:00Z");
+            if key == alarm_item::HELD_SET {
+                // An alarm from before either record names no set at all.
+                row["metadata"][alarm_item::HELD_MEMBERS] = Json::Null;
+            }
             row["metadata"][key] = value;
             assert!(alarm(&item, after(row)).await.is_some(), "{key}");
         }
@@ -1362,6 +1376,48 @@ mod tests {
                 .is_some(),
             "the closed alarms were not read"
         );
+    }
+
+    /// A BOARD THAT MOVED BY ONE PIN IN FOUR IS THE BOARD SOMEBODY ANSWERED,
+    /// AND BY TWO IS NOT (backlog 62304379): c3ce7c16 was filed 17 minutes
+    /// after 97506cca closed, over about 25 pins of which two had moved.
+    #[tokio::test]
+    async fn a_closed_pin_alarm_answers_for_mostly_the_same_pins() {
+        let filed = |steps: [&'static str; 4], extra: Vec<(&'static str, Json)>| async move {
+            let mut item = pinned_item();
+            let one = item["steps"][0].clone();
+            item["steps"] = steps
+                .iter()
+                .map(|id| {
+                    let mut step = one.clone();
+                    step["id"] = json!(id);
+                    step
+                })
+                .collect();
+            let ages = steps.map(|id| age(id, "2026-11-29T09:00:00Z")).to_vec();
+            let mut answers = vec![(CARS, listing(vec![])), (QUEUE_AGE, listing(ages))];
+            answers.extend(extra);
+            alarm(&item, answers).await
+        };
+        let first = filed(["build-1", "build-2", "build-3", "build-4"], vec![])
+            .await
+            .expect("files");
+        assert_eq!(first["metadata"]["pinned"], 4);
+        let recorded = first["metadata"][alarm_item::HELD_MEMBERS].as_array();
+        assert_eq!(recorded.map(Vec::len), Some(4));
+        let answer = |row: Json| vec![(CLOSED, listing(vec![row]))];
+        let row = closed(&first, "2026-11-30T02:50:00Z");
+        let one_moved = ["build-1", "build-2", "build-3", "build-5"];
+        assert!(filed(one_moved, answer(row.clone())).await.is_none());
+        let two_moved = ["build-1", "build-2", "build-5", "build-6"];
+        assert!(filed(two_moved, answer(row.clone())).await.is_some());
+        // The day still ends it, and an alarm from before the members were
+        // recorded answers only for the very same set.
+        let old = closed(&first, "2026-11-29T03:00:00Z");
+        assert!(filed(one_moved, answer(old)).await.is_some());
+        let mut bare = row;
+        bare["metadata"][alarm_item::HELD_MEMBERS] = Json::Null;
+        assert!(filed(one_moved, answer(bare)).await.is_some());
     }
 
     /// The set is the pins somebody could start. A block that closes and a

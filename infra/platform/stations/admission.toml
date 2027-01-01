@@ -7,7 +7,7 @@
 # with its own protocol, `marshal-a-car` (infra/platform/workflows/
 # marshal-a-car.toml), which names this row its owner (D1). A packet
 # routed here by an `at-station` step is admitted as a frame pinned to
-# that protocol and returns car-formed, joined, data-only or refused.
+# that protocol and returns car-formed, joined, data-only, ready or refused.
 # The parent's routing of those outcomes is aae79d4d.
 
 [[station]]

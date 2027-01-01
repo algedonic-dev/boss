@@ -35,6 +35,8 @@ export type AssignmentStep = Readonly<{
    *  row read off the step rather than its kind. Optional so a server
    *  that predates it still parses; absent reads as a person's. */
   agent_takes?: boolean | null;
+  /** The executor projected from the step and kind by the assignments API. */
+  expected_executor?: string | null;
 }>;
 
 export type AssignmentRow = Readonly<{
@@ -137,33 +139,22 @@ export type MyDayQueues = Readonly<{
   inFlightElsewhere: readonly AssignmentRow[];
 }>;
 
-/// Does clearing this step require a human?
-///
-/// David, 2026-08-16: *"it probably makes sense to have a special
-/// separation between jobs that are in a queue with a human-only
-/// policy with jobs that agents are also eligible for as a practical
-/// consideration"* — and the reason it is worth the column: *"We
-/// intentionally do not want many protocols where policy requires a
-/// human because that is slow."*
-///
-/// Read the completion contract, not a list of step kinds. The server
-/// derives it from the registry; a new kind needs no client branch.
-///
-/// UNKNOWN COUNTS AS HUMAN. A missing contract puts the packet in
-/// front of somebody rather than filing it under "an agent will get
-/// to it", and being wrong in that direction costs a glance instead
-/// of a stalled packet.
-///
-/// THE STEP CAN SAY MORE THAN ITS KIND (backlog 1dd6d7ad). A kind's
-/// contract is one answer for every step of it, so a `checklist` —
-/// human by kind — that carries its own agent block read to David as
-/// his ("I thought you were ready for me because it was in my
-/// backlog"). The server reads the step's declaration into
-/// `agent_takes`; `true` files it with the automation, where a step
-/// nothing picked up is still seen.
+/// The server's executor includes person-only and sign-off requirements
+/// even when a step also carries an agent block. For a legacy server or
+/// an unspecified executor, keep the completion and agent-block fallback.
+function assignmentExecutor(row: AssignmentRow): 'person' | 'agent' | 'automation' {
+  const declared = row.step.expected_executor;
+  if (declared === 'person' || declared === 'agent' || declared === 'automation') return declared;
+  if (row.step.agent_takes === true) return 'agent';
+  return completionNeedsPerson(row.step.completion) ? 'person' : 'automation';
+}
+
 export function needsAPerson(row: AssignmentRow): boolean {
-  if (row.step.agent_takes === true) return false;
-  return completionNeedsPerson(row.step.completion);
+  return assignmentExecutor(row) === 'person';
+}
+
+export function waitsForAgent(row: AssignmentRow): boolean {
+  return assignmentExecutor(row) === 'agent';
 }
 
 // Actionable before blocked, then priority, then due date — the
@@ -257,11 +248,7 @@ export function splitQueues(
     verdicts: orderVerdicts(verdicts),
     mine: orderQueue(mine),
     upForGrabs: orderQueue(unclaimed.filter(needsAPerson)),
-    // An `agent`-completion step sitting unclaimed in a person's queue
-    // is not work waiting for them — the dispatcher executes those on
-    // `step.ready` and the human workforce never pulls them. So a row
-    // here means the automation did not run, which is worth seeing and
-    // is NOT worth burying in the same list as real work.
+    // Unclaimed agent and machine work stays visible below the claim queue.
     notMineToDo: orderQueue(unclaimed.filter(r => !needsAPerson(r))),
     inFlightElsewhere: orderQueue(inFlightElsewhere),
   };
